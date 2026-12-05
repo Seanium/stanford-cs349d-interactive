@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Coursework：CS349D-MiniEngine 源码精读与四大里程碑实战 · 交互精学版 · Stanford CS349D</title>
+  <meta name="description" content="全量解剖 miniengine/ 9 大模块及 M1 批处理 → M2 分页 → M3 Radix/分块 → M4 HiCache/投机" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">总览与基础引擎</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>课程全景与 19 讲论文谱系</span></a>
+<a class="nav-link" href="../parallelism-engines/"><span class="nav-part">P1</span><span>推理并行与核心引擎 (L2–3)</span></a>
+<div class="sidebar-group-title">调度与解码加速</div>
+<a class="nav-link" href="../batching-disaggregation/"><span class="nav-part">P2</span><span>批处理与 PD 分离 (L5–6)</span></a>
+<a class="nav-link" href="../speculative-decoding/"><span class="nav-part">P3</span><span>投机解码与树状验证 (L7)</span></a>
+<div class="sidebar-group-title">显存与算子前沿</div>
+<a class="nav-link" href="../context-kv-caching/"><span class="nav-part">P4</span><span>分层上下文缓存 (L9)</span></a>
+<a class="nav-link" href="../efficient-attention-hybrid/"><span class="nav-part">P5</span><span>高效注意力与混合模型 (L10–11)</span></a>
+<a class="nav-link" href="../moe-serving/"><span class="nav-part">P6</span><span>大规模 MoE 推理 (L12)</span></a>
+<div class="sidebar-group-title">集群、Agent 与多租户</div>
+<a class="nav-link" href="../routing-agentic-workflows/"><span class="nav-part">P7</span><span>路由与 Agentic 调度 (L14–15)</span></a>
+<a class="nav-link" href="../agent-memory-rl-serving/"><span class="nav-part">P8</span><span>记忆系统与 RL 推理 (L16–17)</span></a>
+<a class="nav-link" href="../gpu-multitenancy/"><span class="nav-part">P9</span><span>GPU OS 与多租户 (L18)</span></a>
+<div class="sidebar-group-title">工程实战作业</div>
+<a class="nav-link active" href="../miniengine-labs/"><span class="nav-part">P10</span><span>MiniEngine 四大作业全解</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 10 · Stanford CS349D (Spring 2026)</div>
+        <h1 class="chapter-title">Coursework：CS349D-MiniEngine 源码精读与四大里程碑实战</h1>
+        <p class="chapter-subtitle">全量解剖 miniengine/ 9 大模块及 M1 批处理 → M2 分页 → M3 Radix/分块 → M4 HiCache/投机</p>
+        <div class="chapter-meta">
+          <span>原课程：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D (Christos Kozyrakis) ↗</a></span>
+          <span>·</span>
+          <span>作业仓库：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+        </div>
+      </header>
+      <article class="prose"><div class="guide-hero-grid">
+  <div class="guide-card accent-blue">
+    <div class="guide-card-title">M1 · 静态批处理与连续批处理</div>
+    <p>将单请求串行引擎改造为 <code>Orca</code> 风格迭代级连续批处理（<code>batched_decode</code> + <code>attention_mask</code>），在 <code>concurrency=16</code> 实现 5–7× 生成吞吐提升。</p>
+  </div>
+  <div class="guide-card accent-green">
+    <div class="guide-card-title">M2 · PagedAttention 与编译/图加速</div>
+    <p>构建静态预分配 <code>KVMemoryPool</code>，接入 FlashInfer / FlashAttention 变长无填充 Prefill，叠加 <code>torch.compile</code>（+10%）与 CUDA Graph（+20%）。</p>
+  </div>
+  <div class="guide-card accent-amber">
+    <div class="guide-card-title">M3 · 分块预填充与 Radix 前缀缓存</div>
+    <p>以 <code>--prefill-chunk-size</code> 封顶激活显存防 OOM，实现 SGLang 风格页对齐 <code>RadixCache</code>（shared ≥2×、multiturn ≥50%），并支持解码期抢占回退。</p>
+  </div>
+  <div class="guide-card accent-red">
+    <div class="guide-card-title">M4 · 生产级前沿特性三选一</div>
+    <p>在 M3 引擎上端到端落地 Track 1 <strong>HiCache</strong>（GPU+CPU 分层池）、Track 2 <strong>投机解码</strong>（Qwen3-0.6B / EAGLE-3）或 Track 3 <strong>自定义量化研究提案</strong>。</p>
+  </div>
+</div>
+<p><strong>CS349D-MiniEngine</strong> 占 Stanford CS349D（Spring 2026）总评成绩的 <strong>50%</strong>，灵感来自 <code>mini-sglang</code>，是刻意去除了 HuggingFace <code>transformers</code> 模型封装与复杂分布式胶水代码的极简 LLM 推理引擎。它把课堂上讨论的每一篇核心论文——Orca、vLLM (PagedAttention)、FlashInfer、Sarathi-Serve、SGLang (RadixAttention)、HiCache / Strata、Speculative Decoding / SpecInfer / EAGLE-3——全部映射为单机可测、可验证、可复现的真实代码演化路径。从 Milestone 2 开始，全班统一在 <strong>NVIDIA L4 (24 GB VRAM)</strong> 与 <strong><code>Qwen/Qwen3-8B</code></strong> 上对标吞吐、TTFT/TPOT 尾延迟与 MMLU/GSM8K 精度门禁。</p>
+<hr>
+<h2 id="step-1-starter-codebase-架构全图与评测框架"><span class="step-badge">Step 1</span> Starter Codebase 架构全图与评测框架</h2>
+<p>在动手修改任何一行代码之前，必须先建立对 <code>miniengine/</code> 九个核心模块的精确心智模型。整个引擎刻意保持 <strong>HTTP 层极薄、Model 层纯 PyTorch、Scheduler 层为主要优化靶点</strong> 的清晰边界：</p>
+<pre><code class="hljs language-text">┌───────────────────┐  POST /v1/chat/completions  ┌──────────────────────────────┐
+│  Benchmark / User │ ──────────────────────────▶ │  server.py (FastAPI + Uvicorn)│
+│  (bench_serving,  │ ◀── SSE data: {...} / usage │  tokenize → Request → queue   │
+│   bench_cache,    │                             └──────────────┬───────────────┘
+│   bench_accuracy) │                                            │ add_request() (Lock)
+└───────────────────┘                                            ▼
+                                                  ┌──────────────────────────────┐
+                                                  │ scheduler.py (Daemon Thread) │
+                                                  │ waiting: deque | running: [] │
+                                                  │ _loop() → step() ──▶ token_q │
+                                                  └──────────────┬───────────────┘
+                                                                 │ prefill / decode
+                                                                 ▼
+┌──────────────────────────────┐                  ┌──────────────────────────────┐
+│ kv_memory_pool.py (M2+)      │◀────────────────▶│ engine.py (Engine +          │
+│ K,V: (P, page_size, H_kv, D) │                  │   _PagedState + CudaGraph)   │
+│ radix_cache.py (M3+)         │                  │ model.py (Pure PyTorch Qwen3)│
+│ RadixNode + LRU + lock_ref   │                  │ sampler.py (Top-k/p/Greedy)  │
+└──────────────────────────────┘                  └──────────────────────────────┘
+</code></pre>
+<h3 id="九大核心模块职责速查">九大核心模块职责速查</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">模块文件</th>
+<th style="text-align:left">核心类 / 函数</th>
+<th style="text-align:left">职责与演进定位</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>miniengine/__main__.py</code></td>
+<td style="text-align:left"><code>parse_args()</code>, <code>main()</code></td>
+<td style="text-align:left">CLI 入口：解析 <code>--mode</code>、<code>--page-size</code>、<code>--attention-backend</code>、<code>--mem-fraction-static</code>、<code>--torch-compile</code>、<code>--cuda-graph</code> 等参数，组装 <code>Engine</code>、<code>Scheduler</code> 并启动 <code>uvicorn</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/core.py</code></td>
+<td style="text-align:left"><code>RequestStatus</code>, <code>SamplingParams</code>, <code>Request</code>, <code>TokenOutput</code></td>
+<td style="text-align:left">贯穿全系统的不可变/状态数据结构：<code>Request</code> 追踪 <code>WAITING → RUNNING → FINISHED</code> 生命周期，持有 <code>token_queue: queue.Queue</code> 与 M3 统计字段 <code>cache_hit_tokens</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/server.py</code></td>
+<td style="text-align:left"><code>chat_completions()</code>, <code>_stream_response()</code>, <code>cache_stats()</code></td>
+<td style="text-align:left">极薄 OpenAI 兼容层：调用 <code>engine.tokenize_messages</code>，将 <code>Request</code> 投递给 <code>Scheduler</code>，通过 <code>loop.run_in_executor(None, req.token_queue.get)</code> 桥接后台线程阻塞队列与异步 SSE 流，并在尾部返回 <code>usage.cache_hit_tokens</code> 及暴露 <code>/cache_stats</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/scheduler.py</code></td>
+<td style="text-align:left"><code>Scheduler</code>, <code>_step_baseline()</code>, <code>_step_batched()</code>, <code>_step_paged()</code></td>
+<td style="text-align:left"><strong>四大里程碑的核心调度靶点</strong>：独立守护线程每 5 ms 轮询 <code>waiting</code> / <code>running</code>，负责请求准入、Prefill/Decode 编排、chunk 预算切分、前缀缓存锁管理与完成态释放。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/engine.py</code></td>
+<td style="text-align:left"><code>Engine</code>, <code>_PagedState</code>, <code>CudaGraphRunner</code></td>
+<td style="text-align:left">模型执行黑盒：封装 safetensors 加载、<code>_compute_kv_pool_bytes</code> 显存预算、FlashInfer/FlashAttention 元数据构造、<code>torch.compile</code> 子模块编译与 CUDA Graph 录制回放。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/model.py</code></td>
+<td style="text-align:left"><code>ModelConfig</code>, <code>RMSNorm</code>, <code>RotaryEmbedding</code>, <code>Attention</code>, <code>MLP</code>, <code>CausalLM</code>, <code>FlashInferContext</code></td>
+<td style="text-align:left">纯 PyTorch 裸写 Qwen3（GQA + 逐头 QK-Norm + RoPE + SwiGLU），权重名与 HF checkpoint 严格一致，无 <code>transformers</code> 模型类黑盒。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/sampler.py</code></td>
+<td style="text-align:left"><code>apply_repetition_penalty()</code>, <code>sample_token()</code></td>
+<td style="text-align:left">GPU 端采样（贪婪、温度、Top-k、Top-p、重复惩罚），返回单个 Python <code>int</code>；因内部调用 <code>.item()</code> 同步，<strong>严禁放入 CUDA Graph 捕获区</strong>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/kv_memory_pool.py</code></td>
+<td style="text-align:left"><code>KVMemoryPool</code>, <code>from_budget()</code>, <code>allocate()</code>, <code>free()</code></td>
+<td style="text-align:left">M2 静态分页显存池：按页主序预分配每层 K/V 张量，维护空闲页链表并保留 <code>SCRATCH_PAGE = 0</code> 作为 CUDA Graph 填充写入槽。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/radix_cache.py</code></td>
+<td style="text-align:left"><code>CacheMetrics</code>, <code>RadixNode</code>, <code>MatchResult</code>, <code>RadixCache</code></td>
+<td style="text-align:left">M3 前缀树骨架：定义页对齐匹配、<code>inc_lock_ref</code>/<code>dec_lock_ref</code> 引用计数锁、<code>insert_and_return</code> 分裂去重与 LRU 驱逐接口。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="intuition-box"><div class="box-label">源码精读：model.py 里 4 个极易被忽略的工程细节</div>
+<ol>
+<li><strong>零 CPU 拷贝加载（Meta Device + <code>assign=True</code>）</strong>：<code>engine.py</code> 在 <code>with torch.device(&quot;meta&quot;):</code> 下实例化 <code>CausalLM</code>，随后 <code>load_weights()</code> 用 <code>safetensors.torch.load_file(..., device=device)</code> 直接将分片权重载入 GPU 并调用 <code>model.load_state_dict(..., assign=True)</code>。因为 <code>RotaryEmbedding.inv_freq</code> 是非持久化 buffer（<code>persistent=False</code>），<code>assign=True</code> 后它仍停留在 <code>meta</code> 设备，代码在加载末尾显式重新物化了 <code>inv_freq</code>。</li>
+<li><strong>FP32 方差 <code>RMSNorm</code> 与 Qwen3 逐头 QK-Norm</strong>：<code>RMSNorm.forward</code> 先将输入转 <code>float32</code> 计算均方根再回转 <code>input_dtype</code>，避免 BF16 下 <code>x.pow(2).mean()</code> 精度坍塌；且 Qwen3 在 <code>q_proj</code>/<code>k_proj</code> 后、RoPE 前对每个 head 施加了独立 <code>q_norm</code> 与 <code>k_norm</code>。</li>
+<li><strong>双路径 <code>RotaryEmbedding</code></strong>：非分页模式调用懒增长的 <code>forward(position_ids)</code>，其首行 <code>int(position_ids.max().item()) + 1</code> 会触发 GPU→CPU 隐式同步；分页模式则在初始化时执行 <code>preallocate(max_position)</code>，前向改用纯 GPU 查表的 <code>forward_indexed(position_ids)</code>，彻底消除同步与动态分配。</li>
+<li><strong>Packed Prefill 阶段的 <code>logits_indices</code> 裁剪</strong>：<code>CausalLM.forward</code> 在执行 <code>lm_head</code> 前按 <code>last_idx = (cu[1:] - 1).long()</code> 对 <code>hidden</code> 做 <code>index_select</code>，避免将整批数万个 prompt token 投影到 <code>vocab_size = 151936</code> 词表（仅单步就会额外吃掉数 GB 显存）。</li>
+</ol>
+</div>
+<h3 id="三套基准测试与正确性门禁">三套基准测试与正确性门禁</h3>
+<p>所有里程碑均针对<strong>已启动的 MiniEngine HTTP 服务</strong>运行三套标准化脚本：</p>
+<ol>
+<li><strong>服务吞吐与尾延迟 (<code>benchmark/bench_serving.py</code>)</strong>：从 <code>allenai/WildChat-1M</code> 采样真实用户 Prompt，按 <code>--input-len</code>（默认 1024）、<code>--output-len</code>（默认 512）和 <code>--randomness</code>（<code>1.0</code> 定长、<code>0.5</code> 均匀采样 $[0.5L, L]$、<code>0.0</code> 采样 $[1, L]$）构造请求。支持<strong>闭环并发扫描</strong>（<code>--concurrencies 1,2,4,8,16,32</code>，固定异步 worker 池）与<strong>开环泊松到达</strong>（<code>--request-rate</code> / <code>--request-rates</code>，按指数分布间隔发压，真实暴露排队延迟与过载崩溃）。输出每档的 <code>TTFT p50/p99</code>、<code>Compl p50/p99</code>、<code>TPOT p50/p99</code>、<code>GenTok/s</code> 与成功计数。</li>
+<li><strong>缓存命中率基准 (<code>benchmark/bench_cache.py</code>)</strong>：直接解析 SSE 终帧里的 <code>usage.cache_hit_tokens</code>，提供两大合成工作负载：<code>shared</code>（$K$ 组独立长前缀 $\times N$ 个唯一问题尾，可调 <code>--shared-prefix-len</code> 与 <code>--question-len</code>）与 <code>multiturn</code>（$N$ 个并发会话 $\times M$ 轮对话，每轮把上一轮真实 <code>assistant</code> 回复拼回上下文，输出逐轮 <code>hit_rate</code> 与 <code>TTFT_p50</code> 曲线）。</li>
+<li><strong>精度回归门禁 (<code>benchmark/bench_accuracy.py</code>)</strong>：以 <code>temperature=0</code> 贪婪解码评测 <code>cais/mmlu</code>（默认 200 题，<code>max_tokens=32</code>）与 <code>openai/gsm8k</code>（默认 100 题，<code>max_tokens=512</code>），验证所有批处理、分页、分块、缓存与投机解码优化不引入任何数值或逻辑退化。</li>
+</ol>
+<hr>
+<h2 id="step-2-milestone-1静态批处理与连续批处理orca"><span class="step-badge">Step 2</span> Milestone 1：静态批处理与连续批处理（Orca）</h2>
+<h3 id="核心瓶颈为什么-baseline-的-gpu-几乎全程空转">核心瓶颈：为什么 Baseline 的 GPU 几乎全程空转？</h3>
+<p>在 <code>scheduler.py</code> 的 <code>_step_baseline()</code> 中，调度器每次从 <code>waiting</code> 取出<strong>单个请求</strong>，执行 <code>prefill</code>，随后在 <code>while</code> 循环里逐 token 调用 <code>decode_step</code> 直到结束。Decode 阶段批大小 $B=1$ 时，每个线性层（<code>q_proj</code>、<code>k_proj</code>、<code>v_proj</code>、<code>o_proj</code>、<code>gate/up/down_proj</code>）退化为 <strong>GEMV（矩阵-向量乘）</strong>：每从 HBM 读取整个权重量 $W$（BF16 占 $2|W|$ 字节），仅执行 $2|W|$ 次 FLOPs，算术强度为常数 $I \approx 1\text{ FLOP/Byte}$。</p>
+<div class="formula-card"><div class="box-label">批大小与算术强度（Arithmetic Intensity）模型</div>
+<p>设模型参数量为 $N$，批大小为 $B$，BF16 精度下读取一次权重需搬运 $2N$ 字节，执行 $2BN$ 次 FLOPs（忽略相对较小的激活读写）：</p>
+<p>\[I(B) = \frac{\text{FLOPs}}{\text{Bytes}_{\text{weight}} + \text{Bytes}_{\text{KV}}} \approx \frac{2BN}{2N + 2B \cdot S_{\text{kv}} \cdot L \cdot 2 H_{kv} d_h}\]</p>
+<p>当 $B \ll B_{\text{ridge}}$（L4 的 BF16 Tensor Core 峰值约 $121\text{ TFLOPS}$，显存带宽 $300\text{ GB/s}$，屋顶线拐点 $B_{\text{ridge}} \approx 400$）时，权重读取开销完全主导步时。将 $B$ 从 $1$ 扩大到 $16$，总权重搬运量<strong>几乎不变</strong>，却能并行推进 16 条序列的线性层计算，将 GEMV 转化为 GEMM，在 <code>concurrency=16</code> 时直接带来 <strong>5–7×</strong> 生成吞吐提升（受限于动态 KV padding 与拷贝开销，未达线性 16×）。</p>
+</div>
+<h3 id="part-a右填充-batched-decode-与注意力掩码机制">Part A：右填充 Batched Decode 与注意力掩码机制</h3>
+<p>Milestone 1 不引入内存池，仍使用 PyTorch 默认 CUDA 分配器的 per-request 连续 KV 张量，因此不同请求在同一步内的历史 KV 长度 <code>cache_lens = [100, 200, 150]</code> 互不相同。<code>engine.py</code> 中的 <code>batched_decode()</code> 采用<strong>右填充 + 尾部追加 + 区间掩码</strong>机制：</p>
+<ol>
+<li><strong>右填充堆叠</strong>：每层将各请求 KV 在序列维（dim=2）末尾补零至 <code>max_cache_len = 200</code>，拼成 <code>(B, num_kv_heads, max_cache_len, head_dim)</code>。</li>
+<li><strong>逐请求精确 RoPE</strong>：<code>position_ids = [[cl] for cl in cache_lens]</code>（取每个请求<strong>真实</strong>历史长度而非 <code>max_cache_len</code>）。旧缓存中的 K 早已在生成时编码了正确旋转位置，填充槽位会被掩码屏蔽。</li>
+<li><strong>缝隙注意力掩码</strong>：<code>Attention.forward</code> 将新 token 的 K/V 追加到 <code>max_cache_len</code> 之后，拼接后总 KV 长度为 <code>max_cache_len + 1</code>。于是请求 $i$ 的有效历史位于 $[0, \text{cl}_i)$，新 token 位于 <code>max_cache_len</code>，<strong>无效填充区夹在中间 $[\text{cl}_i, \text{max\_cache\_len})$</strong>。因此构造形状 <code>(B, 1, 1, max_cache_len + 1)</code> 的浮点掩码：<pre><code class="hljs language-python">attention_mask[i, <span class="hljs-number">0</span>, <span class="hljs-number">0</span>, cl:max_cache_len] = <span class="hljs-built_in">float</span>(<span class="hljs-string">&quot;-inf&quot;</span>)
+</code></pre>
+并在 <code>Attention.forward</code> 中透传给 <code>F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)</code>（取代 <code>is_causal</code> 路径）。</li>
+<li><strong>剔除填充还原 KV</strong>：前向返回的 <code>new_kv_caches</code> 中间夹着 padding，必须对每层每请求切片重拼：<pre><code class="hljs language-python">k_new = torch.cat([k_full[:, :, :cl, :], k_full[:, :, -<span class="hljs-number">1</span>:, :]], dim=<span class="hljs-number">2</span>)
+</code></pre>
+</li>
+</ol>
+<h3 id="part-b从静态批处理升级到迭代级连续批处理orca">Part B：从静态批处理升级到迭代级连续批处理（Orca）</h3>
+<p>静态批处理必须等整批 <code>max_running</code> 条请求<strong>全部完成</strong>才能接纳下一批，短请求完成后槽位空置，新请求被迫干等。<code>_step_batched()</code> 实现了 <strong>Orca（OSDI 2022）</strong> 的迭代级调度：</p>
+<ul>
+<li><strong>Phase 1（准入与逐条 Prefill）</strong>：只要 <code>len(self.running) + len(to_prefill) &lt; self.max_running</code>，立刻从 <code>waiting</code> 取出新请求，逐条执行 <code>engine.prefill(req)</code>，输出首 token；若未达到停止条件，<strong>立刻加入 <code>self.running</code></strong>。</li>
+<li><strong>Phase 2（全量 Batched Decode）</strong>：在<strong>同一 <code>step()</code> 内</strong>，对所有 <code>self.running</code>（含 Phase 1 刚完成 Prefill 的新请求）执行一次 <code>batched_decode</code>。任一请求命中 EOS 或 <code>max_new_tokens</code> 后立即从 <code>running</code> 剔除，下一迭代马上由等待队列补位。</li>
+</ul>
+<div class="compare-grid">
+  <div class="compare-card">
+    <h4>M1 验收指标（Qwen3-4B-Instruct-2507）</h4>
+    <p>执行 <code>bench_serving --input-len 512 --output-len 256 --concurrencies 1,4,8,16</code>：<code>conc=16</code> 生成吞吐需达 baseline 的 <strong>5–7×</strong>，高并发完成延迟 p50 显著下降，TTFT p50 不劣于 baseline。</p>
+  </div>
+  <div class="compare-card">
+    <h4>M1 暴露出的四大结构性死穴</h4>
+    <p>① 每步 <code>F.pad</code> + <code>torch.cat</code> 引发严重 CUDA 分配器碎片与拷贝开销；② 张量地址每步变化，彻底阻断 CUDA Graph；③ 无全局显存上限，高并发必然 OOM；④ Prefill 仍串行逐条执行。</p>
+  </div>
+</div>
+<hr>
+<h2 id="step-3-milestone-2pagedattention静态-kv-池与编译图加速"><span class="step-badge">Step 3</span> Milestone 2：PagedAttention、静态 KV 池与编译/图加速</h2>
+<p>从 Milestone 2 起，基准硬件固定为 <strong>NVIDIA L4 (24 GB)</strong>，基准模型升级为 <strong><code>Qwen/Qwen3-8B</code></strong>。这让显存预算与启动开销成为决定生死的一等约束。</p>
+<div class="formula-card"><div class="box-label">NVIDIA L4 (24 GB) 上 Qwen3-8B 的精确 KV 显存预算推导</div>
+<p><code>Qwen/Qwen3-8B</code> 结构参数：$L = 36$ 层，$H_q = 32$，$H_{kv} = 8$（GQA 4:1），$d_h = 128$，BF16（$2\text{ B}$）。单 token 的全层 KV 占用为：</p>
+<p>\[\text{Bytes}_{\text{tok}} = 2 \times L \times H_{kv} \times d_h \times 2 = 2 \times 36 \times 8 \times 128 \times 2 = 147{,}456\text{ B} = 144\text{ KiB}\]</p>
+<p>当 <code>--page-size 32</code> 时，单页体积 $\text{Bytes}_{\text{page}} = 32 \times 144\text{ KiB} = 4.5\text{ MiB}$（$4{,}718{,}592\text{ B}$）。在 24 GB L4 上启用 <code>--mem-fraction-static 0.85</code>：</p>
+<ul>
+<li><strong>静态总额度</strong>：$24 \times 0.85 \approx 20.4\text{ GB}$（余下 $\approx 3.6\text{ GB}$ 留给前向激活、FlashInfer 128 MB 工作区与 CUDA Graph 内存池）。</li>
+<li><strong>权重占用</strong>：8.19B 参数 BF16 权重 $\approx 16.4\text{ GB}$。</li>
+<li><strong>可用 KV 池</strong>：$20.4 - 16.4 \approx 4.0\text{ GB}$，折合 $\lfloor 4.0 \times 10^9 / 4{,}718{,}592 \rfloor \approx 847$ 页（扣去 1 个 scratch 页剩 846 页），全机总容量仅约 <strong>$27{,}072$ tokens</strong>！这解释了为何 M1 动态分配极易 OOM，也为 M3 分块预填充与 M4 HiCache 命中率悬崖埋下了伏笔。</li>
+</ul>
+</div>
+<h3 id="part-a静态分页池-kvmemorypoolminienginekvmemorypoolpy">Part A：静态分页池 <code>KVMemoryPool</code>（<code>miniengine/kv_memory_pool.py</code>）</h3>
+<p><code>KVMemoryPool</code> 在引擎初始化时一次性分配好全部 <code>num_layers</code> 层 K/V 张量，整个服务生命周期内<strong>零重新分配、指针绝对恒定</strong>：</p>
+<ul>
+<li><strong>页主序 NHD 布局</strong>：每层 <code>k_caches[l]</code> 与 <code>v_caches[l]</code> 形状严格为 <code>(num_pages, page_size, num_kv_heads, head_dim)</code>。该布局同时带来两大零拷贝红利：① 与 <code>flashinfer</code>（<code>kv_layout=&quot;NHD&quot;</code>）和 <code>flash_attn_varlen_func</code> 的 <code>block_table</code> 原生对齐，内核边界无需任何 <code>transpose</code>；② 通过 <code>view(-1, num_kv_heads, head_dim)</code> 直接展平为全局槽位空间，单 token 写入地址退化为线性公式 <code>slot = page_idx * page_size + offset</code>。</li>
+<li><strong>预算解析优先级（<code>_compute_kv_pool_bytes</code>）</strong>：<code>--kv-pool-gb</code> 显式覆盖 &gt; <code>--mem-fraction-static</code>（<code>int(total * fraction) - (total - free)</code>，权重已加载故 <code>total - free</code> 精确捕获已用显存）&gt; 回退 <code>free - activation_reserve_gb</code>。</li>
+<li><strong><code>SCRATCH_PAGE = 0</code> 保留页</strong>：空闲链表 <code>_free</code> 从 <code>range(1, num_pages)</code> 初始化，0 号页永不分配给真实请求，专供 CUDA Graph 填充槽位写入垃圾 K/V，保证不会污染任何有效请求上下文。</li>
+</ul>
+<h3 id="part-bpagedattention-与-packed-varlen-batched-prefill">Part B：PagedAttention 与 Packed Varlen Batched Prefill</h3>
+<p>Paged 模式在 <code>engine.py</code> 中用 <code>_PagedState(page_table: list[int], cache_seq_len: int)</code> 跟踪每条请求的页表与有效长度，使 <code>core.Request</code> 保持模式无关。M2 强制要求<strong>无填充打包批量 Prefill（Packed Varlen Prefill）</strong>：将 <code>to_prefill</code> 中的 $N$ 条不等长 prompt 展平为 <code>(1, T)</code> 的一维 packed 张量（$T = \sum_i L_i$），配合 <code>cu_seqlens</code> 一次前向全部算完，<strong>零 padding 算力浪费</strong>，并通过 <code>logits_indices = (cu[1:] - 1).long()</code> 仅对每条序列末尾位置计算 <code>lm_head</code>。</p>
+<div class="compare-grid">
+  <div class="compare-card">
+    <h4>FlashInfer 后端（<code>--attention-backend flashinfer</code>，默认）</h4>
+    <p>支持任意 <code>--page-size</code>（如 16、32），小页大幅降低序列尾部内部碎片。写入调用 <code>append_paged_kv_cache</code>（输入 <code>batch_indices</code>、<code>positions</code> 与 CSR 格式 <code>kv_indptr</code>/<code>kv_indices</code>/<code>kv_last_page_len</code>），计算前在 <code>engine.py</code> 统一执行一次 <code>wrapper.plan()</code>（跨 36 层复用 <code>FlashInferContext</code>），每层直接 <code>wrapper.run()</code>。</p>
+  </div>
+  <div class="compare-card">
+    <h4>FlashAttention Varlen 后端（<code>--attention-backend flash_attn</code>）</h4>
+    <p>写入通过 <code>k_pool.view(-1, H_kv, D).index_copy_(0, slot_mapping, k_v)</code> 散射，计算调用 <code>flash_attn_varlen_func(..., causal=True, block_table=block_table)</code>。注意标准 FlashAttention 2.x 二进制构建通常要求 <code>page_size % 256 == 0</code>，大页虽缩减页表体积但会增加短序列尾部碎片。</p>
+  </div>
+</div>
+<p><strong>Part B 验收目标</strong>：<code>paged</code> 相对 M1 <code>batched</code> 实现 <strong>≥ 2× 生成吞吐提升</strong>，并在报告中对比两种 <code>--page-size</code>（如 <code>16</code> vs <code>128</code>）的尾部碎片与吞吐权衡。</p>
+<h3 id="part-c消除小算子启动开销torchcompile-cuda-graphs">Part C：消除小算子启动开销（<code>torch.compile</code> + CUDA Graphs）</h3>
+<p>分页消除了内存拷贝后，Decode 阶段（尤其低并发下）的瓶颈转移到 <strong>CPU Python 调度与大量微小 CUDA kernel 的发射延迟（Launch Overhead）</strong>。M2 通过两级递进加速消除该开销：</p>
+<ol>
+<li><strong>必选：<code>--torch-compile</code>（目标：较 <code>paged</code> 吞吐与延迟均提升 ≥ 10%）</strong>
+<ul>
+<li><strong>反模式警告</strong>：直接 <code>torch.compile(self.model)</code> 通常适得其反——跨步变长的 KV 形状、自定义 FlashInfer/FlashAttention 算子与 Python 条件分支会反复触发 Dynamo graph break 与重编译。</li>
+<li><strong>正确粒度</strong>：<code>engine.py</code> 仅对形状规整、无分支的算子链做逐层编译（<code>dynamic=True</code>）：<code>layer.mlp</code>（融合 <code>gate/up</code> + <code>SiLU</code> + 逐元素乘 + <code>down</code>）、<code>input_layernorm</code>、<code>post_attention_layernorm</code>、<code>q_norm</code> 与 <code>k_norm</code>；同时在 FlashAttention 元数据中将 <code>max_seqlen_k</code> 钉死为常量 <code>self.max_position</code>，防止序列长度每步加 1 触发重追踪。</li>
+</ul>
+</li>
+<li><strong>加分项：手动 CUDA Graph（<code>--cuda-graph --cuda-graph-batch-sizes 1,2,4,8,16,32</code>，目标：较 <code>paged + torch.compile</code> 再提升 ≥ 20%）</strong>
+<ul>
+<li><strong>三大铁律</strong>：① <strong>张量地址稳定</strong>——录制时绑定预分配静态缓冲区，回放前用 <code>.copy_()</code> 原地覆写内容；② <strong>零 CPU↔GPU 同步</strong>——捕获区内禁用 <code>.item()</code>、<code>RotaryEmbedding</code> 必须走 <code>forward_indexed</code>、<code>sampler.py</code> 必须留在图外；③ <strong>分桶固定形状</strong>——按 <code>batch_sizes</code> 录制多张图（共享 <code>torch.cuda.graph_pool_handle()</code> 复用显存），运行时将真实批大小 $B$ 向上取整至最近桶 <code>bs</code>。</li>
+<li><strong>无竞态 Scratch 填充</strong>：多余的 <code>n_pad = bs - B</code> 个虚拟请求全部指向 <code>SCRATCH_PAGE = 0</code>，但它们的写入偏移必须设为<strong>互不相同的 <code>0, 1, ..., n_pad - 1</code></strong>，防止并行散射 kernel 对同一槽位发生写竞争（Write Race）。</li>
+<li><strong>FlashInfer 图模式协作</strong>：为每个桶独立构建 <code>BatchDecodeWithPagedKVCacheWrapper(..., use_cuda_graph=True)</code> 并绑定固定地址的 <code>kv_indptr/indices/last_page_len</code> 缓冲；每步先在<strong>图外</strong>原地拷贝元数据并调用 <code>wrapper.plan()</code> 更新 workspace 调度表，再执行 <code>graph.replay()</code> 一次性发射整张 36 层计算图。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="step-4-milestone-3分块预填充chunked-prefill与-radix-前缀缓存"><span class="step-badge">Step 4</span> Milestone 3：分块预填充（Chunked Prefill）与 Radix 前缀缓存</h2>
+<h3 id="part-a分块预填充--prefill-chunk-size-n">Part A：分块预填充（<code>--prefill-chunk-size N</code>）</h3>
+<p>Milestone 2 的 Packed Varlen Prefill 虽消除了 padding，但当一批新到达的长提示（例如并发 16 × 4096 tokens = 65,536 q-tokens）在单步打包前向时，中间激活张量（SwiGLU 的 <code>gate</code>/<code>up</code> 形状 <code>(T, 12288)</code> 加上残差、QKV 与注意力中间态）瞬间膨胀至数 GB，击穿 L4 上仅剩的 ~3.6 GB 激活余量导致 <strong>CUDA OOM</strong>。同时，超长 Prefill 独占 GPU 数百毫秒，直接冻结所有正在 Decode 的请求，制造 <strong>Sarathi-Serve（OSDI 2024）</strong> 所剖析的“生成停顿（Generation Stall）”。</p>
+<p>Chunked Prefill 引入 <code>--prefill-chunk-size N</code>（典型值 <code>512</code>，<code>0</code> 禁用）对单步 Prefill token 总数封顶：</p>
+<div class="formula-card"><div class="box-label">激活显存封顶与多块跨步不变量</div>
+<p>设单步 token 预算为 $C = \text{prefill\_chunk\_size}$，则 MLP 峰值中间激活严格受限于 $O(C \cdot d_{\text{inter}})$，<strong>与 Prompt 总长 $L_{\text{in}}$ 和并发数解耦</strong>。对每条处于分块预填充的请求 $r$，维护进度游标 <code>prefill_offset</code>（初始为缓存命中长度 <code>matched_tokens</code>）：</p>
+<ol>
+<li><strong>切片与位置编码</strong>：本步取切片 <code>chunk_ids = r.input_ids[offset : offset + c]</code>，其 RoPE 位置必须是绝对坐标 <code>offset .. offset + c - 1</code>（绝不能从 0 重置）。</li>
+<li><strong>不对称 Q/K 因果注意力</strong>：Query 长度为 $c$，但 Key/Value 必须覆盖完整历史前缀加当前块，即 <code>kv_len = offset + c</code>，并在 <code>causal=True</code> 下对齐右下角因果对角线（FlashInfer <code>BatchPrefillWithPagedKVCacheWrapper</code> 与 <code>flash_attn_varlen_func</code> 均原生支持 <code>q_len &lt; k_len</code> 的右下对齐因果掩码）。</li>
+<li><strong>末块才采样</strong>：仅当 <code>offset + c == len(r.input_ids)</code> 时，将该请求的末位索引纳入 <code>logits_indices</code>、采样首 token 并转入 Decode 集合；中间块只写 KV 不采样。</li>
+</ol>
+</div>
+<p><strong>Part A 验收与权衡分析</strong>：① 在 L4 上构造 <code>--prefill-chunk-size 0</code> 触发 CUDA OOM（服务端报 OOM 日志 + 客户端 HTTP 5xx/断流）而分块配置成功完赛的对比实验；② 在分块真正触发但不 OOM 的配置下（如 <code>--prefill-chunk-size 512</code> 配 <code>--input-len 4096</code>，约 8 块/请求），验证 <code>bench_serving</code>（conc 1/4/16）与 MMLU 精度均无显著回归。报告必须量化分析 <strong><code>chunk_size</code> 过小（核发射开销放大、KV 重复读取增加）与过大（激活 OOM 风险与 Decode TPOT 抖动上升）</strong> 之间的最优甜点。</p>
+<h3 id="part-bradix-前缀缓存miniengineradixcachepy">Part B：Radix 前缀缓存（<code>miniengine/radix_cache.py</code>）</h3>
+<p>RAG 检索段落、System Prompt、Few-Shot 示例与多轮对话历史中存在海量共享前缀。<code>miniengine/radix_cache.py</code> 给出了 SGLang <strong>RadixAttention</strong> 的完整骨架，核心约束与算法要点如下：</p>
+<ul>
+<li><strong>强不变量——严格页对齐</strong>：所有存入树的 <code>RadixNode</code> 必须满足 <code>len(node.key) % page_size == 0</code> 且 <code>len(node.pages) == len(node.key) // page_size</code>。严禁共享半满的尾页——否则两条后缀分叉的请求在向同一物理页追加新 token 时会互相覆写槽位导致静默数据损坏。</li>
+<li><strong>前缀匹配（<code>match_prefix(tokens)</code>）</strong>：将查询 token 序列按 <code>page_size</code> 截断为完整页块，沿根节点逐页匹配最长公共前缀，返回 <code>MatchResult(matched_pages, matched_tokens, last_node)</code>，并同步更新 <code>CacheMetrics</code>（<code>total_lookups</code>、<code>total_query_tokens</code>、<code>total_hit_tokens</code>），自动点亮 <code>/cache_stats</code> 与 <code>usage.cache_hit_tokens</code>。</li>
+<li><strong>并发防驱逐锁（<code>inc_lock_ref</code> / <code>dec_lock_ref</code>）</strong>：一旦请求借用了前缀树的页，必须立刻调用 <code>inc_lock_ref(last_node)</code> 沿 <code>parent</code> 指针一路递增至根节点的 <code>ref_count</code>，保证该请求在 Prefill/Decode 期间所借物理页<strong>绝不会被 LRU 驱逐</strong>；请求完成（或异常终止/被抢占）时调用 <code>dec_lock_ref</code> 沿路递减并刷新 <code>last_access = time.monotonic()</code>。</li>
+<li><strong>插入、分裂与去重（<code>insert_and_return(tokens, pages)</code>）</strong>：请求完成时将完整序列 <code>input_ids + output_ids</code> 的页对齐前缀插入树中（<strong>必须包含生成输出</strong>，否则多轮对话无法命中上一轮 assistant 回复！）。若某节点边与插入序列在页边界处部分匹配，需将节点分裂为“公共前缀父节点 + 原后缀子节点 + 新后缀子节点”。若部分前缀页已被并发请求提前插入，保留树中原页并将调用方持有的重复物理页作为 <code>redundant_pages</code> 返回给调用方释放回 <code>KVMemoryPool</code>，防止物理页泄漏！</li>
+<li><strong>按需驱逐闭环（<code>evict(n_pages_needed)</code>）</strong>：修改 <code>KVMemoryPool.allocate()</code>，当空闲链表不足时先触发 <code>radix_cache.evict(deficit)</code>。驱逐只从<strong>当前无子节点且 <code>ref_count == 0</code> 的叶子节点</strong>中按 <code>last_access</code> 最小堆/排序逐个摘除（摘除后若父节点变为无子且未锁定，可继续向上级联回收），将释放页归还 <code>pool.free()</code> 并累计 <code>total_evicted_pages</code>。</li>
+</ul>
+<p><strong>Part B 验收目标</strong>：① <code>bench_cache.py --workload shared</code>（如 10 组 × 10 题、<code>--shared-prefix-len 2000</code>、<code>--concurrency 4</code>）较 <code>--disable-radix-cache</code> 达到 <strong>≥ 2× 吞吐提升与 ≥ 2× TTFT 降低</strong>，并扫描前缀长度 <code>{200, 500, 2000, 4000}</code> 验证收益随前缀单调递增；② <code>multiturn</code> 负载呈现 turn 0 命中率 0% 随后逐轮攀升，整体达到 <strong>≥ 50% 吞吐与 ≥ 50% TTFT 收益</strong>；③ WildChat 默认低共享负载下（conc 1/4/16）无性能回归。</p>
+<h3 id="bonus解码期抢占回退retraction">Bonus：解码期抢占回退（Retraction）</h3>
+<p>即便同时启用 Chunked Prefill 与 RadixCache，Decode 阶段仍可能 OOM——因为单条请求最终生成的 token 数事先未知，若大量在途请求同时跨页增长耗尽全部空闲页与可驱逐缓存页，<code>allocate(1)</code> 必将失败。<strong>Retraction（抢占回退）</strong> 的标准实现：捕获分配不足信号后，从 <code>running</code> 挑选牺牲者（如最晚到达 / 剩余生成量最大的请求），<strong>先 <code>dec_lock_ref</code> 解除其前缀锁、仅释放其独占页</strong>（切忌双释缓存共享页！），若其正处于半途 Chunked Prefill 则重置 <code>prefill_offset</code>，随后压回 <code>waiting</code> 队首等待池容量恢复后重新 Prefill。</p>
+<hr>
+<h2 id="step-5-milestone-4前沿系统特性三选一全赛道深度解析"><span class="step-badge">Step 5</span> Milestone 4：前沿系统特性三选一（全赛道深度解析）</h2>
+<p>Milestone 4 要求在完整的 <strong>Milestone 3 默认引擎</strong>之上（严禁关掉 Chunked Prefill 或 RadixCache 走捷径），端到端实现并量化验证以下三大赛道之一。</p>
+<h3 id="track-1hicache-分层-kv-缓存gpu-hbm-cpu-锁页-dram">Track 1：HiCache 分层 KV 缓存（GPU HBM + CPU 锁页 DRAM）</h3>
+<p>在 L4 (24 GB) 上，Qwen3-8B 的 GPU KV 池仅能容纳约 27K tokens。一旦多轮会话数与轮次增长，总工作集超过 HBM 池容量，LRU 会陷入循环驱逐（Thrashing）——刚被驱逐的早期会话下一轮马上又被访问，导致多轮命中率出现<strong>断崖式坍塌（GPU-only Cliff）</strong>。</p>
+<p><strong>架构设计（<code>HiRadixTree</code>，<code>--cpu-cache-size-gb 32</code> + 可选 <code>--hicache-overlap</code>）</strong>：</p>
+<ol>
+<li><strong>CPU 锁页内存池（Pinned Host Pool）</strong>：启动时按 <code>--cpu-cache-size-gb</code> 预分配每层 <code>(num_cpu_pages, page_size, num_kv_heads, head_dim)</code> 的 <code>pin_memory=True</code> 主机张量（<strong>必须锁页</strong>，否则 <code>cudaMemcpyAsync</code> 会隐式退化为阻塞同步拷贝）。</li>
+<li><strong>节点层级状态与升降级状态机</strong>：每个 <code>RadixNode</code> 标记驻留层级（<code>GPU</code> 或 <code>CPU</code>）。
+<ul>
+<li><strong>D2H 降级（Demote）</strong>：GPU 池触发驱逐时，不再直接丢弃未锁定叶节点的 KV，而是向 CPU 池申请槽位，发起 D2H 拷贝，将节点重指向 CPU 页号后归还 GPU 页。若 CPU 池也满，则在 CPU 层按 LRU 彻底丢弃。</li>
+<li><strong>H2D 升级（Promote）</strong>：<code>match_prefix</code> 命中 CPU 驻留前缀时，向 GPU 池申请新页，发起 H2D 拷贝将数据重载回 GPU，更新节点指针、释放旧 CPU 槽位，并以与 M3 相同的 <code>inc_lock_ref</code> 锁住该节点，防止重载的页在请求 Prefill 前又被挤回 CPU。</li>
+</ul>
+</li>
+<li><strong>异步流重叠（<code>--hicache-overlap</code>）</strong>：建立独立 <code>copy_stream = torch.cuda.Stream()</code>，在 <code>copy_stream</code> 上以 <code>non_blocking=True</code> 拷贝升降级页，并通过 <code>cudaEvent.record()</code> / <code>default_stream.wait_event()</code> 精确同步，将 PCIe 传输延迟隐藏在当前批次的模型前向计算背后。</li>
+</ol>
+<div class="interactive-widget" data-widget="cs349d-hicache-tier"></div>
+<p><strong>Track 1 满分与加分标准</strong>：在 <code>bench_cache.py --workload multiturn</code> 上，① 复现关闭 HiCache 时的 GPU 命中率悬崖（例如 turn 1 ≥ 70% 骤降至末轮 &lt; 20%）；② 开启 HiCache（CPU 池 ≥ 10× GPU 池）后全轮次命中率维持高位不坍塌；③ 端到端无 OOM、无死锁、无 token 错乱。<strong>Bonus</strong>：实测证明 <code>--hicache-overlap</code> 的传输隐藏比例（如 Nsight Timeline），或在某一多轮配置下取得 <strong>&gt; 20% 吞吐或 TTFT 端到端净收益</strong>。</p>
+<h3 id="track-2投机解码speculative-decoding">Track 2：投机解码（Speculative Decoding）</h3>
+<p>低并发 Decode 受限于目标模型（<code>Qwen/Qwen3-8B</code>）权重访存带宽，单步只产 1 个 token，GPU 算力严重闲置。基于 <strong>Leviathan et al. (2022)</strong>，Track 2 引入同词表小模型 <strong><code>Qwen/Qwen3-0.6B</code></strong> 作为草稿模型（<code>--speculative-draft-model Qwen/Qwen3-0.6B --speculative-num-draft-tokens K</code>）：</p>
+<ol>
+<li><strong>草稿展开（Draft $K$ tokens）</strong>：维护草稿模型独立的轻量 KV 缓存（连续或小分页池），串行运行 $K$ 步小模型生成候选序列 $\tilde{x}_1, \dots, \tilde{x}_K$ 并保留草稿概率分布 $q_1, \dots, q_K$。</li>
+<li><strong>单次并行验证（Verify $K+1$ positions）</strong>：将上一步已确认的末位 token 连同 $K$ 个草稿 token 共 $K+1$ 个输入打包送入 <code>Qwen3-8B</code> 执行<strong>一次前向</strong>，利用目标模型低并发下的算力冗余，以近乎单步 Decode 的时间一次性算出 $K+1$ 个位置的真实分布 $p_1, \dots, p_{K+1}$。</li>
+<li><strong>无损接收与 KV 回滚</strong>：
+<ul>
+<li><strong>贪婪模式（<code>temperature == 0</code>）</strong>：逐位比对 $\tilde{x}_j \stackrel{?}{=} \arg\max p_j$，输出必须与非投机路径<strong>逐 token 完全一致</strong>。</li>
+<li><strong>随机采样（<code>temperature &gt; 0</code>）</strong>：以概率 $\min\bigl(1, p_j(\tilde{x}_j)/q_j(\tilde{x}_j)\bigr)$ 接受 $\tilde{x}_j$；首次拒绝时从残差分布 $\text{norm}\bigl(\max(0, p_j - q_j)\bigr)$ 采样修正 token；若 $K$ 个全部接受，则额外从 $p_{K+1}$ 采样第 $K+1$ 个奖励 token。</li>
+<li><strong>严格回滚</strong>：设最终接受 $a \in [0, K]$ 个草稿 token（本轮共推进 $a+1$ 个 token），必须将<strong>目标模型的 <code>cache_seq_len</code>（及多分配的页）与草稿模型 KV 同步截断回滚</strong>至有效长度。</li>
+</ul>
+</li>
+</ol>
+<div class="formula-card"><div class="box-label">期望接受长度与目标模型前向缩减率</div>
+<p>设草稿单 token 期望接受率为 $\alpha$，每次草稿步数为 $K$，单步草稿与目标验证耗时比为 $c = T_{\text{draft}} / T_{\text{target}}$，则每轮验证的期望产出 token 数（Mean Accept Length）与净加速比为：</p>
+<p>\[\mathbb{E}[\tau] = \frac{1 - \alpha^{K+1}}{1 - \alpha}, \qquad \text{TargetForwards/Token} = \frac{1}{\mathbb{E}[\tau]}, \qquad \text{Speedup} = \frac{1 - \alpha^{K+1}}{(1 - \alpha)(K \cdot c + 1)}\]</p>
+</div>
+<div class="interactive-widget" data-widget="cs349d-spec-lab"></div>
+<p><strong>Track 2 满分与加分标准</strong>：① MMLU 精度与非投机基线误差在 <strong>±1 pp</strong> 以内；② <code>bench_serving</code> <code>conc=1</code> 下<strong>平均接受长度 &gt; 2.0</strong> 并给出随 $K$ 变化的扫描曲线；③ 实测统计每 token 目标模型前向次数显著低于 1.0（逼近 $1/\mathbb{E}[\tau]$）。<strong>Bonus（三选一）</strong>：(a) <strong>SpecInfer 树状并行验证</strong>（构造 top-k 候选树 + 自定义树拓扑注意力掩码，证明在相近验证代价下接受长度高于线性草稿）；(b) 接入现成 <strong>EAGLE-3 草稿头</strong>（<code>AngelSlim/Qwen3-8B_eagle3</code>，直接消费目标模型末层隐状态而非运行独立小模型）；(c) 在自选 <code>bench_serving</code> <code>conc=1</code> 配置上取得 <strong>≥ 20% TPOT 端到端降低</strong>。</p>
+<h3 id="track-3自定义系统研究提案quantitative-triple-门禁">Track 3：自定义系统研究提案（Quantitative Triple 门禁）</h3>
+<p>Track 3 面向调度算法（SLO 感知优先级、缓存感知准入、多租户公平性、短任务优先）、算子/量化（KV Cache FP8/INT8 量化、定制 Triton kernel）、受限结构化解码（FSM）或 Multi-LoRA 服务等开放方向。为了防止“造稻草人优化”，评分强制要求交付 <strong>量化三元组（Quantitative Triple）</strong>：</p>
+<ol>
+<li><strong>场景重要性实证</strong>：基于真实 trace、公开数据集或生产论文量化证明目标瓶颈值得做系统级改造（例如“某生产 trace 中 30% 请求 prompt &gt; 8K 且贡献了 70% 的 TTFT p99”）。</li>
+<li><strong>目标场景硬收益</strong>：相对 Milestone 3 默认引擎，在目标负载的吞吐或延迟（p50/p99）上实现 <strong>≥ 20%</strong> 显著提升。</li>
+<li><strong>非目标场景回归分析</strong>：在可能受损的对抗负载及 <code>bench_serving</code> 默认 WildChat 负载上实测回归幅度，证明副作用微小且可接受（如 &lt; 5% 或噪声范围内）。</li>
+</ol>
+<h3 id="四大里程碑-l4-标准启动命令与交付矩阵">四大里程碑 L4 标准启动命令与交付矩阵</h3>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># M1 基线 vs 连续批处理（Qwen3-4B / Qwen3-8B）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode batched
+
+<span class="hljs-comment"># M2 分页 KV + torch.compile + Extra-Credit CUDA Graph</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+    --mem-fraction-static 0.85 --page-size 32 --torch-compile \
+    --cuda-graph --cuda-graph-batch-sizes 1,2,4,8,16,32
+
+<span class="hljs-comment"># M3 分块预填充 + Radix 前缀缓存（默认开启，可用 --disable-radix-cache 对照）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+    --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512
+
+<span class="hljs-comment"># M4 Track 1 — HiCache 分层 KV 缓存（32 GiB CPU 锁页池 + 异步流重叠）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+    --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512 \
+    --cpu-cache-size-gb 32 --hicache-overlap
+
+<span class="hljs-comment"># M4 Track 2 — 投机解码（Qwen3-0.6B 草稿模型，K=5）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+    --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512 \
+    --speculative-draft-model Qwen/Qwen3-0.6B --speculative-num-draft-tokens 5
+</code></pre>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">里程碑</th>
+<th style="text-align:left">必选 CLI 标志</th>
+<th style="text-align:left">核心达标线（L4 + Qwen3-8B）</th>
+<th style="text-align:left">加分项（Extra Credit / Bonus）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>M1</strong></td>
+<td style="text-align:left"><code>--mode batched</code></td>
+<td style="text-align:left"><code>conc=16</code> 吞吐较 baseline 提升 <strong>5–7×</strong>（Qwen3-4B）</td>
+<td style="text-align:left">—</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>M2</strong></td>
+<td style="text-align:left"><code>--mode paged</code>, <code>--mem-fraction-static</code>, <code>--page-size</code>, <code>--torch-compile</code></td>
+<td style="text-align:left"><code>paged</code> ≥ <strong>2×</strong> M1 吞吐；<code>+compile</code> ≥ <strong>+10%</strong>；双 <code>--page-size</code> 对比；MMLU/GSM8K 无回归</td>
+<td style="text-align:left"><code>--cuda-graph</code> 较 <code>paged+compile</code> 再提速 <strong>≥ 20%</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>M3</strong></td>
+<td style="text-align:left"><code>--prefill-chunk-size</code>, <code>--disable-radix-cache</code></td>
+<td style="text-align:left">复现 unchunked OOM 与 chunked 完赛；<code>shared</code> ≥ <strong>2×</strong> 吞吐与 TTFT、<code>multiturn</code> ≥ <strong>50%</strong>；WildChat 无回归</td>
+<td style="text-align:left">解码期抢占回退（<strong>Retraction</strong>）消除 Decode OOM</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>M4</strong></td>
+<td style="text-align:left">Track 1: <code>--cpu-cache-size-gb</code><br>Track 2: <code>--speculative-draft-model</code>, <code>--speculative-num-draft-tokens</code><br>Track 3: 自定义一致风格 CLI</td>
+<td style="text-align:left">T1：复现 GPU 命中率悬崖并恢复高位<br>T2：MMLU ±1 pp、接受长度 <strong>&gt; 2.0</strong>、前向/token 下降<br>T3：场景论证 + 目标 <strong>≥ 20%</strong> + 非目标回归分析</td>
+<td style="text-align:left">T1：<code>--hicache-overlap</code> 隐藏证明或端到端 &gt; 20%<br>T2：Tree 验证 / <code>AngelSlim/Qwen3-8B_eagle3</code> / ≥ 20% TPOT 降低</td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h2 id="step-6-端到端排错手册与实战思考题"><span class="step-badge">Step 6</span> 端到端排错手册与实战思考题</h2>
+<p>跨 M1–M4 开发中最耗时的并非算法本身，而是<strong>不会立即报错、但悄悄破坏输出质量或在高并发下偶发崩溃的隐蔽系统 Bug</strong>。以下五类高频陷阱均直接对应 <code>miniengine/</code> 的真实代码路径：</p>
+<div class="takeaway"><p><strong>MiniEngine M1–M4 五大高频隐蔽 Bug 排查清单</strong></p>
+<ol>
+<li><strong>批准入页数超发（<code>scheduler.py</code> 第 204 行真实隐患）</strong>：starter 代码在 <code>_step_paged</code> 的 <code>while</code> 准入循环中检查 <code>if pool.num_free &lt; pool.pages_needed(len(req.input_ids)): break</code>，却没有减去同批先前已加入 <code>to_prefill</code> 请求即将消耗的页数！当多条等待请求同时入队且剩余页数恰好够单条、不够总和时，<code>paged_batched_prefill</code> 内部 <code>pool.allocate</code> 会直接抛出 <code>RuntimeError: KV pool exhausted</code>。修复方法：在循环内维护 <code>reserved_pages</code> 累加器。</li>
+<li><strong>RoPE <code>position_ids</code> 与 <code>cu_seqlens_k</code> 偏移错位</strong>：① M1 中误用 <code>max_cache_len</code> 而非各请求真实 <code>cl</code> 会让短序列生成乱码；② M3 分块预填充或前缀命中时，未把 <code>offset</code>（含 <code>matched_tokens</code>）加到 <code>position_ids</code>，或 FlashInfer <code>append_paged_kv_cache</code> 的 <code>positions</code> 与 <code>kv_last_page_len</code> 少算 1，会导致 MMLU 精度暴跌。排查手段：单请求贪婪解码下逐层比对 <code>baseline</code> 与新路径的 <code>logits</code> 最大绝对误差（BF16 下应 $\le 10^{-2}$）。</li>
+<li><strong>RadixCache <code>ref_count</code> 泄漏与半页覆写</strong>：客户端断连、请求在 Prefill 阶段直接命中 EOS、或触发 Retraction 时若漏调 <code>dec_lock_ref</code>，会导致树中出现永久不可驱逐的“僵尸页”，跑久了必然 OOM；若未按 <code>page_size</code> 向下取整截断而共享了尾页，并发请求将直接踩踏彼此的 KV 槽位。</li>
+<li><strong>投机解码 KV 回滚 Off-by-One 与全接受边界</strong>：当 $K$ 个草稿全部被接受时，目标模型实际产出了 $K+1$ 个新 token（$K$ 个草稿 + 1 个 bonus token），此时草稿模型的 KV 长度落后目标模型 1–2 个位置，下一轮草稿前必须把漏掉的已接受 token 补喂进草稿模型；反之若在第 $a < K$ 位拒绝，除了回退 <code>cache_seq_len</code>，还必须释放目标请求因本次投机验证跨页而<strong>多分配的物理页</strong>，否则会缓慢泄漏页面。</li>
+<li><strong>CUDA Graph 捕获期静默退化与 L4 显存红线</strong>：确认捕获区内绝无 <code>RotaryEmbedding.forward()</code>（改 <code>forward_indexed</code>）、无 <code>sample_token()</code>、无动态 <code>torch.tensor(...)</code> 分配；确认 <code>n_pad</code> 填充槽位写入 <code>SCRATCH_PAGE</code> 的<strong>不同偏移</strong>；在 24 GB L4 上 <code>--mem-fraction-static</code> 建议设 <code>0.80–0.85</code>，若同时开启 <code>--cuda-graph</code>（多桶工作缓冲）与 FlashInfer 128 MB 工作区，过高比例会挤爆激活空间导致首轮 Prefill OOM。</li>
+</ol>
+</div>
+<h3 id="实战思考与调试挑战">实战思考与调试挑战</h3>
+<details class="problem-details"><summary>实战思考题 1：为什么 M1 批处理中 <code>attention_mask</code> 掩盖的是 <code>[cl, max_cache_len)</code> 而不是 <code>[cl + 1, max_cache_len + 1)</code>？</summary><div class="details-body"><p><strong>解析：</strong>
+审视 <code>engine.py</code> 第 446–474 行与 <code>model.py</code> 第 378–380 行的执行顺序即可定位真相：</p>
+<ol>
+<li>在进入 <code>self.model()</code> 之前，<code>batched_decode</code> 已将所有请求的历史 KV 右填充至统一长度 <code>max_cache_len</code>，此时请求 $i$ 的有效历史位于 $[0, \text{cl}_i)$，填充的零向量位于 $[\text{cl}_i, \text{max\_cache\_len})$。</li>
+<li>进入 <code>Attention.forward</code> 后，新生成的单 token 对应的 <code>k, v</code>（长度为 1）通过 <code>torch.cat([kv_cache[0], k], dim=2)</code> 被<strong>追加在填充区之后</strong>，也就是索引 <code>max_cache_len</code> 处！</li>
+<li>因此拼接后总长度为 <code>max_cache_len + 1</code>，其中索引 <code>max_cache_len</code> 是刚刚算出的有效当前 token，绝不能被掩盖；夹在中间的 $[\text{cl}_i, \text{max\_cache\_len})$ 才是必须置为 $-\infty$ 的 padding 缝隙。同理，前向结束后也必须把 <code>[:, :, :cl, :]</code> 与 <code>[:, :, -1:, :]</code> 拼回以剔除中间空洞。</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>实战思考题 2：在 NVIDIA L4 (24 GB) 上运行 Qwen3-8B（<code>--mem-fraction-static 0.85 --page-size 32</code>），如何计算触发 M4 Track 1 “GPU-only 命中率悬崖”所需的最小多轮负载规模？</summary><div class="details-body"><p><strong>解析：</strong></p>
+<ol>
+<li><strong>计算 GPU KV 池总容量</strong>：前文已推导 Qwen3-8B 单 token KV 为 $144\text{ KiB}$，<code>page_size=32</code> 时每页 $4.5\text{ MiB}$。L4 24 GB 上 <code>--mem-fraction-static 0.85</code> 扣除 ~16.4 GB 权重后余约 $4.0\text{ GB}$ KV 池，总计约 $846$ 可用页 $\approx 27{,}072$ tokens。</li>
+<li><strong>推导悬崖触发条件</strong>：设 <code>bench_cache.py --workload multiturn</code> 配置 $S$ 个并发活跃会话、每轮新增 token（用户输入 + 助手回复）平均为 $\Delta L$（例如 <code>--max-tokens 128</code> 加上提问与模板约 $\Delta L \approx 160$ tokens，首轮系统提示 ~100 tokens）。到第 $t$ 轮时，全机需要同时驻留以供下一轮命中的总工作集约为 $W(t) \approx S \cdot (100 + t \cdot \Delta L)$。</li>
+<li><strong>构造明确悬崖</strong>：当且仅当工作集跨越 HBM 池容量 $C_{\text{GPU}} \approx 27\text{K}$ 时，LRU 会在会话 $s$ 的第 $t$ 轮到来前将其第 $t-1$ 轮的缓存页驱逐，导致命中率断崖下跌。若取 <code>S = 32</code>（<code>--num-sessions 32 --concurrency 32</code>），第 1 轮总工作集仅 $32 \times 260 \approx 8.3\text{K} \ll 27\text{K}$（turn 1 命中率 ≥ 70%）；到第 6 轮时工作集膨胀至 $32 \times 1060 \approx 33.9\text{K} > 27\text{K}$，LRU 开始循环换出最老会话，末轮命中率骤降至 &lt; 20%。此时启用 <code>--cpu-cache-size-gb 32</code>（约 7,100 页 $\approx 227\text{K}$ tokens，接近 GPU 池 8–10×），全轮次工作集完全落入 CPU 层，命中率即可恢复至高位。</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>实战思考题 3：在 Milestone 3 中实现 <code>RadixCache.insert_and_return(tokens, pages)</code> 时，为什么并发请求必须返回 <code>redundant_pages</code> 而不是直接覆盖树中已有节点的 <code>pages</code>？</summary><div class="details-body"><p><strong>解析：</strong>
+假设请求 A 和请求 B 几乎同时到达且共享相同的 2048-token 前缀（64 页），此时树为空，因此 A 和 B 均未命中缓存，各自向 <code>KVMemoryPool</code> 申请了 64 个物理页并独立完成 Prefill。</p>
+<ol>
+<li>请求 A 先结束，将 64 个物理页插入 RadixTree；随后新来的请求 C 命中了这 64 页并调用 <code>inc_lock_ref</code> 锁住了该节点，此时请求 C 正在 GPU 上通过这 64 个物理页号执行注意力计算。</li>
+<li>如果请求 B 结束插入时<strong>直接用 B 的物理页号覆盖树中节点并释放旧页</strong>，就会把请求 C 正在读取的物理页提前归还给空闲链表，一旦被新请求分配覆写，请求 C 的注意力计算立刻崩溃或产出乱码！</li>
+<li>正确做法是：<strong>保留树中已存在的权威页号（保持与在途锁定请求 C 一致）</strong>，把请求 B 手里内容等价但多余的 64 个物理页收集到 <code>redundant_pages</code> 列表返回给调用方，由调用方安全 <code>pool.free(redundant_pages)</code>。</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>实战思考题 4：在 Track 2 投机解码中，假设 Qwen3-0.6B 对 Qwen3-8B 的单步接受率 $\alpha = 0.75$，单步延迟比 $c = T_{\text{draft}} / T_{\text{target}} = 0.10$。对比 $K=3, 5, 8$ 时的理论净加速比，并说明为什么当并发从 <code>conc=1</code> 升到 <code>conc=16</code> 时投机解码反而可能变慢？</summary><div class="details-body"><p><strong>解析：</strong></p>
+<ol>
+<li><strong>定量计算最优 $K$</strong>：利用 $\text{Speedup}(K) = \frac{1 - \alpha^{K+1}}{(1-\alpha)(Kc+1)}$：
+<ul>
+<li>$K=3$：$\mathbb{E}[\tau] = \frac{1 - 0.75^4}{0.25} = 2.734$，单轮相对耗时 $3 \times 0.10 + 1 = 1.30$，净加速 $= 2.734 / 1.30 = \mathbf{2.10\times}$。</li>
+<li>$K=5$：$\mathbb{E}[\tau] = \frac{1 - 0.75^6}{0.25} = 3.288$，单轮相对耗时 $5 \times 0.10 + 1 = 1.50$，净加速 $= 3.288 / 1.50 = \mathbf{2.19\times}$（甜点区，目标前向/token 仅 $0.304$）。</li>
+<li>$K=8$：$\mathbb{E}[\tau] = \frac{1 - 0.75^9}{0.25} = 3.700$，单轮相对耗时 $8 \times 0.10 + 1 = 1.80$，净加速 $= 3.700 / 1.80 = \mathbf{2.06\times}$（长链接受概率呈指数衰减，边际收益低于草稿串行开销）。</li>
+</ul>
+</li>
+<li><strong>高并发反转机理</strong>：上述公式隐含一个关键前提——目标模型验证 $K+1$ 个 token 的耗时 $T_{\text{verify}}(B, K+1)$ 与单 token 解码耗时 $T_{\text{target}}(B, 1)$ 近似相等。在 <code>conc=1</code> 时，批大小仅从 $1$ 变为 $K+1=6 \ll B_{\text{ridge}}$，目标前向仍处于内存带宽瓶颈区，额外 $K$ 个验证 token 几乎免费。但当 <code>conc=16</code> 且 $K=5$ 时，验证步的总 token 数暴涨至 $16 \times 6 = 96$，线性层与注意力 KV 读写开始向计算受限区逼近，$T_{\text{verify}}(16, 6)$ 显著大于 $T_{\text{target}}(16, 1)$；叠加草稿模型显存挤占 KV 池容量及被拒绝 token 的无效算力浪费，高并发下投机解码的净吞吐收益会迅速缩水甚至反转。</li>
+</ol>
+</div></details>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../gpu-multitenancy/"><span class="pager-dir">← 上一章 (Part 9)</span><span class="pager-title">GPU OS 与多租户 (L18)</span></a>
+        <div></div>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#step-1-starter-codebase-架构全图与评测框架">Step 1 Starter Codebase 架构全图与评测框架</a></li><li class="toc-h3"><a href="#九大核心模块职责速查">九大核心模块职责速查</a></li><li class="toc-h3"><a href="#三套基准测试与正确性门禁">三套基准测试与正确性门禁</a></li><li class="toc-h2"><a href="#step-2-milestone-1静态批处理与连续批处理orca">Step 2 Milestone 1：静态批处理与连续批处理（Orca）</a></li><li class="toc-h3"><a href="#核心瓶颈为什么-baseline-的-gpu-几乎全程空转">核心瓶颈：为什么 Baseline 的 GPU 几乎全程空转？</a></li><li class="toc-h3"><a href="#part-a右填充-batched-decode-与注意力掩码机制">Part A：右填充 Batched Decode 与注意力掩码机制</a></li><li class="toc-h3"><a href="#part-b从静态批处理升级到迭代级连续批处理orca">Part B：从静态批处理升级到迭代级连续批处理（Orca）</a></li><li class="toc-h2"><a href="#step-3-milestone-2pagedattention静态-kv-池与编译图加速">Step 3 Milestone 2：PagedAttention、静态 KV 池与编译/图加速</a></li><li class="toc-h3"><a href="#part-a静态分页池-kvmemorypoolminienginekvmemorypoolpy">Part A：静态分页池 KVMemoryPool（miniengine/kv_memory_pool.py）</a></li><li class="toc-h3"><a href="#part-bpagedattention-与-packed-varlen-batched-prefill">Part B：PagedAttention 与 Packed Varlen Batched Prefill</a></li><li class="toc-h3"><a href="#part-c消除小算子启动开销torchcompile-cuda-graphs">Part C：消除小算子启动开销（torch.compile + CUDA Graphs）</a></li><li class="toc-h2"><a href="#step-4-milestone-3分块预填充chunked-prefill与-radix-前缀缓存">Step 4 Milestone 3：分块预填充（Chunked Prefill）与 Radix 前缀缓存</a></li><li class="toc-h3"><a href="#part-a分块预填充--prefill-chunk-size-n">Part A：分块预填充（--prefill-chunk-size N）</a></li><li class="toc-h3"><a href="#part-bradix-前缀缓存miniengineradixcachepy">Part B：Radix 前缀缓存（miniengine/radix_cache.py）</a></li><li class="toc-h3"><a href="#bonus解码期抢占回退retraction">Bonus：解码期抢占回退（Retraction）</a></li><li class="toc-h2"><a href="#step-5-milestone-4前沿系统特性三选一全赛道深度解析">Step 5 Milestone 4：前沿系统特性三选一（全赛道深度解析）</a></li><li class="toc-h3"><a href="#track-1hicache-分层-kv-缓存gpu-hbm-cpu-锁页-dram">Track 1：HiCache 分层 KV 缓存（GPU HBM + CPU 锁页 DRAM）</a></li><li class="toc-h3"><a href="#track-2投机解码speculative-decoding">Track 2：投机解码（Speculative Decoding）</a></li><li class="toc-h3"><a href="#track-3自定义系统研究提案quantitative-triple-门禁">Track 3：自定义系统研究提案（Quantitative Triple 门禁）</a></li><li class="toc-h3"><a href="#四大里程碑-l4-标准启动命令与交付矩阵">四大里程碑 L4 标准启动命令与交付矩阵</a></li><li class="toc-h2"><a href="#step-6-端到端排错手册与实战思考题">Step 6 端到端排错手册与实战思考题</a></li><li class="toc-h3"><a href="#实战思考与调试挑战">实战思考与调试挑战</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  <script src="../assets/widgets.js"></script>
+</body>
+</html>
