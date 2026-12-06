@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lecture 18：GPU 多租户与资源隔离——LithOS、Prism 与 Fork in the Road · 交互精学版 · Stanford CS349D</title>
+  <meta name="description" content="TPC 空间窃取微架构调度、kvcached 显存气球模型与 Serverless 冷启动" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../lec18-multitenancy/" class="">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link active" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Lec 18 · 交互精学版 · Stanford CS349D</div>
+        <h1 class="chapter-title">Lecture 18：GPU 多租户与资源隔离——LithOS、Prism 与 Fork in the Road</h1>
+        <p class="chapter-subtitle">TPC 空间窃取微架构调度、kvcached 显存气球模型与 Serverless 冷启动</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../../lec18-multitenancy/">切换至完整精译版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>从单租户独占推理迈向百模型共置的现代 AI 云平台，核心瓶颈并不在单个注意力算子，而在于<strong>GPU 缺乏操作系统级的计算抢占原语与弹性显存虚拟化层</strong>。本精学导读将系统串联 Lecture 18 的三篇核心论文——<strong>LithOS</strong>（SOSP 2025）、<strong>Prism / <code>kvcached</code></strong>（<code>arXiv:2505.04021</code>）与 <strong>Fork in the Road</strong>（OSDI 2025），通过定量数学推导、硬件微架构图解、交互式显存气球模拟与 <code>CS349D-MiniEngine</code> 接口剖析，帮你彻底掌握多租户 GPU 操作系统的设计本质。</p>
+<div class="guide-hero-grid"><div class="guide-card accent-blue"><div class="guide-card-title">算力 OS 层 · LithOS (SOSP 2025)</div>
+<p>以 Rust 在驱动边界透明拦截 <code>cuLaunchKernel</code>，通过 <strong>TPC 调度与窃取</strong>、<strong>硬件对齐 Kernel Atomizer</strong>、<strong>Right-Sizing</strong> 与 <strong>功耗调控</strong>，解决 MPS 队头阻塞与 MIG 静态碎片。</p>
+</div>
+<div class="guide-card accent-green"><div class="guide-card-title">显存虚拟化 · Prism / kvcached</div>
+<p>利用 <strong>CUDA VMM（2 MB 物理页）</strong> 与两级虚拟地址映射，在不改动引擎内核与 CUDA Graph 的前提下实现 <strong>GPU 显存气球</strong>，统一多模型空间共享与时间复用。</p>
+</div>
+<div class="guide-card accent-amber"><div class="guide-card-title">冷启动全栈 · Fork in the Road</div>
+<p>汲取 AFaaS（OSDI 2025）生产级冷启动三大延迟根源（控制面、并发竞争、用户初始化），协同 <strong><code>cudaCheckpoint</code> / GPU CoW</strong> 消除 Serverless GPU 秒级冷启动。</p>
+</div>
+<div class="guide-card accent-red"><div class="guide-card-title">实战演进 · MiniEngine 多租户化</div>
+<p>对照 <code>miniengine/kv_memory_pool.py</code> 静态池与 <code>SCRATCH_PAGE = 0</code> 约束，推导单租户引擎平滑接入 <code>kvcached</code> 与 LithOS 的精准改造边界。</p>
+</div></div>
+<hr>
+<h2 id="step-1-全栈背景与统计复用数学推导为什么静态切分必然浪费-hbm"><span class="step-badge">Step 1</span> 全栈背景与统计复用数学推导：为什么静态切分必然浪费 HBM？</h2>
+<p>在生产级多模型推理集群中，服务商往往需要在有限的高带宽显存（HBM） GPU 上同时保持大量长尾模型的在线可用性（平均占空比常低于 $30\%$），同时又要满足突发流量下的严格 TTFT 与 TPOT SLO。然而，在硬件层面，NVIDIA GPU 缺乏类似 CPU 的微秒级时钟中断抢占与低开销 4 KB 硬件缺页虚拟化；在软件层面，vLLM 与 SGLang 等引擎启动时默认通过 <code>cudaMalloc</code> 静态圈占 $85\%\text{–}90\%$ 物理 HBM。</p>
+<p>这直接制造了一个尖锐的容量悖论：<strong>静态预留按“单模型最坏峰值之和”买单，而物理负载实际运行在“聚合均值”附近</strong>。</p>
+<h3 id="定量推导sum-max-vi-vs-mathbbeleftsum-viright-与统计复用增益">定量推导：$\sum \max V_i$ vs $\mathbb{E}\left[\sum V_i\right]$ 与统计复用增益</h3>
+<p>设一张（或一组）共享 GPU 上共置了 $K$ 个异构模型/租户，模型 $i \in \{1, \dots, K\}$ 在任意时刻的瞬时显存（KV Cache）或算力需求为随机变量 $V_i$，其均值 $\mathbb{E}[V_i] = \mu_i$、标准差为 $\sigma_i$（为便于对比，先设各模型同分布：$\mu_i = \mu$、$\sigma_i = \sigma$，变异系数 $\text{CV} = \sigma / \mu$，突发推理通常 $\text{CV} \ge 1$）。若要求每个模型在 $1 - \alpha$ 置信水平（例如 $99\%$ SLO，对应正态上分位数 $z_\alpha \approx 2.33$）下不发生显存溢出或排队阻塞，则单模型峰值包络近似为 $\max V_i \approx \mu + z_\alpha \sigma$：</p>
+<ol>
+<li><strong>静态独立切分（Static Partitioning）的容量陷阱</strong>：
+由于各引擎无法跨边界借用彼此空闲的 HBM，系统必须按各模型各自峰值之和进行配置：</li>
+</ol>
+<p>\[C_{\text{static}} = \sum_{i=1}^{K} \max V_i = K(\mu + z_\alpha \sigma) = \mathbb{E}\left[\sum_{i=1}^{K} V_i\right] + K z_\alpha \sigma\]</p>
+<p>当 $\text{CV} = 1.5$、$z_\alpha = 2.33$ 时，静态峰值配置高达平均需求 $\mathbb{E}[\sum V_i] = K\mu$ 的 $1 + 2.33 \times 1.5 = 4.495\times$——意味着集群超过 <strong>$77\%$ 的物理 HBM 长期处于“被预留却空转”的浪费状态</strong>！</p>
+<ol start="2">
+<li><strong>共享弹性池（Elastic Shared Pool）的容量压缩</strong>：
+若 $K$ 个模型共享同一个可动态调度物理页的显存池，系统只需保证聚合需求 $S = \sum_{i=1}^{K} V_i$ 不超过池容量。其期望仍为 $\mathbb{E}[S] = \mathbb{E}\left[\sum_{i=1}^K V_i\right] = K\mu$；而当任意两个不同模型的需求相关系数为 $\rho \in [0, 1]$ 时，聚合方差为：</li>
+</ol>
+<p>\[\mathrm{Var}(S) = \sum_{i=1}^{K} \mathrm{Var}(V_i) + \sum_{i \neq j} \mathrm{Cov}(V_i, V_j) = K\sigma^2 + K(K-1)\rho\sigma^2\]</p>
+<p>因此，在相同 $1 - \alpha$ SLO 保证下，共享弹性池所需容量为：</p>
+<p>\[C_{\text{shared}}(\rho) = \mathbb{E}\left[\sum_{i=1}^{K} V_i\right] + z_\alpha \sigma \sqrt{K + K(K-1)\rho}\]</p>
+<ol start="3">
+<li><strong>容量节省比与 Bursty-Group 相关性折损</strong>：</li>
+</ol>
+<p>\[\mathcal{G}(K, \rho, \text{CV}) = \frac{C_{\text{static}}}{C_{\text{shared}}(\rho)} = \frac{1 + z_\alpha \cdot \text{CV}}{1 + z_\alpha \cdot \text{CV} \cdot \sqrt{\frac{1 + (K-1)\rho}{K}}}\]</p>
+<ul>
+<li><strong>独立突发极限（$\rho = 0$）</strong>：峰值冗余从 $O(K)$ 压缩至 $O(\sqrt{K})$。当 $K=8, \text{CV}=1.5$ 时，$C_{\text{static}} = 36\mu$ 而 $C_{\text{shared}}(0) \approx 17.9\mu$，直接省下超过 <strong>$50\%$ 的 GPU 硬件需求</strong>。</li>
+<li><strong>Bursty-Group 相关性惩罚（$\rho > 0$）</strong>：当 $K \to \infty$ 时，根号项收敛至 $\sqrt{\rho}$ 而非 $0$！Prism 在生产集群追踪中发现，多组关联模型往往同时突发（即 <strong>Bursty-Group</strong> 效应，$\rho > 0$）。这说明仅靠单机显存弹性化还不够，集群调度器必须协同执行<strong>反相关性放置（anti-correlated placement）</strong>，把同属一条业务链的关联模型打散到不同物理节点。</li>
+</ul>
+<hr>
+<h2 id="step-2-多租户-gpu-os-全景架构图lithos-prism-kvcached-协同栈"><span class="step-badge">Step 2</span> 多租户 GPU OS 全景架构图：LithOS × Prism (<code>kvcached</code>) 协同栈</h2>
+<p>为什么单有显存共享或单有算力调度都不完整？因为 GPU 多租户面临两条正交的物理资源通道：<strong>计算与功耗平面（TPC / SM / 频率）</strong>以及<strong>显存与虚拟地址平面（HBM 物理页 / CUDA VMM）</strong>。下图展示了将 <strong>Prism (<code>kvcached</code>)</strong> 与 <strong>LithOS</strong> 叠合在单一物理 GPU 上的完整 GPU OS 架构：</p>
+<pre><code class="hljs language-text">+-----------------------------------------------------------------------------+
+|  多引擎租户层（未修改框架代码，保持 CUDA Graph 与 PagedAttention 地址不变）      |
+|  +----------------------------------+  +----------------------------------+ |
+|  | 租户 A: vLLM 引擎 (低延迟 Decode) |  | 租户 B: SGLang 引擎 (长 Prefill)  | |
+|  |  eTensor 虚拟池: VA [0x1000..]   |  |  eTensor 虚拟池: VA [0x8000..]   | |
+|  +-----------------+----------------+  +-----------------+----------------+ |
++--------------------|-------------------------------------|------------------+
+                     | CUDA VMM 控制路径                    | cuLaunchKernel()
+                     v                                     v
++------------------------------------+  +-------------------------------------+
+| 显存虚拟化层: Prism (kvcached)      |  | 算力 OS 层: LithOS (Rust 驱动拦截层)  |
+| - 1级: cuMemAddressReserve 连续VA  |  | - TPC Scheduler &amp; TPC Stealing      |
+| - 2级: 2MB 物理页动态映射/回收      |  | - Kernel Atomizer (b = k * M * w)   |
+|   cuMemMap / cuMemUnmap (零拷贝)   |  | - Hardware Right-Sizing (-25% TPC)  |
+| - 跨进程句柄共享 + Best-Fit 紧凑分配 |  | - Transparent Power Mgmt (-25% 能耗)|
++--------------------+---------------+  +------------------+------------------+
+                     |                                     | 硬件 TPC Mask + Atoms
+                     v                                     v
++-----------------------------------------------------------------------------+
+|  NVIDIA GPU 硬件微架构层（以 80 GB H100 / 多 TPC 拓扑为例）                    |
+|  +-------------+ +-------------+ +-------------+         +----------------+ |
+|  | TPC 0 (2SM) | | TPC 1 (2SM) | | ... TPC N-1 |  &lt;---&gt;  | 共享 L2 Cache  | |
+|  | 租户 A 绑定  | | 租户 A-&gt;B窃取| | 租户 B 绑定  |         | &amp; HBM 控制器   | |
+|  +-------------+ +-------------+ +-------------+         +-------+--------+ |
+|  物理 HBM 2 MB Slab 池: [权重A][权重B][2MB KV物理页自由流转区: 零拷贝重映射]   |
++-----------------------------------------------------------------------------+
+</code></pre>
+<div class="callout"><p><strong>系统架构核心洞察：计算平面与显存平面的正交解耦</strong></p>
+<p>仅部署 <strong>Prism (<code>kvcached</code>)</strong> 只能保证两个引擎弹性共享 48 GB 空闲 HBM 而不 OOM，但当租户 B 发射长上下文 Prefill 巨型内核时，依然会在硬件队列和 HBM 带宽上把租户 A 的 Decode TPOT 拖垮；反之，仅部署 <strong>LithOS</strong> 只能保证租户 A 的算力不被阻塞、TPC 得到高效窃取，却无法打破 <code>cudaMalloc</code> 静态划归的 24 GB + 24 GB 显存墙。<strong>LithOS（算力/TPC/功耗 OS）+ Prism（CUDA VMM 显存气球）</strong> 的上下正交组合，才构成了真正意义上的多租户 GPU 操作系统底座。</p>
+</div>
+<hr>
+<h2 id="step-3-lithos-深度剖析tpc-窃取与硬件对齐-kernel-atomizer"><span class="step-badge">Step 3</span> LithOS 深度剖析：TPC 窃取与硬件对齐 Kernel Atomizer</h2>
+<p><strong>LithOS</strong>（SOSP 2025, <code>arXiv:2504.15465</code>, CMU &amp; Meta）完全使用 <strong>Rust</strong> 编写，以透明用户态拦截层介入 ML 框架（PyTorch / TensorRT / vLLM）与闭源 NVIDIA 驱动之间，拦截 <code>cuLaunchKernel</code> 等异步 API，无需修改源码或 PTX。</p>
+<h3 id="31-为什么-mps-与-mig-都不行微架构视角的对照">3.1 为什么 MPS 与 MIG 都不行？微架构视角的对照</h3>
+<ul>
+<li><strong>NVIDIA MIG</strong>：在硬件层面把 GPC/TPC 与 HBM 控制器切死（如 <code>1g.10gb</code>, <code>3g.40gb</code>）。隔离性极强，但分区只能在无负载时重配（秒级开销），导致<strong>空闲 TPC 无法跨实例借用</strong>。</li>
+<li><strong>NVIDIA MPS</strong>：多个进程共享同一 GPU 上下文与硬件队列，仅支持粗粒度的 <code>CUDA_MPS_ACTIVE_THREAD_PERCENTAGE</code> 上限。一旦吞吐型任务发射包含数千个 Thread Blocks（CTAs）的巨型内核，硬件 GigaThread Engine 缺乏抢占能力，高优先级小内核只能承受灾难性的<strong>队头阻塞（Head-of-Line Blocking）</strong>。</li>
+</ul>
+<h3 id="32-四大核心机制拆解">3.2 四大核心机制拆解</h3>
+<ol>
+<li>
+<p><strong>TPC 调度器与动态 TPC 窃取（TPC Scheduler &amp; Stealing）</strong>：
+现代 NVIDIA GPU 以 <strong>TPC（Texture Processing Cluster，每 TPC 含 2 个 SM）</strong> 为基本空间屏蔽粒度。LithOS 借助底层硬件 TPC 掩码（类似 <code>libsmctrl</code> 的硬件级位图控制），在每次内核发射时精准限定其可使用的物理 TPC 集合。</p>
+<ul>
+<li><strong>Work-Conserving TPC Stealing</strong>：当租户 A 处于请求间隙或 CPU 预处理阶段时，调度器瞬时将租户 A 闲置的 TPC 借给租户 B（如后台训练或大 Batch Prefill）；当租户 A 新请求到达时，立刻触发回收。</li>
+</ul>
+</li>
+<li>
+<p><strong>硬件对齐透明内核原子化（Hardware-Aligned Kernel Atomizer）</strong>：
+如果租户 B 借用全卡 TPC 发射了一个耗时 $12\text{ ms}$ 的巨型 GEMM 内核，单纯改下一轮的 TPC 掩码救不了已经进入硬件队列的这个巨型内核。为此，LithOS 在 <code>cuLaunchKernel(func, gridDim, ...)</code> 边界透明拦截大网格内核（总计 $G$ 个 Thread Blocks），在不重编译 PTX 的前提下，将其切分为若干个仅含 $b \ll G$ 个 Thread Blocks 的子任务——<strong>原子（Atoms）</strong>，并保持浅队列发射，使每个 Atom 的执行时间被压制在几十至百余微秒。</p>
+<p><strong>关键工程细节——硬件对齐消除波尾量化（Wave Quantization）</strong>：
+设内核分配了 $M$ 个 TPC，每个 TPC 因寄存器与 Shared Memory 占用可并发驻留 $w$ 个 Thread Blocks（即单波满载槽位数为 $M \cdot w$），单波执行耗时为 $t_w$。</p>
+<ul>
+<li><strong>不对齐切分的代价</strong>：若任意选取 Atom 大小 $b$（不是 $M \cdot w$ 的整数倍），每个 Atom 的最后一波都会空转大量空闲 TPC 槽位，使总执行时间成倍膨胀！</li>
+<li><strong>硬件对齐最优公式</strong>：令 $b = k \cdot (M \cdot w)$（$k \in \mathbb{Z}^+$），保证每个 Atom 恰好打满 $k$ 个整数波。设单次 Atom 发射的软件开销为 $c_{\text{launch}}$，调度器切换开销为 $T_{\text{sched}}$，则：
+<ul>
+<li><strong>最坏抢占尾延迟</strong>：高优先级任务到达时最多等待当前单个在飞 Atom 完成：</li>
+</ul>
+</li>
+</ul>
+</li>
+</ol>
+<p>\[T_{\text{preempt}}(k) \le k \cdot t_w + T_{\text{sched}}\]</p>
+<pre><code> - &lt;strong&gt;相对吞吐损耗&lt;/strong&gt;：消除了波尾浪费后，额外代价仅来自切分发射开销：
+</code></pre>
+<p>\[\epsilon(k) = \frac{T_{\text{total}} - T_{\text{kernel}}}{T_{\text{kernel}}} \approx \frac{c_{\text{launch}}}{k \cdot t_w}\]</p>
+<p>联立 SLO 延迟预算 $\Delta_{\text{SLO}}$ 与吞吐损失上限 $\epsilon_{\max}$，即可锁定最优整数波数 $k$ 的可行域：</p>
+<p>\[\frac{c_{\text{launch}}}{\epsilon_{\max} \cdot t_w} \;\le\; k \;\le\; \frac{\Delta_{\text{SLO}} - T_{\text{sched}}}{t_w}\]</p>
+<ol start="3">
+<li><strong>轻量级硬件右尺寸化（Hardware Right-Sizing）</strong>：
+Memory-Bound 算子（如小 Batch LLM Decode）往往在占用 $30\%\text{–}40\%$ TPC 时即已打满 HBM 显存带宽墙。LithOS 在线监测同一算子 Atom 在不同 TPC 数量下的延迟缩放曲线，一旦发现增加 TPC 带来的加速比低于阈值，立即将其收缩至最小必要 TPC 数，释放多余 TPC 给共置租户。实验表明：Right-Sizing 仅以 <strong>$<4\%$</strong> 的轻微性能代价，平均节省 <strong>$25\%$ GPU 算力容量</strong>。</li>
+<li><strong>透明功耗管理（Transparent Power Management）</strong>：
+基于对所有在飞 Atoms 算术强度与访存特征的实时观测，LithOS 动态调控虚拟化频率（DVFS）与功率上限，在非计算受限窗口削减动态功耗（$P_{\text{dyn}} \propto C V^2 f$），仅以 <strong>$7\%$</strong> 性能代价平均节省 <strong>$25\%$ 能耗</strong>。</li>
+</ol>
+<p><strong>LithOS 核心评测表现</strong>：</p>
+<ul>
+<li><strong>多模型推理共置（Inference Stacking）</strong>：尾延迟相比 NVIDIA MPS 降低 <strong>$13\times$</strong>；相比此前最优 SotA 降低 <strong>$3\times$</strong>，同时聚合吞吐提升 <strong>$1.6\times$</strong>。</li>
+<li><strong>推理-训练混合共置（Hybrid Stacking）</strong>：尾延迟相比 MPS 降低 <strong>$4.7\times$</strong>；相比 SotA 降低 <strong>$1.18\times$</strong>，聚合吞吐提升 <strong>$1.35\times$</strong>。</li>
+</ul>
+<hr>
+<h2 id="step-4-prism-kvcached-深度剖析cuda-vmm-2-mb-物理页气球与交互模拟"><span class="step-badge">Step 4</span> Prism (<code>kvcached</code>) 深度剖析：CUDA VMM 2 MB 物理页气球与交互模拟</h2>
+<p><strong>Prism</strong>（<code>arXiv:2505.04021</code>）及其开源显存气球驱动 <strong><code>kvcached</code></strong>（<code>github.com/ovg-project/kvcached</code>，已部署于 <strong>$10{,}000+$ GPUs</strong> 生产集群），解决了多 LLM 共置（例如 <strong>vLLM 与 SGLang 同卡共置</strong>）时静态预分配导致显存死锁的问题。</p>
+<h3 id="41-交互实验直观对比静态切分与-prism-显存气球">4.1 交互实验：直观对比静态切分与 Prism 显存气球</h3>
+<p>在下方模拟器中（80 GB H100，模型 A 与 B 各占 16 GB 权重，共享 48 GB KV Pool），拖动滑块模拟非对称突发（如 A=36 GB, B=8 GB）与同步过载（如 A=30 GB, B=30 GB）：</p>
+<div data-widget="cs349d-balloon-sim"></div>
+<h3 id="42-cuda-vmm2-mb-物理页与两级零拷贝虚拟地址映射机制">4.2 CUDA VMM（2 MB 物理页）与两级零拷贝虚拟地址映射机制</h3>
+<p><code>kvcached</code> 能够让 vLLM 和 SGLang 在<strong>不重启进程、不改写 PagedAttention / FlashInfer 内核、不破坏 CUDA Graph 捕获地址</strong>的前提下弹性借还显存，核心秘密在于用 <strong>CUDA Virtual Memory Management (VMM) API</strong> 彻底解耦“连续虚拟地址”与“离散物理页”：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">VMM 操作阶段</th>
+<th style="text-align:left">核心 CUDA Driver API</th>
+<th style="text-align:left">底层动作与工程语义</th>
+<th style="text-align:left">耗时与零拷贝特性</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>1. 虚拟地址静态保留</strong></td>
+<td style="text-align:left"><code>cuMemAddressReserve</code></td>
+<td style="text-align:left">为每个推理引擎保留覆盖全卡最大可能容量的<strong>连续虚拟地址段（VA）</strong>，封装为 PyTorch <strong><code>eTensor</code></strong> 暴露给引擎。</td>
+<td style="text-align:left"><strong>0 字节物理 HBM 消耗</strong>；基址指针终身不变，CUDA Graph 绝对安全。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>2. 2 MB 物理页池创建</strong></td>
+<td style="text-align:left"><code>cuMemCreate</code></td>
+<td style="text-align:left">按硬件最小分配粒度 $P_{\text{vmm}} = 2\text{ MB}$ 分配物理显存句柄 <code>CUmemGenericAllocationHandle</code>。</td>
+<td style="text-align:left">对齐 GPU 硬件大页，避免 4 KB 页表膨胀与 TLB 抖动。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>3. 跨进程句柄流转</strong></td>
+<td style="text-align:left"><code>cuMemExportToShareableHandle</code> / <code>cuMemImportFromShareableHandle</code></td>
+<td style="text-align:left">在同卡共置的 vLLM 进程与 SGLang 进程之间传递 2 MB 物理页句柄所有权。</td>
+<td style="text-align:left">仅传递文件描述符/句柄元数据，<strong>无 HBM 数据拷贝</strong>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>4. 气球放气（按需扩容）</strong></td>
+<td style="text-align:left"><code>cuMemMap</code> + <code>cuMemSetAccess</code></td>
+<td style="text-align:left">当逻辑 KV 页触及未映射 VA 区间时，按需将空闲 2 MB 物理块挂载至该虚拟地址并开启 GPU 读写权限。</td>
+<td style="text-align:left">单次映射 $t_{\text{map}} \approx 80\;\mu\text{s}$，配合后台预映射水位线，对解码 TPOT 开销 $<0.03\%$。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>5. 气球充气（弹性回收）</strong></td>
+<td style="text-align:left"><code>cuMemUnmap</code> + <code>cuMemRelease</code></td>
+<td style="text-align:left">负载回落或兄长引擎告警时，通知引擎驱逐低价值空闲块，随后解绑并归还整空 2 MB 物理页至全局池。</td>
+<td style="text-align:left">相比 PCIe 模型权重重载（320 ms–数秒）快 <strong>2–3 个数量级</strong>。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="43-致命陷阱2-mb-物理页钉扎碎片page-pinning">4.3 致命陷阱：2 MB 物理页钉扎碎片（Page Pinning）</h3>
+<p>CUDA VMM 的最小回收粒度是 <strong>$2\text{ MB}$ 物理块</strong>，而引擎 PagedAttention 的逻辑 KV 块往往只有 <strong>$32\text{–}64\text{ KB}$</strong>（单层）。设 1 个 2 MB 物理页可容纳 $M_{\text{blk}}$ 个逻辑页。只要某 2 MB 物理块中<strong>仍有哪怕 1 个逻辑页被活跃长连接钉扎（pinned）</strong>，整个 2 MB 物理块就无法被 <code>cuMemUnmap</code> 回收！</p>
+<p>若引擎采用简单的随机或 FIFO 空闲链表，在显存平均占用率为 $u$ 时，一个 2 MB 物理块恰好完全空闲（可回收）的概率呈指数级坍塌：</p>
+<p>\[P_{\text{reclaimable}} = (1 - u)^{M_{\text{blk}}}\]</p>
+<p>例如当 $M_{\text{blk}} = 64$、负载仅 $u = 15\%$ 时，随机分配下整空可回收物理块比例仅为 $(0.85)^{64} \approx 0.003\%$！因此，<code>kvcached</code> 必须协同引擎采用<strong>物理块局部性紧凑分配（Chunk-Aware Best-Fit Allocation）</strong>：优先从已映射且剩余空槽最少的 2 MB 物理块中分配新逻辑页，并在压力回收时对极稀疏的 2 MB 块做轻量级片内 KV 拷贝整理（Compaction），腾空整页后立即 <code>cuMemUnmap</code>。</p>
+<div class="callout"><p><strong>两级虚拟地址映射与 <code>eTensor</code> 抽象的工程价值</strong></p>
+<p>传统观点认为，一旦显存大小动态变化，就必须重新分配 <code>torch.Tensor</code>、重建 Block Table 索引并作废所有已捕获的 CUDA Graph。<code>kvcached</code> 通过 <strong>第一级（Engine-Facing 静态连续 VA / <code>eTensor</code>）</strong> 骗过上层引擎与 CUDA Graph，同时通过 <strong>第二级（VMM 2 MB 物理页按需映射）</strong> 在底层物理 HBM 上自由腾挪。这使得 vLLM、SGLang 乃至教学引擎 <code>CS349D-MiniEngine</code> 只需极小胶水代码即可跨入多租户弹性池时代。</p>
+</div>
+<hr>
+<h2 id="step-5-fork-in-the-road-osdi-2025-与-serverless-gpu-冷启动全景"><span class="step-badge">Step 5</span> Fork in the Road (OSDI 2025) 与 Serverless GPU 冷启动全景</h2>
+<p>当托管的模型数量达到数百甚至数千个、远超 HBM 物理总容量时，多租户系统进一步步入 <strong>Serverless GPU</strong> 范式：大量长尾模型平时处于挂起/缩容至零状态，请求到达瞬间需要毫秒级冷启动拉起。</p>
+<p>选读论文 <strong><em>Fork in the Road: Reflections and Optimizations for Cold Start Latency in Production Serverless Systems</strong></em>（Xiaohu Chai 等，蚂蚁集团 / 清华 / 上海交大，OSDI 2025）基于蚂蚁生产级平台 <strong>AFaaS</strong>（运行 18 个月以上）的实战经验，指出了学术界长期存在的一个盲区——<strong>即使把隔离基准测试中的 <code>fork()</code> 或快照恢复优化到亚 $10\text{ ms}$，生产环境端到端冷启动依然高达数百毫秒至数秒</strong>！</p>
+<h3 id="51-生产冷启动三大真实瓶颈与-serverless-gpu-协同治理">5.1 生产冷启动三大真实瓶颈与 Serverless GPU 协同治理</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">生产级冷启动瓶颈（OSDI '25 AFaaS）</th>
+<th style="text-align:left">传统 Serverless 真实表现</th>
+<th style="text-align:left">Serverless GPU / LLM 中的对应瓶颈与解决栈</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>1. 控制面路径延迟</strong></td>
+<td style="text-align:left">多跳 RPC、元数据查询、容器编排拉长至数十至数百 ms（AFaaS 以精简 <strong>FRI</strong> 接口大幅压平）。</td>
+<td style="text-align:left">集群 KV 路由决策、GPU 设备分配、<code>cuCtxCreate</code> 初始化（$100\text{–}300\text{ ms}$）与 NCCL 通信组重建（秒级）。<strong>解法</strong>：常驻预热 GPU Worker 池（保持 CUDA Context 与 NCCL 永活），轻量本地 RPC 仅触发页表映射切换。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>2. 并发资源竞争延迟</strong></td>
+<td style="text-align:left">突发扩容时海量实例同时缺页中断、争抢 OS <code>mmap_lock</code> 与磁盘 I/O。</td>
+<td style="text-align:left">对应 <strong>Bursty-Group</strong> 同步拉起：多进程同时经共享 <strong>PCIe Root Complex</strong> 拉取数十 GB 权重引发通道与页锁拥塞。<strong>解法</strong>：反相关放置 + GPUDirect Storage / RDMA + 带宽整形与按层流水线 DMA 加载。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>3. 用户代码初始化延迟</strong></td>
+<td style="text-align:left">语言运行时导入、对象初始化与“留存快照占内存 vs 重跑初始化耗时间”的根本权衡。</td>
+<td style="text-align:left">Python/PyTorch 导入、Safetensors 权重反序列化、JIT 内核编译与<strong>数秒至十余秒的 CUDA Graph 逐 Batch 捕获</strong>。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="52-有状态-gpu-快照与写时复制分叉cudacheckpoint-gpu-cow-fork">5.2 有状态 GPU 快照与写时复制分叉（<code>cudaCheckpoint</code> / GPU CoW Fork）</h3>
+<p>为了击穿第 3 类“数秒级权重反序列化与初始化”，现代 Serverless GPU 系统将状态快照与写时复制引入 GPU 栈：</p>
+<ol>
+<li><strong>有状态 GPU 快照（<code>cudaCheckpoint</code> / Golden Template）</strong>：在离线预热阶段完成模型权重布局对齐、JIT 编译与初始化后，冻结设备显存与驱动状态至主机 Pinned DRAM 或共享 VMM 物理句柄池。</li>
+<li><strong>GPU 显存写时复制分叉（GPU CoW Fork）</strong>：突发请求到达时，新租户实例直接通过 VMM 页表映射只读共享基础权重物理页，仅对独占的激活区、微调 LoRA 增量或动态 KV 区域按需分配/写时复制，将数秒级的磁盘读取与 Safetensors 反序列化压缩至<strong>数十毫秒级</strong>。</li>
+<li><strong>Eager 首包 + 异步图捕获</strong>：吸取 <em>Fork in the Road</em> 的教训，冷启动首请求绝不在关键路径上同步捕获数十组 Batch Size 的 CUDA Graph，而是由 Eager Mode 立即接管首包 TTFT，同时在后台异步完成 CUDA Graph 增量捕获。</li>
+</ol>
+<hr>
+<h2 id="step-6-与-cs349d-miniengine-的衔接与核心总结"><span class="step-badge">Step 6</span> 与 <code>CS349D-MiniEngine</code> 的衔接与核心总结</h2>
+<p>在课程项目 <code>upstream-miniengine/miniengine/kv_memory_pool.py</code> 中，<code>KVMemoryPool</code> 明确声明：</p>
+<ul>
+<li>每层维护固定形状张量 <code>K, V : (num_pages, page_size, num_kv_heads, head_dim)</code>，且 <em>&quot;the cache itself never reallocates&quot;</em>；</li>
+<li>保留 <code>SCRATCH_PAGE = 0</code> 作为 CUDA Graph padding 的垃圾写入槽；</li>
+<li>空闲页管理使用简单的扁平列表 <code>self._free = list(range(1, num_pages))</code>。</li>
+</ul>
+<p>若将两个 <code>MiniEngine</code> 进程共置在一张 GPU 上，只需三步最小改动即可对接本讲架构：</p>
+<ol>
+<li><strong>用 <code>kvcached</code> <code>eTensor</code> 替换静态 <code>torch.zeros</code></strong>：逻辑形状按最大容量预留虚拟地址，保持 <code>flash_attn_with_kvcache</code> 传参和 CUDA Graph 捕获地址零改动；</li>
+<li><strong>钉扎 <code>SCRATCH_PAGE = 0</code> 物理块 + 块感知分配器</strong>：将 <code>chunk_id = 0</code> 的首个 2 MB 物理页永久 <code>PINNED</code>，并将 <code>self._free</code> 升级为按 <code>chunk_id = page_id // pages_per_chunk</code> 索引的 <strong>Best-Fit 紧凑优先链表</strong>；</li>
+<li><strong>透明挂载 LithOS 与协同 HiCache</strong>：无需修改 <code>engine.py</code> / <code>scheduler.py</code>，通过 LithOS 隔离共置进程的 Chunked Prefill 与 Decode 算力干扰；并在全局气球告警时优先将 <code>radix_cache.py</code> 中的冷叶节点卸载至 Milestone 4 的 HiCache 主机内存层，再 <code>cuMemUnmap</code> 归还整块 2 MB 物理页。</li>
+</ol>
+<hr>
+<h2 id="step-7-深度推导与工程自测练习"><span class="step-badge">Step 7</span> 深度推导与工程自测练习</h2>
+<details class="problem-details"><summary>练习 1：统计复用数学与 Bursty-Group 相关性对集群容量的定量影响</summary><div class="details-body"><p>某推理集群托管 $K = 16$ 个同规模 LLM 模型，每个模型的瞬时 KV Cache 需求均值 $\mu = 4\text{ GB}$，标准差 $\sigma = 6\text{ GB}$（$\text{CV} = 1.5$），SLO 要求 $99\%$ 时刻不发生显存溢出（取 $z_\alpha = 2.33$）。</p>
+<ol>
+<li>分别计算：<strong>静态独立切分</strong>、<strong>完全独立突发（$\rho = 0$）下的 Prism 共享气球池</strong>、以及 <strong>Bursty-Group 强相关性（$\rho = 0.25$）下的 Prism 共享气球池</strong> 所需的总 KV Cache 显存容量；</li>
+<li>若单台 GPU 节点仅有 $128\text{ GB}$ 可用共享 KV 池，分析为什么相关系数 $\rho = 0.25$ 会导致单机失效，并给出调度器的放置优化原则。</li>
+</ol>
+<p><strong>完整解答</strong>：</p>
+<ol>
+<li><strong>静态独立切分</strong>：
+单模型峰值配置 $\max V_i = \mu + z_\alpha \sigma = 4 + 2.33 \times 6 = 17.98\text{ GB}$。
+$16$ 个模型静态总需求：$C_{\text{static}} = 16 \times 17.98 = \mathbf{287.68\text{ GB}}$（对比聚合均值 $\mathbb{E}[\sum V_i] = 64\text{ GB}$，静态切分多消耗了 $223.68\text{ GB}$ 冗余缓冲区）。</li>
+<li><strong>独立突发共享池（$\rho = 0$）</strong>：</li>
+</ol>
+<p>\[C_{\text{shared}}(0) = 16 \times 4 + 2.33 \times 6 \times \sqrt{16} = 64 + 55.92 = \mathbf{119.92\text{ GB}}\]</p>
+<p>相比静态切分节省 <strong>$58.3\%$</strong>（节省比 $2.40\times$），完全能够塞进单台 $128\text{ GB}$ 共享 KV 池中。
+3. <strong>Bursty-Group 相关性共享池（$\rho = 0.25$）</strong>：</p>
+<p>\[\sqrt{K + K(K-1)\rho} = \sqrt{16 + 16 \times 15 \times 0.25} = \sqrt{76} \approx 8.718\]</p>
+<p>\[C_{\text{shared}}(0.25) = 64 + 2.33 \times 6 \times 8.718 \approx \mathbf{185.88\text{ GB}}\]</p>
+<p>超出 $128\text{ GB}$ 单机容量达 $57.88\text{ GB}$！
+4. <strong>放置优化原则</strong>：集群调度器不可将同一 Bursty-Group（高正相关 $\rho$，如同一 Agent 工作流的上下游模型）堆叠在同一台物理机器上，而必须基于历史共现相关矩阵实施<strong>反相关性混部（anti-correlated placement）</strong>，把同一关联组打散跨节点放置，使单机有效相关系数 $\rho_{\text{eff}} \to 0$。</p>
+</div></details>
+<details class="problem-details"><summary>练习 2：LithOS Kernel Atomizer 的硬件对齐波宽与尾延迟权衡计算</summary><div class="details-body"><p>假设某 GPU 共有 $M = 64$ 个 TPC，每个 TPC 在执行大型训练 GEMM 内核时并发驻留 $w = 4$ 个 Thread Blocks，单波耗时 $t_w = 50\;\mu\text{s}$，该 GEMM 内核总计发射 $G = 20{,}480$ 个 Thread Blocks。LithOS 拦截后将其原子化，已知单次 Atom 软件发射开销 $c_{\text{launch}} = 3\;\mu\text{s}$，调度器抢占响应开销 $T_{\text{sched}} = 15\;\mu\text{s}$。</p>
+<ol>
+<li>计算无原子化时该内核引发的最坏 HoL 阻塞时间；</li>
+<li>若误设未对齐硬件波宽的原子大小 $b = 300$，计算波尾量化导致的吞吐损耗；</li>
+<li>若要求共置在线推理的最坏抢占延迟不超过 $200\;\mu\text{s}$，求最优硬件对齐原子大小 $b^*$ 及其实际吞吐损耗。</li>
+</ol>
+<p><strong>完整解答</strong>：</p>
+<ol>
+<li><strong>无原子化阻塞时长</strong>：
+单满波容纳 $M \cdot w = 64 \times 4 = 256$ 个 Thread Blocks，总波数 $20{,}480 / 256 = 80$ 波：</li>
+</ol>
+<p>\[T_{\text{kernel}} = 80 \times 50\;\mu\text{s} = \mathbf{4{,}000\;\mu\text{s}\;(4.0\text{ ms})}\]</p>
+<ol start="2">
+<li><strong>$b = 300$ 的波尾量化灾难</strong>：
+每个 Atom 需执行 $\lceil 300 / 256 \rceil = 2$ 波（第 2 波仅 44 个有效块，空转浪费 212 个槽位！），单 Atom 耗时 $2 \times 50 + 3 = 103\;\mu\text{s}$。
+共切分为 $\lceil 20{,}480 / 300 \rceil = 69$ 个 Atoms（前 68 个各 300 块，最后 1 个 80 块耗时 $50 + 3 = 53\;\mu\text{s}$），总耗时 $68 \times 103 + 53 = 7{,}057\;\mu\text{s}$，吞吐损耗高达 <strong>$(7{,}057 - 4{,}000)/4{,}000 = \mathbf{76.4\%}$</strong>！</li>
+<li><strong>最优硬件对齐粒度 $b^*$</strong>：
+令 $b = k \cdot (M \cdot w) = 256k$ 消除波尾浪费。由延迟约束：</li>
+</ol>
+<p>\[50k + 15 \le 200 \implies k \le 3.7 \implies k^* = 3,\quad b^* = 3 \times 256 = \mathbf{768\text{ Thread Blocks}}\]</p>
+<ul>
+<li>最坏抢占延迟：$3 \times 50 + 15 = \mathbf{165\;\mu\text{s}} \le 200\;\mu\text{s}$（相比 $4.0\text{ ms}$ 压缩 <strong>$24.2\times$</strong>）；</li>
+<li>共切分为 $\lceil 20{,}480 / 768 \rceil = 27$ 个 Atoms（前 26 个各 3 波，第 27 个 2 波），总耗时 $26 \times (150 + 3) + (100 + 3) = 4{,}081\;\mu\text{s}$，相对吞吐损耗仅 <strong>$(4{,}081 - 4{,}000)/4{,}000 = \mathbf{2.02\%}$</strong>。</li>
+</ul>
+</div></details>
+<details class="problem-details"><summary>练习 3：Prism 2 MB 物理页钉扎碎片计算与 MiniEngine + Serverless 冷启动协同设计</summary><div class="details-body"><p>在 <code>CS349D-MiniEngine</code> 中运行 Qwen3-4B（$L = 36$ 层，$H_{\text{kv}} = 8$，$d_h = 128$，BF16），设定 <code>page_size = 16</code>。若迁移至基于 <code>kvcached</code> 的按层独立 K/V 虚拟数组（CUDA VMM 物理页粒度 $P_{\text{vmm}} = 2\text{ MB}$）：</p>
+<ol>
+<li>计算单层 1 个 K 逻辑页的字节数，以及 1 个 2 MB 物理页容纳的逻辑页数 $M_{\text{blk}}$；</li>
+<li>若某时刻负载利用率仅 $u = 15\%$，但逻辑页随机打散分布，计算整空可回收物理页的概率 $P_{\text{reclaimable}}$；</li>
+<li>结合 <em>Fork in the Road</em>（OSDI 2025），说明如果再将该系统扩展为包含 200 个长尾微调模型的 Serverless GPU 平台，为什么仅靠 <code>kvcached</code> + <code>cudaCheckpoint</code> 仍可能出现数百毫秒冷启动毛刺？</li>
+</ol>
+<p><strong>完整解答</strong>：</p>
+<ol>
+<li><strong>逻辑页大小与 $M_{\text{blk}}$</strong>：</li>
+</ol>
+<p>\[s_{\text{blk}} = 16 \times 8 \times 128 \times 2\text{ B} = 32{,}768\text{ B} = 32\text{ KB}, \qquad M_{\text{blk}} = \frac{2{,}048\text{ KB}}{32\text{ KB}} = \mathbf{64\text{ 个逻辑页}}\]</p>
+<ol start="2">
+<li><strong>随机分配下的整页可回收比例</strong>：</li>
+</ol>
+<p>\[P_{\text{reclaimable}} = (1 - u)^{M_{\text{blk}}} = (0.85)^{64} \approx \mathbf{3.04 \times 10^{-5}\;(0.003\%)}\]</p>
+<p>几乎所有 2 MB 物理块都被至少 1 个活跃逻辑页“钉扎”，气球完全失灵！必须将 <code>KVMemoryPool._free</code> 改造为<strong>Chunk-Aware Best-Fit 紧凑分配器</strong>（优先填满最接近满载的 2 MB 块，并对 <code>chunk_id = 0</code> 及其 <code>SCRATCH_PAGE = 0</code> 永久钉扎），必要时对仅余 1–2 个活跃页的稀疏块做片内拷贝整理后 <code>cuMemUnmap</code>。
+3. <strong>Serverless GPU 的隐藏毛刺根源（AFaaS 教训）</strong>：
+即使 <code>cudaCheckpoint</code> / GPU CoW 消除了权重反序列化耗时、<code>kvcached</code> 消除了静态显存切分障碍，依然存在三类生产级瓶颈：（a）<strong>控制面路径延迟</strong>（若调度器与设备分配经过多跳 RPC 或重建 CUDA Context/NCCL，仍需百毫秒）；（b）<strong>PCIe/HBM 并发资源竞争</strong>（Bursty-Group 同时从 Host DRAM/NVMe 向 GPU DMA 灌入权重，不仅争抢 PCIe Root Complex，还会通过写满 L2 Cache 与 HBM 内存控制器隐蔽拉高同卡热态 Decode 租户的 TPOT）；（c）<strong>同步 CUDA Graph 捕获</strong>（若冷启动时同步录制多档 Batch Size 的 CUDA Graph，会直接将数秒延迟暴露给首包 TTFT）。因此必须配套常驻 Worker 池、DMA 带宽整形（Pacing）与 Eager 首包 + 后台异步图捕获。</p>
+</div></details>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../lec17-rl-serving/"><span class="pager-dir">← 上一章 (Lec 17)</span><span class="pager-title">L17 RL 推理底座与 veRL</span></a>
+        <a class="pager-card next" href="../milestone1-batching/"><span class="pager-dir">下一章 (M1 · L04) →</span><span class="pager-title">M1 源码底座与连续批处理</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#step-1-全栈背景与统计复用数学推导为什么静态切分必然浪费-hbm">Step 1 全栈背景与统计复用数学推导：为什么静态切分必然浪费 HBM？</a></li><li class="toc-h3"><a href="#定量推导sum-max-vi-vs-mathbbeleftsum-viright-与统计复用增益">定量推导：$\sum \max V_i$ vs $\mathbb{E}\left[\sum V_i\right]$ 与统计复用增益</a></li><li class="toc-h2"><a href="#step-2-多租户-gpu-os-全景架构图lithos-prism-kvcached-协同栈">Step 2 多租户 GPU OS 全景架构图：LithOS × Prism (kvcached) 协同栈</a></li><li class="toc-h2"><a href="#step-3-lithos-深度剖析tpc-窃取与硬件对齐-kernel-atomizer">Step 3 LithOS 深度剖析：TPC 窃取与硬件对齐 Kernel Atomizer</a></li><li class="toc-h3"><a href="#31-为什么-mps-与-mig-都不行微架构视角的对照">3.1 为什么 MPS 与 MIG 都不行？微架构视角的对照</a></li><li class="toc-h3"><a href="#32-四大核心机制拆解">3.2 四大核心机制拆解</a></li><li class="toc-h2"><a href="#step-4-prism-kvcached-深度剖析cuda-vmm-2-mb-物理页气球与交互模拟">Step 4 Prism (kvcached) 深度剖析：CUDA VMM 2 MB 物理页气球与交互模拟</a></li><li class="toc-h3"><a href="#41-交互实验直观对比静态切分与-prism-显存气球">4.1 交互实验：直观对比静态切分与 Prism 显存气球</a></li><li class="toc-h3"><a href="#42-cuda-vmm2-mb-物理页与两级零拷贝虚拟地址映射机制">4.2 CUDA VMM（2 MB 物理页）与两级零拷贝虚拟地址映射机制</a></li><li class="toc-h3"><a href="#43-致命陷阱2-mb-物理页钉扎碎片page-pinning">4.3 致命陷阱：2 MB 物理页钉扎碎片（Page Pinning）</a></li><li class="toc-h2"><a href="#step-5-fork-in-the-road-osdi-2025-与-serverless-gpu-冷启动全景">Step 5 Fork in the Road (OSDI 2025) 与 Serverless GPU 冷启动全景</a></li><li class="toc-h3"><a href="#51-生产冷启动三大真实瓶颈与-serverless-gpu-协同治理">5.1 生产冷启动三大真实瓶颈与 Serverless GPU 协同治理</a></li><li class="toc-h3"><a href="#52-有状态-gpu-快照与写时复制分叉cudacheckpoint-gpu-cow-fork">5.2 有状态 GPU 快照与写时复制分叉（cudaCheckpoint / GPU CoW Fork）</a></li><li class="toc-h2"><a href="#step-6-与-cs349d-miniengine-的衔接与核心总结">Step 6 与 CS349D-MiniEngine 的衔接与核心总结</a></li><li class="toc-h2"><a href="#step-7-深度推导与工程自测练习">Step 7 深度推导与工程自测练习</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

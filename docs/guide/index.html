@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stanford CS349D (Spring 2026)：AI 推理基础设施（中文双版本） · 交互精学版 · Stanford CS349D</title>
+  <meta name="description" content="完整涵盖 19 讲 48 篇前沿论文精研与 CS349D-MiniEngine 四大官方里程碑" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="./index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./index.html" class="active">交互精学版</a>
+        <a href="../index.html" class="">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link active" href="./index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="./lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="./lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="./lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="./lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="./lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="./lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="./lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="./lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="./lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="./lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="./lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="./lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="./lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="./lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="./lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="./lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="./milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="./milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="./milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="./milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Overview · 交互精学版 · Stanford CS349D</div>
+        <h1 class="chapter-title">Stanford CS349D (Spring 2026)：AI 推理基础设施（中文双版本）</h1>
+        <p class="chapter-subtitle">完整涵盖 19 讲 48 篇前沿论文精研与 CS349D-MiniEngine 四大官方里程碑</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../index.html">切换至完整精译版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>大语言模型（LLM）与 Agentic AI 的规模化落地，已经把 AI 系统工程的决定性矛盾从“离线如何训出大模型”全面推向<strong>“在线如何低成本、低尾延迟地稳定服务海量推理请求（AI Inference at Scale）”</strong>。本交互精学版依托 <strong>Stanford CS349D（Spring 2026，主讲：Christos Kozyrakis，助教：Zhiqiang Xie、Swapnil Gandhi）</strong> 的全部 19 讲 48 篇前沿论文与 <strong>CS349D-MiniEngine</strong> 四大实战里程碑，用第一性原理、硬件级架构图解与可交互路线图，带你一站式掌握现代 AI 推理基础设施全景。</p>
+<div data-widget="cs349d-roadmap"></div>
+<div class="callout"><p><strong>课程核心方法论：论文三遍法 × 递增式系统构建（Seminar + MiniEngine）</strong><br />
+CS349D 是一门高强度的研究生级研究研讨与系统工程课（课程成绩：<strong>MiniEngine 作业 50% + 领读一讲论文 25% + 课堂参与 25%</strong>）。每讲课前须精读必读论文并在 Gradescope 提交摘要，课堂由 2 名学生领读主持、2 名学生做笔记；其中 <strong>L04 / L13</strong> 为官方编程作业辅导课（PA Meetings），<strong>L08</strong> 为 RadixArk 创始人 Ying Sheng 主讲的 SGLang 工业界特邀报告，<strong>L19</strong> 为期末 Project Presentations。MiniEngine 要求后续 4 个里程碑全部兼容前置功能，倒逼你在动手实践中真正理解“论文机制如何落地为无 Bug、无精度退化的调度器代码”。</p>
+</div>
+<hr>
+<h2 id="一现代-llm-推理基础设施全栈架构图end-to-end-stack">一、现代 LLM 推理基础设施全栈架构图（End-to-End Stack）</h2>
+<p>现代生产级推理集群绝不是单一的 <code>model.forward()</code> 循环，而是一个跨越<strong>网络路由、状态调度、显存虚拟化、硬件算子与多租户隔离</strong>的六层系统栈。CS349D Spring 2026 的全部 19 讲与 4 个 MiniEngine 里程碑精确落在这六层架构的各个关键关节上：</p>
+<pre><code class="hljs language-text">┌─────────────────────────────────────────────────────────────────────────────┐
+│ 1. Client &amp; Agentic Workflow Layer (应用与程序级控制流)                        │
+│    OpenAI SSE API · 多轮会话 · 工具调用 DAG · RL Rollout 循环               │
+│    ──▶ L15 (Autellix/Parrot/MetaGPT/DSPy) · L16 (MemGPT/mem0/Cartridges)    │
+│    ──▶ L17 (HybridFlow veRL / RLHFuse / DeepSeek-R1)                        │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 2. Global Routing &amp; Load Balancing Layer (集群前缀感知路由与准入)             │
+│    全局 Request 调度 · 前缀亲和哈希 · 异构模型成本-准确率路由 · SLO 准入控制   │
+│    ──▶ L01 (Clockwork 确定性准入) · L14 (Preble E2 路由 / LLMSELECTOR)       │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 3. Engine Scheduler &amp; Batching Layer (单实例/节点调度核心 — MiniEngine 靶点)  │
+│    Iteration-Level 连续批 · Chunked Prefill · 抢占恢复 (Retraction)         │
+│    ──▶ L03 (vLLM/SGLang) · L05 (Orca/Clipper) · L07 (Speculative/SpecInfer) │
+│    ──▶ L08 (SGLang/RadixArk 零开销 CPU 调度) · M1 / M3 (scheduler.py)       │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 4. KV Cache &amp; Tiered Memory Plane (Paged / Radix / HiCache 分层显存面)      │
+│    虚拟分页块表 · Radix 前缀树 · GPU HBM ⇄ Host DRAM ⇄ SSD/NVMe/RDMA 缓存池 │
+│    ──▶ L03 (PagedAttention/RadixAttention) · L09 (Mooncake/CacheGen/Strata) │
+│    ──▶ L11 (Marconi 混合态缓存) · M2 (kv_memory_pool.py) · M3 (radix_cache) │
+│    ──▶ M4 Track 1 (HiCache GPU+CPU 分层缓存)                                │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 5. Attention, MoE &amp; Graph Execution Kernels (底层硬件算子与编译层)           │
+│    IO-Aware Tiling · Ragged/Paged 内核 · MLA+DSA 稀疏 · 常驻 MoE 融合核     │
+│    ──▶ L10 (FlashAttention 1–4 / FlashInfer) · L11 (DeepSeek-V3.2 / Mamba)  │
+│    ──▶ L12 (MegaScale-Infer / Helix / FlashMoE) · M2 (torch.compile/Graph)  │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 6. Parallelism, PD Disaggregation &amp; GPU OS Multi-Tenancy (跨卡互联与多租户) │
+│    DP/TP/PP/SP 动态切换 · Prefill/Decode 池物理分离 (NIXL) · TPC/显存气球   │
+│    ──▶ L02 (FlexFlow/Alpa/LoongServe/Arctic) · L06 (DistServe/Splitwise/    │
+│        Sarathi/Dynamo) · L18 (LithOS / Prism kvcached / Fork in the Road)   │
+└─────────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<hr>
+<h2 id="二按职业研究方向定制的三条学习路径learning-tracks">二、按职业/研究方向定制的三条学习路径（Learning Tracks）</h2>
+<p>无论你的目标岗位是推理引擎内核工程师、分布式 AI 系统架构师，还是 Agent 平台与后训练基础设施开发者，都可以沿以下三条主线有序攻克全书 20 个独立章节：</p>
+<div class="guide-hero-grid">
+<div class="guide-card accent-blue"><div class="guide-card-title">Track A · Inference Engine（推理引擎内核）</div>
+    聚焦单机/单实例极致的访存带宽、显存利用率与内核启动效率：<br />
+    1. <a href="lec01-introduction/">L01 导论与三遍阅读法</a> → <a href="lec05-batching/">L05 Orca 迭代级批处理</a><br />
+    2. <a href="lec03-serving-engines/">L03 vLLM PagedAttention &amp; SGLang</a> → <a href="lec08-sglang-guest/">L08 SGLang 工程演进</a><br />
+    3. <a href="lec07-speculative-decoding/">L07 投机解码与 SpecInfer</a> → <a href="lec10-efficient-attention/">L10 FlashAttention 1–4 &amp; FlashInfer</a><br />
+    4. <a href="lec11-hybrid-llms/">L11 混合架构与 DeepSeek DSA</a><br />
+    5. 工程闭环：<a href="milestone1-batching/">M1</a> → <a href="milestone2-paged-kv/">M2</a> → <a href="milestone3-chunked-radix/">M3</a> → <a href="milestone4-advanced/">M4</a></div>
+<div class="guide-card accent-green"><div class="guide-card-title">Track B · Distributed Systems（分布式集群与多租户）</div>
+    聚焦跨节点并行切分、Prefill-Decode 池化分离与多租户资源隔离：<br />
+    1. <a href="lec02-parallelism/">L02 多维并行与 Arctic 自适应切换</a><br />
+    2. <a href="lec06-disaggregation/">L06 DistServe / Splitwise / Dynamo PD 分离</a><br />
+    3. <a href="lec09-context-management/">L09 Mooncake / CacheGen / Strata 分层池</a><br />
+    4. <a href="lec12-moe-serving/">L12 MegaScale-Infer / Helix / FlashMoE</a><br />
+    5. <a href="lec14-routing-balancing/">L14 Preble 前缀感知路由</a> → <a href="lec18-multitenancy/">L18 LithOS &amp; Prism 多租户</a></div>
+<div class="guide-card accent-amber"><div class="guide-card-title">Track C · Agent &amp; RL Infra（Agentic 工作流与 RL 底座）</div>
+    聚焦多步程序级调度、长期上下文压缩与强化学习后训练底座：<br />
+    1. <a href="lec03-serving-engines/">L03 SGLang 前端结构化编程与 Radix 复用</a><br />
+    2. <a href="lec14-routing-balancing/">L14 LLMSELECTOR 路由</a> → <a href="lec15-agentic-workflows/">L15 Autellix &amp; Parrot 程序级调度</a><br />
+    3. <a href="lec16-memory/">L16 Cartridges / mem0 / MemGPT / ACE 记忆体系</a><br />
+    4. <a href="lec17-rl-serving/">L17 HybridFlow (veRL) / RLHFuse / DeepSeek-R1 RL 推理</a><br />
+    5. 实操进阶：<a href="milestone3-chunked-radix/">M3 Radix 前缀复用</a> + <a href="milestone4-advanced/">M4 HiCache / 投机解码</a></div>
+</div>
+<hr>
+<h2 id="三第一性原理速查卡prefill-vs-decode-roofline-与显存墙">三、第一性原理速查卡：Prefill vs Decode Roofline 与显存墙</h2>
+<p>LLM 推理基础设施之所以无法直接沿用传统 DNN 服务引擎（如 L01 选读的 Clockwork），根本物理原因在于<strong>自回归生成的两阶段硬件特性出现剧烈割裂</strong>。下卡浓缩了全课程所有性能推导的共用符号与核心公式：</p>
+<div class="formula-card"><div class="box-label">Core Cheat Card · 服务 SLA 指标、Roofline 屋脊点与两阶段算术强度</div>
+<p><strong>1. 延迟与有效吞吐定义（输入长度 $L_{\text{in}}$，输出长度 $L_{\text{out}}$）：</strong></p>
+<p>\[T_{\text{TTFT}} = T_{\text{queue}} + T_{\text{prefill}}, \qquad T_{\text{TPOT}} = \frac{T_{\text{E2E}} - T_{\text{TTFT}}}{L_{\text{out}} - 1}, \qquad T_{\text{TBT}, k} = t_k - t_{k-1}\]</p>
+<p>\[\text{Goodput} = \frac{1}{\Delta t} \sum_{r \in \mathcal{R}_{\Delta t}} \mathbb{I}\!\left[T_{\text{TTFT}}(r) \le \text{SLO}_{\text{TTFT}} \;\wedge\; T_{\text{TPOT}}(r) \le \text{SLO}_{\text{TPOT}}\right]\]</p>
+<p><strong>2. 硬件屋脊点（Ridge Point）与单 Token KV 显存体积：</strong></p>
+<p>\[I^* = \frac{\Pi_{\text{peak}}}{\beta_{\text{HBM}}} \quad \left(\text{H100 SXM5 BF16: } \frac{989\text{ TFLOPS}}{3.35\text{ TB/s}} \approx 295\text{ FLOPs/B};\;\; \text{GCP L4 FP16: } \frac{121\text{ TFLOPS}}{300\text{ GB/s}} \approx 403\text{ FLOPs/B}\right)\]</p>
+<p>\[C_{\text{KV}} = 2 \cdot n_{\text{layers}} \cdot n_{\text{kv\_heads}} \cdot d_{\text{head}} \cdot b_{\text{dtype}}\]</p>
+<p><strong>3. 两阶段算术强度对比（模型参数量 $P$，BF16 权重 $2P$ 字节，批大小 $B$，平均上下文长度 $S$）：</strong></p>
+<p>\[I_{\text{prefill}} \approx \frac{2 P L_{\text{in}}}{2P + \text{Activations}} \approx L_{\text{in}} \qquad \text{vs.} \qquad I_{\text{decode}}(B, S) \approx \frac{2 P B}{2 P + B \cdot S \cdot C_{\text{KV}}}\]</p>
+<p><strong>4. 临界批大小 $B^*$ 与长上下文异步渐近天花板：</strong></p>
+<p>\[B^* = \frac{2 P \cdot I^*}{2P - I^* \cdot S \cdot C_{\text{KV}}}, \qquad \lim_{B \to \infty} I_{\text{decode}}(B, S) = \frac{2 P}{S \cdot C_{\text{KV}}}, \qquad 2P + B \cdot S \cdot C_{\text{KV}} \le M_{\text{HBM}}\]</p>
+</div>
+<div class="compare-grid">
+<div class="compare-card"><h4>Prefill 阶段 · Compute-Bound（算力受限）</h4>
+    - <strong>并发特征</strong>：单个长提示词（$L_{\text{in}} > I^*$）即蕴含高度并行的矩阵乘-矩阵乘（GEMM），权重从 HBM 加载一次即可被数百至数万 token 复用。<br />
+    - <strong>主要指标压力</strong>：决定 <strong>TTFT</strong>。如果盲目与高并发 Decode 同卡混跑，长 Prefill 会抢占全部 SM 并导致同卡 Decode 请求出现数百毫秒的 <strong>TBT 尖峰</strong>。<br />
+    - <strong>典型优化武器</strong>：Prefix / Radix Cache 跳过重复计算（L03, L09, M3）、Chunked Prefill 切块稳态混批（L06, M3）、Sequence Parallelism 降长上下文延迟（L02）。</div>
+<div class="compare-card"><h4>Decode 阶段 · Memory-Bandwidth &amp; Capacity Wall（双显存墙）</h4>
+    - <strong>并发特征</strong>：每步仅生成 $B$ 个新 token（GEMV/小矩阵乘），却每步必须完整流式读取 $2P$ 权重 + $B \cdot S \cdot C_{\text{KV}}$ 历史缓存；$B=1$ 时 H100 利用率不足 <strong>0.34%</strong>。<br />
+    - <strong>主要指标压力</strong>：决定 <strong>TPOT / TBT</strong> 与单节点最大并发容量 $B_{\max}$。<br />
+    - <strong>典型优化武器</strong>：Continuous Batching + PagedAttention 扩充 $B$（L03, L05, M1/M2）、Speculative Decoding 变相提升单步有效 $B$（L07, M4）、PD Disaggregation 隔离带宽池（L06）、MLA/DSA/CacheGen/MoE 削减每步访存字节数（L09, L11, L12）。</div>
+</div>
+<div class="callout"><p><strong>避坑核心：为什么“单卡 Raw Throughput 最大化”不等于“集群 Goodput 最优”？</strong><br />
+增大批大小 $B$ 虽然能让 $I_{\text{decode}}(B, S)$ 向上爬坡、推高 GPU 原始输出 tokens/s，但同时会线性拉长排队延迟 $T_{\text{queue}}$ 并增加每步 KV 读取耗时 $T_{\text{TPOT}}$；一旦超过 $(\text{SLO}_{\text{TTFT}}, \text{SLO}_{\text{TPOT}})$ 阈值，超标请求的工程价值直接归零（$\text{Goodput} \to 0$）。全课程从 L01 Clockwork 到 L18 Prism 的核心主线，都是<strong>在严格尾延迟 SLO 边界内最大化单位美元算力的有效 Goodput</strong>。</p>
+</div>
+<hr>
+<h2 id="四全站-20-个独立章节双版本索引表">四、全站 20 个独立章节双版本索引表</h2>
+<p>下表列出全书 <strong>16 讲课程章节 + 4 个 MiniEngine 实战里程碑章节</strong>的直达入口（当前页面位于 <code>guide/</code> 下，点击章节链接默认进入<strong>交互精学版</strong>，右侧同时提供<strong>完整精译版</strong>对照）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">模块分组</th>
+<th style="text-align:left">章节编号与主题</th>
+<th style="text-align:left">交互精学版</th>
+<th style="text-align:left">完整精译版</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>模块 I</strong><br />并行、引擎与批处理</td>
+<td style="text-align:left"><strong>L01</strong> · 推理导论、Keshav 阅读法、综述与 Clockwork</td>
+<td style="text-align:left"><a href="lec01-introduction/">L01 精学版</a></td>
+<td style="text-align:left"><a href="../lec01-introduction/">L01 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 I</strong></td>
+<td style="text-align:left"><strong>L02</strong> · 分布式并行（FlexFlow / Scaling / Alpa / LoongServe / Arctic）</td>
+<td style="text-align:left"><a href="lec02-parallelism/">L02 精学版</a></td>
+<td style="text-align:left"><a href="../lec02-parallelism/">L02 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 I</strong></td>
+<td style="text-align:left"><strong>L03</strong> · 现代推理引擎（vLLM PagedAttention &amp; SGLang）</td>
+<td style="text-align:left"><a href="lec03-serving-engines/">L03 精学版</a></td>
+<td style="text-align:left"><a href="../lec03-serving-engines/">L03 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 I</strong></td>
+<td style="text-align:left"><strong>L05</strong> · 批处理演进（Clipper 自适应批与 Orca 迭代级调度）</td>
+<td style="text-align:left"><a href="lec05-batching/">L05 精学版</a></td>
+<td style="text-align:left"><a href="../lec05-batching/">L05 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 I</strong></td>
+<td style="text-align:left"><strong>L06</strong> · Prefill-Decode 分离（DistServe / Splitwise / Sarathi / Dynamo）</td>
+<td style="text-align:left"><a href="lec06-disaggregation/">L06 精学版</a></td>
+<td style="text-align:left"><a href="../lec06-disaggregation/">L06 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 II</strong><br />解码、访存与混合架构</td>
+<td style="text-align:left"><strong>L07</strong> · 投机解码与树并行验证（Leviathan / SpecInfer / EAGLE-3）</td>
+<td style="text-align:left"><a href="lec07-speculative-decoding/">L07 精学版</a></td>
+<td style="text-align:left"><a href="../lec07-speculative-decoding/">L07 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 II</strong></td>
+<td style="text-align:left"><strong>L08</strong> · 特邀报告：SGLang 与 RadixArk 生产架构（Ying Sheng）</td>
+<td style="text-align:left"><a href="lec08-sglang-guest/">L08 精学版</a></td>
+<td style="text-align:left"><a href="../lec08-sglang-guest/">L08 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 II</strong></td>
+<td style="text-align:left"><strong>L09</strong> · 分层上下文缓存管理（Mooncake / CacheGen / Strata）</td>
+<td style="text-align:left"><a href="lec09-context-management/">L09 精学版</a></td>
+<td style="text-align:left"><a href="../lec09-context-management/">L09 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 II</strong></td>
+<td style="text-align:left"><strong>L10</strong> · 高效注意力内核（FlashAttention 1–4 与 FlashInfer）</td>
+<td style="text-align:left"><a href="lec10-efficient-attention/">L10 精学版</a></td>
+<td style="text-align:left"><a href="../lec10-efficient-attention/">L10 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 II</strong></td>
+<td style="text-align:left"><strong>L11</strong> · 混合 LLM 与稀疏注意力（Marconi / Mamba / DeepSeek-V3.2）</td>
+<td style="text-align:left"><a href="lec11-hybrid-llms/">L11 精学版</a></td>
+<td style="text-align:left"><a href="../lec11-hybrid-llms/">L11 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 II</strong></td>
+<td style="text-align:left"><strong>L12</strong> · 大规模 MoE 推理（MegaScale-Infer / Helix / FlashMoE）</td>
+<td style="text-align:left"><a href="lec12-moe-serving/">L12 精学版</a></td>
+<td style="text-align:left"><a href="../lec12-moe-serving/">L12 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 III</strong><br />路由、Agent 与多租户 RL</td>
+<td style="text-align:left"><strong>L14</strong> · 前缀感知路由与负载均衡（Preble &amp; LLMSELECTOR）</td>
+<td style="text-align:left"><a href="lec14-routing-balancing/">L14 精学版</a></td>
+<td style="text-align:left"><a href="../lec14-routing-balancing/">L14 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 III</strong></td>
+<td style="text-align:left"><strong>L15</strong> · Agentic 工作流调度（Autellix / Parrot / MetaGPT / DSPy）</td>
+<td style="text-align:left"><a href="lec15-agentic-workflows/">L15 精学版</a></td>
+<td style="text-align:left"><a href="../lec15-agentic-workflows/">L15 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 III</strong></td>
+<td style="text-align:left"><strong>L16</strong> · Agent 长期记忆与压缩（Cartridges / mem0 / MemGPT / ACE）</td>
+<td style="text-align:left"><a href="lec16-memory/">L16 精学版</a></td>
+<td style="text-align:left"><a href="../lec16-memory/">L16 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 III</strong></td>
+<td style="text-align:left"><strong>L17</strong> · RL 推理底座（HybridFlow veRL / RLHFuse / DeepSeek-R1）</td>
+<td style="text-align:left"><a href="lec17-rl-serving/">L17 精学版</a></td>
+<td style="text-align:left"><a href="../lec17-rl-serving/">L17 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 III</strong></td>
+<td style="text-align:left"><strong>L18</strong> · GPU 多租户与资源隔离（LithOS / Prism / Fork in the Road）</td>
+<td style="text-align:left"><a href="lec18-multitenancy/">L18 精学版</a></td>
+<td style="text-align:left"><a href="../lec18-multitenancy/">L18 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 IV</strong><br />MiniEngine 官方实战</td>
+<td style="text-align:left"><strong>M1 (L04)</strong> · GCP L4 部署、MiniEngine 源码拆解与连续批处理</td>
+<td style="text-align:left"><a href="milestone1-batching/">M1 精学版</a></td>
+<td style="text-align:left"><a href="../milestone1-batching/">M1 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 IV</strong></td>
+<td style="text-align:left"><strong>M2</strong> · 预分配 Paged KV 池、PagedAttention 与编译/CUDA Graph</td>
+<td style="text-align:left"><a href="milestone2-paged-kv/">M2 精学版</a></td>
+<td style="text-align:left"><a href="../milestone2-paged-kv/">M2 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 IV</strong></td>
+<td style="text-align:left"><strong>M3 (L13)</strong> · Chunked Prefill、Radix 前缀缓存与 Decode Retraction</td>
+<td style="text-align:left"><a href="milestone3-chunked-radix/">M3 精学版</a></td>
+<td style="text-align:left"><a href="../milestone3-chunked-radix/">M3 精译版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模块 IV</strong></td>
+<td style="text-align:left"><strong>M4 (L19)</strong> · 高阶三选一（HiCache / 投机解码 / 开放提案）与期末展示</td>
+<td style="text-align:left"><a href="milestone4-advanced/">M4 精学版</a></td>
+<td style="text-align:left"><a href="../milestone4-advanced/">M4 精译版</a></td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h2 id="五入门定量自测worked-orientation-exercises">五、入门定量自测（Worked Orientation Exercises）</h2>
+<p>在深入第 1 讲和 MiniEngine 源码之前，请先独立推导以下三道紧扣 Roofline、Goodput 与 KV 容量的工程自测题，再展开参考解答核对计算过程。</p>
+<details class="problem-details"><summary>自测题 1：临界批大小 $B^*$ 的推导——何时才能让 Decode 跨过屋脊点进入 Compute-Bound？</summary><div class="details-body"><p><strong>问题设定</strong>：
+在 <strong>NVIDIA H100 SXM5（BF16 峰值 $\Pi_{\text{peak}} = 989\text{ TFLOPS}$，HBM3 带宽 $\beta_{\text{HBM}} = 3.35\text{ TB/s}$，屋脊点 $I^* \approx 295\text{ FLOPs/Byte}$）</strong> 上单卡（或理想无通信开销多卡合并算力与带宽，屋脊点仍为 $295$）部署以下两种 BF16 模型：</p>
+<ol>
+<li><strong>Qwen3-4B（MiniEngine 默认模型参考）</strong>：参数量 $P = 4 \times 10^9$（权重 $2P = 8\text{ GB}$），GQA 配置 $n_{\text{layers}} = 36$，$n_{\text{kv\_heads}} = 8$，$d_{\text{head}} = 128$，$b_{\text{dtype}} = 2\text{ B}$。</li>
+<li><strong>Llama-3 70B（4×H100 TP=4 部署）</strong>：总参数量 $P = 70 \times 10^9$（总权重 $2P = 140\text{ GB}$），GQA 配置 $n_{\text{layers}} = 80$，$n_{\text{kv\_heads}} = 8$，$d_{\text{head}} = 128$，$b_{\text{dtype}} = 2\text{ B}$。</li>
+</ol>
+<p>请完成以下推导与计算：</p>
+<ol>
+<li>推导从 $I_{\text{decode}}(B, S) = \frac{2PB}{2P + B \cdot S \cdot C_{\text{KV}}} = I^*$ 解出临界批大小 $B^*$ 的一般公式，并给出其存在的充要条件。</li>
+<li>分别计算在短上下文（$S = 512$）与长上下文（$S = 32{,}768$）下，两个模型的 $C_{\text{KV}}$ 及 $B^*$（若无法达到屋脊点，求算术强度渐近上限 $\lim_{B \to \infty} I_{\text{decode}}$）。</li>
+</ol>
+<p><strong>完整推导与解答</strong>：</p>
+<ol>
+<li>
+<p><strong>临界批大小 $B^*$ 闭式推导</strong>：
+令解码算术强度等于屋脊点 $I^*$：
+\[\frac{2PB}{2P + B \cdot S \cdot C_{\text{KV}}} = I^* \implies 2PB = 2P \cdot I^* + B \cdot I^* \cdot S \cdot C_{\text{KV}}\]
+移项合并含 $B$ 项：
+\[B \cdot \left(2P - I^* \cdot S \cdot C_{\text{KV}}\right) = 2P \cdot I^* \implies B^* = \frac{2P \cdot I^*}{2P - I^* \cdot S \cdot C_{\text{KV}}}\]
+显然，存在有限正数解 $B^* > 0$ 的充要条件是分母严格为正，即单个请求的 KV 读取量满足：
+\[S \cdot C_{\text{KV}} < \frac{2P}{I^*}\]</p>
+</li>
+<li>
+<p><strong>单 Token KV 体积 $C_{\text{KV}}$ 计算</strong>：</p>
+<ul>
+<li><strong>Qwen3-4B</strong>：
+\[C_{\text{KV}}^{(4\text{B})} = 2 \times 36 \times 8 \times 128 \times 2\text{ B} = 147{,}456\text{ B} = 144\text{ KB/token}\]</li>
+<li><strong>Llama-3 70B</strong>：
+\[C_{\text{KV}}^{(70\text{B})} = 2 \times 80 \times 8 \times 128 \times 2\text{ B} = 327{,}680\text{ B} = 320\text{ KB/token}\]</li>
+</ul>
+</li>
+<li>
+<p><strong>临界上下文阈值 $S_{\text{crit}} = \frac{2P}{I^* \cdot C_{\text{KV}}}$ 与 $B^*$ 数值对比</strong>：</p>
+<ul>
+<li><strong>Qwen3-4B（$2P = 8\text{ GB} \approx 8 \times 10^9\text{ B}$，$I^* = 295$）</strong>：
+\[\frac{2P}{I^*} = \frac{8 \times 10^9}{295} \approx 27.12\text{ MB} \implies S_{\text{crit}}^{(4\text{B})} \approx \frac{27.12 \times 1024\text{ KB}}{144\text{ KB}} \approx 193\text{ tokens}\]
+<ul>
+<li>惊人结论：由于 Qwen3-4B 权重只有 $8\text{ GB}$，只要上下文长度 $S \ge 193$ tokens，<strong>即使是在 $S = 512$ 下，单请求 KV 体积（$512 \times 144\text{ KB} = 72\text{ MB} > 27.12\text{ MB}$）就已经超过了屋脊临界阈值！</strong></li>
+<li>因此无论 $S = 512$ 还是 $S = 32{,}768$，Qwen3-4B 在 H100 上都<strong>不存在</strong>有限的 $B^*$，其算术强度渐近上限分别仅为：
+\[\lim_{B\to\infty} I_{\text{decode}}(B, 512) = \frac{8\text{ GB}}{72\text{ MB}} \approx 114\text{ FLOPs/B} < 295, \qquad \lim_{B\to\infty} I_{\text{decode}}(B, 32\text{K}) = \frac{8\text{ GB}}{4.5\text{ GB}} \approx 1.78\text{ FLOPs/B}\]</li>
+</ul>
+</li>
+<li><strong>Llama-3 70B（$2P = 140\text{ GB}$，$I^* = 295$）</strong>：
+\[\frac{2P}{I^*} = \frac{140\text{ GB}}{295} \approx 474.6\text{ MB} \implies S_{\text{crit}}^{(70\text{B})} \approx \frac{474.6 \times 1024\text{ KB}}{320\text{ KB}} \approx 1{,}519\text{ tokens}\]
+<ul>
+<li>当 $S = 512 < 1{,}519$ 时（单请求 KV 体积 $512 \times 320\text{ KB} = 160\text{ MB}$）：
+\[B^*(512) = \frac{140\text{ GB} \times 295}{140\text{ GB} - 295 \times 160\text{ MB}} \approx \frac{41{,}300}{140 - 46.1} \approx 440\]
+（70B 在短上下文下需凑足约 <strong>440</strong> 并发才能跨过 H100 屋脊点！）</li>
+<li>当 $S = 32{,}768 > 1{,}519$ 时（单请求 KV 体积 $10\text{ GB}$），同样无法跨过屋脊点，渐近天花板仅为 $\frac{140\text{ GB}}{10\text{ GB}} = 14\text{ FLOPs/Byte} \ll 295$。</li>
+</ul>
+</li>
+</ul>
+</li>
+</ol>
+<p><strong>工程洞察</strong>：小参数量高频复用模型（如 Qwen3-4B）在长上下文场景下比大模型更早撞上“KV 带宽墙”，因此 M2 PagedAttention、M3 Radix 缓存与 L11 MLA/稀疏注意力几乎是所有尺度模型绕不开的共性基建。</p>
+</div></details>
+<details class="problem-details"><summary>自测题 2：TTFT / TPOT Goodput 权衡——混批阻塞如何摧毁有效吞吐，Chunked Prefill 与 PD 分离如何挽救？</summary><div class="details-body"><p><strong>问题设定</strong>：
+某单机推理引擎部署在 1 张 GPU 上，同时服务一批已进入 Decode 阶段的稳态请求（$B = 16$ 个并发请求，当前平均 TPOT 为 $T_{\text{TPOT}}^{\text{base}} = 18\text{ ms/token}$）。此时新到达 1 个长度为 $L_{\text{in}} = 8{,}192$ tokens 的长文档摘要请求 $r_{\text{new}}$，单卡完整执行该 8K Prefill 需要 $T_{\text{prefill}} = 320\text{ ms}$。
+假设系统的服务等级目标（SLO）为：
+\[\text{SLO}_{\text{TTFT}} = 500\text{ ms}, \qquad \text{SLO}_{\text{TPOT}} = 30\text{ ms/token} \;\; (\text{同时严格要求任一生成步 } T_{\text{TBT}} \le 80\text{ ms})\]
+这 16 个在跑 Decode 请求各还要继续生成 $L_{\text{rem}} = 20$ 个输出 token（此前各自已用时与首字时间忽略不计，只考察接下来这 $20$ 步窗口）。</p>
+<p>请对比以下两种调度策略下，这 $16$ 个 Decode 请求 + $1$ 个新到达请求对 <strong>Goodput</strong> 的影响：</p>
+<ol>
+<li><strong>策略 A（传统连续批处理，无 Chunked Prefill）</strong>：调度器优先将新请求 $r_{\text{new}}$ 整段 $8{,}192$ tokens 一次性做完 Prefill（耗时 $320\text{ ms}$），期间暂停所有 $16$ 个 Decode 请求，随后再继续跑完 20 步 Decode。</li>
+<li><strong>策略 B（Chunked Prefill，块大小 <code>chunk_size = 512</code>）</strong>：将 $8{,}192$ tokens 切分为 $16$ 个块（每块耗时约 $320 / 16 = 20\text{ ms}$），每步将 1 个 Prefill 块与 16 个 Decode 请求搭便车混批（假设混批后单步合计耗时约 $28\text{ ms}$）。</li>
+</ol>
+<p><strong>完整推导与解答</strong>：</p>
+<ol>
+<li>
+<p><strong>策略 A（全量 Prefill 阻塞）定量评估</strong>：</p>
+<ul>
+<li>新请求 $r_{\text{new}}$ 的 TTFT 为 $320\text{ ms} \le 500\text{ ms}$（满足 TTFT SLO）。</li>
+<li>但正在解码的 $16$ 个请求在第 1 步被迫等待整个 Prefill 完成，单步字间延迟激增至：
+\[T_{\text{TBT}}^{\max} = 320\text{ ms} + 18\text{ ms} = 338\text{ ms} \gg 80\text{ ms}\]</li>
+<li>更严重的是，在剩余 $20$ 个生成步的窗口内，这 $16$ 个请求的平均 TPOT 被拉高至：
+\[T_{\text{TPOT}} = \frac{320 + 20 \times 18}{20} = \frac{680}{20} = 34\text{ ms/token} > \text{SLO}_{\text{TPOT}} (30\text{ ms})\]</li>
+<li><strong>结果</strong>：为了接纳 <strong>1 个</strong>新请求，导致 <strong>全部 16 个</strong>在跑的 Decode 请求同时违约（TPOT 与 TBT 双双爆表），系统该窗口的合法 Goodput 骤降至仅 <strong>1 个请求</strong>（SLA 达成率 $1/17 \approx 5.9\%$）！</li>
+</ul>
+</li>
+<li>
+<p><strong>策略 B（Chunked Prefill，与 M3 / Sarathi-Serve 同理）定量评估</strong>：</p>
+<ul>
+<li>新请求 $r_{\text{new}}$ 须经过 $16$ 个 Chunk 才能输出第 1 个 token，因此其首字延迟为：
+\[T_{\text{TTFT}}(r_{\text{new}}) \approx 16 \times 28\text{ ms} = 448\text{ ms} \le 500\text{ ms}\]</li>
+<li>对于 $16$ 个在跑 Decode 请求，前 $16$ 步与 Prefill 块混批（每步 $28\text{ ms}$），后 $4$ 步恢复纯 Decode（每步 $18\text{ ms}$）：
+<ul>
+<li>最大单步尖峰 $T_{\text{TBT}}^{\max} = 28\text{ ms} \le 80\text{ ms}$；</li>
+<li>平均字间延迟 $T_{\text{TPOT}} = \frac{16 \times 28 + 4 \times 18}{20} = \frac{448 + 72}{20} = 26\text{ ms/token} \le 30\text{ ms}$。</li>
+</ul>
+</li>
+<li><strong>结果</strong>：全部 $16 + 1 = 17$ 个请求同时满足 TTFT 与 TPOT/TBT SLO，<strong>SLA 达成率从 5.9% 跃升至 100%，有效 Goodput 提升 17 倍</strong>！</li>
+<li><strong>延伸边界（何时仍需 L06 PD 分离？）</strong>：如果新请求不是 $8\text{K}$ 而是 $32\text{K}$ 且同时有多个长 Prompt 突增到达，Chunked Prefill 要么把 $r_{\text{new}}$ 的 TTFT 拖超 $500\text{ ms}$，要么把 <code>chunk_size</code> 调大到摧毁 Decode TPOT——此时就必须在集群级采用 <strong>DistServe / Dynamo PD Disaggregation</strong> 将 Compute-Bound 池与 Bandwidth-Bound 池物理分离。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>自测题 3：KV 显存容量边界（KV Capacity Math）——GCP L4 24GB 上的 MiniEngine 能容纳多少并发？</summary><div class="details-body"><p><strong>问题设定</strong>：
+在 <code>CS349D-miniengine</code> 默认实验环境 <strong>NVIDIA L4（$M_{\text{HBM}} = 24\text{ GB}$ 显存）</strong> 上部署 FP16/BF16 精度的 <code>Qwen/Qwen3-4B-Instruct-2507</code>（参数量 $P = 4 \times 10^9$，权重体积 $2P = 8\text{ GB}$；$n_{\text{layers}} = 36$，$n_{\text{kv\_heads}} = 8$，$d_{\text{head}} = 128$，$b_{\text{dtype}} = 2\text{ B}$）。
+启动参数设置为 Milestone 2 典型配置：<code>--mode paged --mem-fraction-static 0.85 --page-size 16</code>（预留 15% 显存即 $3.6\text{ GB}$ 给 PyTorch 运行时上下文、前向临时激活与 CUDA Graph 缓冲区，并注意 <code>kv_memory_pool.py</code> 会将 <strong>Page 0</strong> 保留为 CUDA Graph 越界写隔离槽 Scratch Sink）。</p>
+<p>请计算：</p>
+<ol>
+<li>静态显存池 <code>KVMemoryPool</code> 实际可用于存放 KV Cache 的字节数 $M_{\text{KV}}$、总分配页数 <code>num_pages</code> 以及扣除 Page 0 后的有效可用页数。</li>
+<li>在 <code>bench_serving.py</code> 默认配置（<code>--input-len 1024 --output-len 512</code>，即单请求峰值长度 $S_{\max} = 1{,}536$ tokens）下，L4 单卡最多能同时容纳多少个并发请求的完整 KV Cache（$B_{\max}$）？</li>
+<li>如果将平均上下文拉长至 $S_{\max} = 8{,}192$ tokens，且对比 Milestone 1 的连续静态预分配（每个请求按最坏上限直接分配连续张量，产生平均 35% 内部/外部碎片浪费）与 Milestone 2 PagedAttention（仅最后一页平均浪费 $\text{page\_size}/2 = 8$ tokens），两者最大并发度相差多少？</li>
+</ol>
+<p><strong>完整推导与解答</strong>：</p>
+<ol>
+<li>
+<p><strong>可用 KV 池总容量与页数计算</strong>：</p>
+<ul>
+<li>按 <code>--mem-fraction-static 0.85</code>，框架与权重总占用上限为：
+\[M_{\text{static}} = 24\text{ GB} \times 0.85 = 20.4\text{ GB}\]
+（这里假定 <code>1 GB = 1024^3 B</code> 或按十进制近似一致估算；为精确对齐显存字节，取 $24 \times 1024^3 \times 0.85 \approx 21{,}904.3\text{ MB}$。扣除模型权重 $8\text{ GB}$（约 $8{,}192\text{ MB}$，实际 <code>4B</code> 含 tied embedding 约 $8.0\text{ GB}$），剩余 KV 池空间约为：
+\[M_{\text{KV}} \approx 20.4\text{ GB} - 8.0\text{ GB} = 12.4\text{ GB} \approx 12{,}697.6\text{ MB}\]</li>
+<li>单 Token KV 体积（全 36 层）：
+\[C_{\text{KV}} = 2 \times 36 \times 8 \times 128 \times 2\text{ B} = 147{,}456\text{ B} = 144\text{ KB/token}\]</li>
+<li>单页（<code>page_size = 16</code> tokens）跨所有 36 层的 KV 占用：
+\[C_{\text{page}} = 16 \times 144\text{ KB} = 2{,}304\text{ KB} = 2.25\text{ MB/page}\]</li>
+<li>总页数 <code>num_pages</code>：
+\[\text{num\_pages} = \left\lfloor \frac{12{,}697.6\text{ MB}}{2.25\text{ MB}} \right\rfloor \approx 5{,}643\text{ pages}\]
+扣除 Page 0（CUDA Graph Scratch Sink）后，有效可用页数为 <strong>$5{,}642$ 页</strong>（可存储约 $5{,}642 \times 16 = 90{,}272$ 个 tokens 的 KV Cache）。</li>
+</ul>
+</li>
+<li>
+<p><strong>默认压测长度（$S_{\max} = 1{,}536$ tokens）下的最大并发度 $B_{\max}$</strong>：</p>
+<ul>
+<li>每个请求满载 1,536 tokens 所需页数（无跨请求前缀复用时）：
+\[\text{pages\_per\_req} = \left\lceil \frac{1{,}536}{16} \right\rceil = 96\text{ pages}\]</li>
+<li>最大并发请求数：
+\[B_{\max} = \left\lfloor \frac{5{,}642}{96} \right\rfloor = 58\text{ 并发请求}\]
+这意味着 <code>bench_serving.py</code> 默认扫描的最高并发 <code>--concurrencies 1,2,4,8,16,32</code> 可以全部稳健驻留在显存内而不触发 OOM Retraction；但若并发继续推到 64 以上，就会触发 M3 必须实现的 Decode Retraction 抢占逻辑！</li>
+</ul>
+</li>
+<li>
+<p><strong>长上下文（$S_{\max} = 8{,}192$ tokens）下非分页 vs 分页的并发度对比</strong>：</p>
+<ul>
+<li><strong>Milestone 2（Paged KV，<code>page_size = 16</code>）</strong>：
+单请求平均分配 $\lceil 8{,}192 / 16 \rceil = 512$ 页（含最后一页平均仅 $8$ tokens 浪费，碎片率仅 $8/8{,}192 \approx 0.1\%$）：
+\[B_{\max}^{\text{paged}} = \left\lfloor \frac{5{,}642}{512} \right\rfloor = 11\text{ 并发请求}\]</li>
+<li><strong>无分页预分配基线（平均浪费 35% 显存）</strong>：
+有效可用容量降至 $90{,}272 \times (1 - 0.35) \approx 58{,}677$ tokens：
+\[B_{\max}^{\text{naive}} = \left\lfloor \frac{58{,}677}{8{,}192} \right\rfloor = 7\text{ 并发请求}\]</li>
+<li><strong>结论</strong>：PagedAttention 仅靠消除显存碎片即可将同一张 L4 的长上下文并发上限从 $7$ 提升到 $11$（<strong>+57% 有效并发度</strong>），而若在 M3 开启 Radix 前缀复用（共享系统提示词/多轮历史），有效并发还能进一步倍增。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<hr>
+<div class="takeaway"><p><strong>出发指南（Next Step）</strong>：如果你是第一次接触本课程，建议按顺序先精读 <a href="lec01-introduction/">Lecture 1：AI 推理基础设施导论、Keshav 阅读法与 Clockwork</a>（掌握 48 篇论文的高效攻克节奏与系统分类学），再平行推进 <a href="milestone1-batching/">MiniEngine Milestone 1</a> 搭建可观测的推理基准实验台。</p>
+</div>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <div></div>
+        <a class="pager-card next" href="./lec01-introduction/"><span class="pager-dir">下一章 (Lec 01) →</span><span class="pager-title">L01 推理导论与论文阅读法</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一现代-llm-推理基础设施全栈架构图end-to-end-stack">一、现代 LLM 推理基础设施全栈架构图（End-to-End Stack）</a></li><li class="toc-h2"><a href="#二按职业研究方向定制的三条学习路径learning-tracks">二、按职业/研究方向定制的三条学习路径（Learning Tracks）</a></li><li class="toc-h2"><a href="#三第一性原理速查卡prefill-vs-decode-roofline-与显存墙">三、第一性原理速查卡：Prefill vs Decode Roofline 与显存墙</a></li><li class="toc-h2"><a href="#四全站-20-个独立章节双版本索引表">四、全站 20 个独立章节双版本索引表</a></li><li class="toc-h2"><a href="#五入门定量自测worked-orientation-exercises">五、入门定量自测（Worked Orientation Exercises）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  <script src="../assets/widgets.js"></script>
+</body>
+</html>

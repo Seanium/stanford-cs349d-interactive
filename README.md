@@ -1,32 +1,19 @@
-# Stanford CS349D (Spring 2026)：AI 推理基础设施（交互精学版）
+# Stanford CS349D (Spring 2026)：AI 推理基础设施（中文双版本 & 交互实验室）
 
-基于 [Stanford CS349D: AI Inference Infrastructure (Spring 2026)](https://web.stanford.edu/class/cs349d/) 官网日程、全部 19 讲 48 篇必读/选读论文调研以及课程实验仓库 [stanford-mast/CS349D-miniengine](https://github.com/stanford-mast/CS349D-miniengine) 构建的中文交互精学指南。
+基于 [Stanford CS349D: AI Inference Infrastructure (Spring 2026)](https://web.stanford.edu/class/cs349d/) 官网日程、全部 19 讲 48 篇必读/选读论文调研以及课程实验仓库 [stanford-mast/CS349D-miniengine](https://github.com/stanford-mast/CS349D-miniengine) 构建的中文双版本学习站。
 
 ## 在线阅读
 
-- 交互精学版：https://seanium.github.io/stanford-cs349d-interactive/
+- **交互精学版**：https://seanium.github.io/stanford-cs349d-interactive/guide/
+- **完整精译版**：https://seanium.github.io/stanford-cs349d-interactive/
 
-## 内容特点
+## 内容架构（21 章 / 双版本共 42 页）
 
-- **全量论文精读与推导**：针对本研讨课无官方讲义与网课的特点，对全部 29 篇必读与 19 篇选读前沿论文（涵盖 2025–2026 最新成果如 NVIDIA Dynamo / NIXL、FlashAttention-4、DeepSeek-V3.2 DSA、Marconi、MegaScale-Infer、Helix Parallelism、FlashMoE、Strata、Autellix、Cartridges、LithOS、Prism 等）逐篇拆解瓶颈、系统架构、数学/带宽模型、实证权衡与研讨问题。
-- **MiniEngine 四大作业全解**：完整剖析 `CS349D-miniengine` 9 个核心模块与 3 套评测脚本，逐阶段展开 Milestone 1（Continuous Batching）→ Milestone 2（PagedAttention / FlashInfer）→ Milestone 3（RadixCache & Chunked Prefill）→ Milestone 4（HiCache / Speculative Decoding / 自定义提案）的工程实现与调试要点。
-- **9 个内置交互实验室**：课程路线图、并行策略权衡器、PD 分离配比与 NIXL 传输测算、投机解码加速比计算器、分层 KV 缓存延迟对比、注意力与混合模型对比图谱、MoE 并行范式对照、Autellix 程序级调度模拟与 Prism 显存气球模拟器。
-
-## 章节结构
-
-| 章节 | 覆盖讲次 / 作业 | 核心主题 |
-| --- | --- | --- |
-| Part 0 | L1 & 课程总览 | 19 讲 48 篇论文总索引、论文阅读法与推理 Roofline 速查 |
-| Part 1 | L2–L3 & L8 | 推理并行策略（FlexFlow/Scaling/Arctic Shift）与 vLLM/SGLang 引擎 |
-| Part 2 | L5–L6 | 批处理演进（Clipper/Orca/Sarathi-Serve）与 PD 分离（DistServe/Dynamo） |
-| Part 3 | L7 | 投机解码无损拒绝采样定理、SpecInfer 树验证与 EAGLE-3 |
-| Part 4 | L9 | 分层上下文缓存（Mooncake、CacheGen 流压缩与 Strata GPU I/O） |
-| Part 5 | L10–L11 | 高效注意力（FA1–4/FlashInfer）与混合模型（Marconi/DeepSeek-V3.2 DSA/Mamba） |
-| Part 6 | L12 | 大规模 MoE 推理（MegaScale-Infer、Helix Parallelism 与 FlashMoE） |
-| Part 7 | L14–L15 | 集群路由与 Agentic 调度（Preble、LLMSELECTOR、Autellix 与 Parrot） |
-| Part 8 | L16–L17 | Agent 长期记忆（Cartridges/Mem0/MemGPT）与 RL 推理底座（veRL/RLHFuse） |
-| Part 9 | L18 | GPU OS 与多租户（LithOS、Prism `kvcached` 显存气球与冷启动剖析） |
-| Part 10 | Milestones 1–4 | `CS349D-miniengine` 全量源码精读与四大里程碑实现指南 |
+- **课程总览（Overview）**：19 讲 & 48 篇论文全景、推理 Roofline 参考卡与交互研究路线图（含 L19 项目展示总览）
+- **模块 I · 并行、引擎与批处理（L01–L06）**：L01 导论与论文阅读法、L02 分布式推理并行、L03 PagedAttention & SGLang、L05 连续批处理、L06 PD 分离与混批
+- **模块 II · 解码加速、访存与混合架构（L07–L12）**：L07 投机解码与树验证、L08 SGLang/RadixArk 特邀报告、L09 分层上下文缓存、L10 高效注意力内核、L11 混合 LLM 与 DSA、L12 大规模 MoE 推理
+- **模块 III · 路由、Agent 与多租户 RL（L14–L18）**：L14 前缀感知路由与负载均衡、L15 Agentic 工作流调度、L16 Agent 记忆系统、L17 RL 推理底座与 veRL、L18 GPU 多租户与资源隔离
+- **模块 IV · MiniEngine 四大官方里程碑（M1–M4）**：M1（含 L04 PA 课）底座源码与连续批处理、M2 Paged KV Pool 与 CUDA Graph、M3（含 L13 PA 课）Chunked Prefill & Radix Cache、M4（含 L19 展示）HiCache / 投机解码 / 开放提案
 
 ## 本地构建
 
@@ -35,8 +22,4 @@ npm install
 node build.mjs
 ```
 
-生成产物位于 `docs/` 目录。
-
-## 致谢与许可
-
-原课程设计与实验仓库归 Stanford CS349D（Christos Kozyrakis、Zhiqiang Xie、Swapnil Gandhi 及课程团队）及各论文原作者所有，本仓库仅作中文研究综述、推导补充与交互学习呈现，采用 MIT 许可。
+生成静态站点输出至 `docs/`。

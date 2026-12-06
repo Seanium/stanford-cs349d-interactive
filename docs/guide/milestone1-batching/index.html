@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MiniEngine Milestone 1（含 L04 PA 课）：基础引擎源码与连续批处理 · 交互精学版 · Stanford CS349D</title>
+  <meta name="description" content="GCP L4 VM 部署、`miniengine/` 全模块代码解析与 Padded Batched / Continuous Batching" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../milestone1-batching/" class="">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link active" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">M1 · L04 · 交互精学版 · Stanford CS349D</div>
+        <h1 class="chapter-title">MiniEngine Milestone 1（含 L04 PA 课）：基础引擎源码与连续批处理</h1>
+        <p class="chapter-subtitle">GCP L4 VM 部署、`miniengine/` 全模块代码解析与 Padded Batched / Continuous Batching</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../../milestone1-batching/">切换至完整精译版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>Milestone 1（对应 <strong>Lecture 04 PA 实验课</strong>）是整个 <strong>CS349D-MiniEngine</strong> 演化谱系的起点。它的工程任务看似克制——只修改 <code>scheduler.py</code>、<code>engine.py</code> 和 <code>model.py</code> 三个文件，不引入内存池，也不写自定义 CUDA 算子——但它一次性确立了 LLM 推理引擎的两条核心边界：<strong>① 异步 HTTP I/O 与同步 GPU 调度的线程解耦模型</strong>，以及 <strong>② 把 Decode 阶段从访存受限的 GEMV 推向 GEMM 的迭代级连续批处理（Orca）</strong>。</p>
+<p>本精学指南将带你打通端到端请求生命周期、逐项推导 <code>Qwen/Qwen3-4B-Instruct-2507</code> 在 NVIDIA L4 上的屋顶线（Roofline）算术强度账本、深挖 M1 实现中 <strong>4 个极易静默破坏输出或拖垮性能的隐蔽 Bug</strong>，并提供完整的参考实现与排错自测题。</p>
+<hr>
+<h2 id="1-学习地图与系统定位为什么从连续批处理出发">1. 学习地图与系统定位：为什么从连续批处理出发？</h2>
+<p>在深入代码之前，先明确 M1 在全系统优化链条中的位置：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">演进阶段</th>
+<th style="text-align:left">调度模型</th>
+<th style="text-align:left">KV Cache 管理</th>
+<th style="text-align:left">Prefill 形态</th>
+<th style="text-align:left">Decode 瓶颈</th>
+<th style="text-align:left">目标收益（相对前代）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Baseline</strong></td>
+<td style="text-align:left">单请求串行跑到底</td>
+<td style="text-align:left">每请求独立连续张量</td>
+<td style="text-align:left">单条阻塞</td>
+<td style="text-align:left"><strong>单请求 GEMV</strong>（GPU 算力利用率 &lt; 1%）</td>
+<td style="text-align:left">—</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>M1（本节）</strong></td>
+<td style="text-align:left"><strong>迭代级连续批处理（Orca）</strong></td>
+<td style="text-align:left">动态 <code>F.pad</code> + <code>torch.cat</code></td>
+<td style="text-align:left">准入期逐条 Prefill</td>
+<td style="text-align:left"><strong>动态 Padding 与 <code>torch.cat</code> 拷贝碎片</strong></td>
+<td style="text-align:left"><code>conc=16</code> <strong>5–7×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>M2</strong></td>
+<td style="text-align:left">迭代级 + 池容量准入</td>
+<td style="text-align:left">静态预分配 <code>KVMemoryPool</code></td>
+<td style="text-align:left">Packed Varlen 无填充</td>
+<td style="text-align:left">Python / Kernel Launch 开销（需 CUDA Graph）</td>
+<td style="text-align:left"><strong>≥ 2×</strong>（+ compile/graph）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>M3</strong></td>
+<td style="text-align:left">分块预算 + 前缀缓存调度</td>
+<td style="text-align:left">页对齐 <code>RadixCache</code> + LRU</td>
+<td style="text-align:left">Chunked Prefill 封顶激活</td>
+<td style="text-align:left">单机 HBM 容量墙</td>
+<td style="text-align:left">共享前缀 <strong>≥ 2×</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>M1 解决的是最痛的<strong>第一级瓶颈</strong>：在 Baseline 模式下，每次前向传播只服务 1 条序列的 1 个 token，GPU 每步搬运整整 ~8 GB 模型权重却只做 ~8.35 GFLOPs 计算。M1 通过右填充批处理把矩阵-向量乘（GEMV）变成矩阵-矩阵乘（GEMM），同时用迭代级调度消除“长短请求互相拖累”的空洞等待。</p>
+<hr>
+<h2 id="2-端到端请求生命周期全图解end-to-end-request-lifecycle">2. 端到端请求生命周期全图解（End-to-End Request Lifecycle）</h2>
+<p>理解 MiniEngine 的并发模型是避免线程竞争与异步死锁的前提。系统存在<strong>两套执行上下文</strong>：FastAPI/Uvicorn 的 <strong>Asyncio 事件循环线程</strong>，以及 Scheduler 的<strong>后台守护线程（Daemon Thread）</strong>。两者之间仅通过两处线程安全原语通信：<code>scheduler._lock</code>（保护 <code>waiting</code> 队列）与每条 <code>Request</code> 自带的 <code>token_queue: queue.Queue</code>。</p>
+<pre><code class="hljs language-text">[Client] POST /v1/chat/completions (stream=true)
+   │
+   ▼  (Asyncio Event Loop — server.py)
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 1. tokenize_messages() → input_ids                                      │
+│ 2. Request(request_id, input_ids, token_queue=queue.Queue())            │
+│ 3. scheduler.add_request(req) ──▶ [with _lock: waiting.append(req)]     │
+│ 4. StreamingResponse(_stream_response(req))                             │
+│    └─ await loop.run_in_executor(None, req.token_queue.get)  ◀── 挂起协程│
+└──────────────────────────────────────────────────────────────▲──────────┘
+                                                               │
+                    TokenOutput(token_id, text, finished)      │ (Thread-Safe Queue)
+                                                               │
+┌──────────────────────────────────────────────────────────────┴──────────┐
+│  Scheduler Daemon Thread — scheduler.py (_loop → _step_batched)         │
+│                                                                         │
+│  Phase 1 (准入 + 逐条 Prefill):                                         │
+│    with _lock:                                                          │
+│      while waiting and len(running) + len(to_prefill) &lt; max_running:    │
+│        to_prefill.append(waiting.popleft())                             │
+│    for req in to_prefill:                                               │
+│      tid = engine.prefill(req)  ──▶ CausalLM(1, L_in) → 写入 req.kv_cache│
+│      req.output_ids.append(tid)                                         │
+│      req.token_queue.put(TokenOutput(...))  ──▶ 唤醒服务端 SSE 协程推送首字│
+│      if not finished: running.append(req)                               │
+│                                                                         │
+│  Phase 2 (全量 Batched Decode — 含 Phase 1 新入队请求):                 │
+│    if running:                                                          │
+│      tids = engine.batched_decode(running)                              │
+│        ├─ 堆叠末 token → input_ids (B, 1), position_ids=[[cl_i]] (B, 1)  │
+│        ├─ 右填充 KV → padded_kv_caches (B, H_kv, max_len, D)            │
+│        ├─ 构造掩码 → attention_mask (B, 1, 1, max_len+1), 屏蔽[cl:max]   │
+│        ├─ 一次前向 → CausalLM(...) → new_kv_caches (B, H_kv, max_len+1, D)│
+│        └─ 剔除填充 → cat([:cl], [-1:]) 更新每请求 kv_cache + sample_token │
+│      for req, tid in zip(running, tids):                                │
+│        req.output_ids.append(tid); req.token_queue.put(...)             │
+│        if finished: req.kv_cache=None; put(finished=True); 从 running 移除│
+└─────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<div class="callout"><p><strong>工程洞察：为什么 <code>server.py</code> 必须用 <code>loop.run_in_executor(None, req.token_queue.get)</code>？</strong><br />
+<code>req.token_queue</code> 是标准库的同步阻塞队列 <code>queue.Queue</code>，而 <code>scheduler._loop()</code> 运行在 OS 级后台线程中。如果直接在 <code>async def _stream_response</code> 里调用 <code>req.token_queue.get()</code>，整个 Uvicorn Asyncio 事件循环线程会被卡死，既无法接收新并发请求，也无法向其他 SSE 连接冲刷字节流。通过 <code>run_in_executor</code> 把阻塞等待卸载到线程池，再由 Scheduler 每产生 1 个 token 就立即 <code>put()</code>，即可把端到端流式转发延迟压到亚毫秒级。</p>
+</div>
+<hr>
+<h2 id="3-roofline-算术强度推导qwenqwen3-4b-instruct-2507-跨并发度分析">3. Roofline 算术强度推导：<code>Qwen/Qwen3-4B-Instruct-2507</code> 跨并发度分析</h2>
+<p>为什么在 <code>concurrency=16</code> 时吞吐能暴涨 <strong>5–7×</strong>，却没有达到理想线性的 <strong>16×</strong>？下面依据 <code>miniengine/model.py</code> 中 <code>ModelConfig</code> 的真实结构参数，逐层算出精确的 FLOPs 与 HBM 访存字节数。</p>
+<h3 id="31-模型参数与单-token-kv-体积精确核算">3.1 模型参数与单 Token KV 体积精确核算</h3>
+<p>从 <code>model.py</code> 读取 <code>Qwen/Qwen3-4B-Instruct-2507</code> 架构常数：</p>
+<ul>
+<li>层数 $L = 36$，隐藏维 $d = 2560$，SwiGLU 中间维 $d_{\text{ff}} = 9728$</li>
+<li>Q 头数 $H_q = 32$，KV 头数 $H_{kv} = 8$（GQA 4:1），单头维度 $d_h = 128$</li>
+<li>词表大小 $V = 151{,}936$，绑定词嵌入与输出头（<code>tie_word_embeddings = True</code>），精度 BF16（$2\text{ B/参数}$）</li>
+</ul>
+<p>单层线性参数量与全模型总权重读取量（每步 Decode 需读取一次全部线性权重及 <code>lm_head</code>）：</p>
+<p>\[N_{\text{layer}} = \underbrace{d(H_q d_h)}_{\text{q\_proj}} + \underbrace{2 d(H_{kv} d_h)}_{\text{k/v\_proj}} + \underbrace{(H_q d_h)d}_{\text{o\_proj}} + \underbrace{3 d \cdot d_{\text{ff}}}_{\text{gate/up/down}} = 100{,}925{,}440\]</p>
+<p>\[N_{\text{total}} \approx 36 \times N_{\text{layer}} + d \cdot V = 3{,}633{,}315{,}840 + 388{,}956{,}160 = 4.022 \times 10^9 \text{ params} \implies W_{\text{bytes}} \approx 8.045\text{ GB}\]</p>
+<p>单 token 全 36 层 KV Cache 占用为：</p>
+<p>\[\text{Bytes}_{\text{kv/tok}} = 2_{\text{(K,V)}} \times L \times H_{kv} \times d_h \times 2_{\text{(BF16)}} = 2 \times 36 \times 8 \times 128 \times 2 = 147{,}456\text{ B} = 144\text{ KiB}\]</p>
+<h3 id="32-conc-1-16-算术强度与-l4-roofline-对照表">3.2 <code>conc = 1 .. 16</code> 算术强度与 L4 Roofline 对照表</h3>
+<p>设每条请求平均上下文长度为 $S_{\text{kv}} = 512$（对应官方验证命令 <code>--input-len 512 --output-len 256</code> 初始窗口）。每步 Decode 批大小 $B$ 产生的计算量与访存量分别为：</p>
+<ul>
+<li><strong>总 FLOPs</strong>：$\text{FLOPs}(B) = 2 B N_{\text{total}} + 2 B \cdot L \cdot (2 H_q S_{\text{kv}} d_h)$（线性层 GEMM + 36 层注意力 $QK^T$ 与 $PV$）</li>
+<li><strong>总 HBM 读写</strong>：$\text{Bytes}(B) = W_{\text{bytes}} + B \cdot S_{\text{kv}} \cdot \text{Bytes}_{\text{kv/tok}}$（忽略微小的中间激活）</li>
+<li><strong>硬件屋顶线（NVIDIA L4）</strong>：BF16 Tensor Core 峰值 $121\text{ TFLOPS}$，显存带宽 $300\text{ GB/s}$，屋顶线拐点（Ridge Point）为：</li>
+</ul>
+<p>\[I_{\text{ridge}} = \frac{121 \times 10^{12}\text{ FLOP/s}}{300 \times 10^9\text{ B/s}} \approx 403.3\text{ FLOP/Byte}\]</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center">并发批大小 $B$</th>
+<th style="text-align:center">总计算量 (GFLOPs)</th>
+<th style="text-align:center">权重搬运 (GB)</th>
+<th style="text-align:center">有效 KV 搬运 (GB)</th>
+<th style="text-align:center">总访存 (GB)</th>
+<th style="text-align:center">算术强度 $\text{AI}$ (FLOP/B)</th>
+<th style="text-align:center">L4 理论访存步时 (ms)</th>
+<th style="text-align:center">理论理想吞吐 (tok/s)</th>
+<th style="text-align:center">相对 $B=1$ 理论上限</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center"><strong>1</strong></td>
+<td style="text-align:center">8.35</td>
+<td style="text-align:center">8.045</td>
+<td style="text-align:center">0.075</td>
+<td style="text-align:center">8.120</td>
+<td style="text-align:center"><strong>1.03</strong></td>
+<td style="text-align:center">27.07</td>
+<td style="text-align:center">36.9</td>
+<td style="text-align:center">1.00×</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>2</strong></td>
+<td style="text-align:center">16.69</td>
+<td style="text-align:center">8.045</td>
+<td style="text-align:center">0.151</td>
+<td style="text-align:center">8.196</td>
+<td style="text-align:center"><strong>2.04</strong></td>
+<td style="text-align:center">27.32</td>
+<td style="text-align:center">73.2</td>
+<td style="text-align:center">1.98×</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>4</strong></td>
+<td style="text-align:center">33.39</td>
+<td style="text-align:center">8.045</td>
+<td style="text-align:center">0.302</td>
+<td style="text-align:center">8.347</td>
+<td style="text-align:center"><strong>4.00</strong></td>
+<td style="text-align:center">27.82</td>
+<td style="text-align:center">143.8</td>
+<td style="text-align:center">3.90×</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>8</strong></td>
+<td style="text-align:center">66.77</td>
+<td style="text-align:center">8.045</td>
+<td style="text-align:center">0.604</td>
+<td style="text-align:center">8.649</td>
+<td style="text-align:center"><strong>7.72</strong></td>
+<td style="text-align:center">28.83</td>
+<td style="text-align:center">277.5</td>
+<td style="text-align:center">7.52×</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>16</strong></td>
+<td style="text-align:center">133.54</td>
+<td style="text-align:center">8.045</td>
+<td style="text-align:center">1.208</td>
+<td style="text-align:center">9.253</td>
+<td style="text-align:center"><strong>14.43</strong></td>
+<td style="text-align:center">30.84</td>
+<td style="text-align:center">518.8</td>
+<td style="text-align:center"><strong>14.05×</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>为什么实测加速比是 5–7× 而不是 14×？</strong></p>
+<ol>
+<li><strong>变长右填充放大真实 KV 流量</strong>：在 <code>randomness=0.5</code> 下，批内序列长度从 $256$ 到 $768$ 不等，全部对齐到 <code>max_cache_len</code> 使得实际读写的填充 KV 量显著高于理想值 $B \cdot \bar{S}_{kv}$。</li>
+<li><strong>每步 72 次 <code>F.pad</code> / <code>torch.cat</code> 拷贝税</strong>：36 层 $\times$ 2 份（K 与 V）在进模型前做右填充堆叠、出模型后做切片重拼，叠加大量小张量显存分配与拷贝核发射延迟。</li>
+<li><strong>非批处理 Prefill 与 CPU 同步开销</strong>：Phase 1 仍逐条执行 Prefill，且 Phase 2 末尾对 16 条请求串行调用 16 次 <code>sample_token</code>（每次内部 <code>.item()</code> 触发 GPU→CPU 同步）。</li>
+</ol>
+<hr>
+<h2 id="4-深度审计milestone-1-的-4-大隐蔽工程陷阱bug-audit">4. 深度审计：Milestone 1 的 4 大隐蔽工程陷阱（Bug Audit）</h2>
+<p>M1 的大多数错误不会立刻抛出 Python 异常，而是表现为<strong>输出乱码、MMLU 准确率断崖下跌、或者吞吐不升反降</strong>。以下是逐一对应代码行级的 4 个高危 Bug 审计：</p>
+<h3 id="陷阱-1注意力掩码形状-b-1-1-maxlen-1-与中间空洞定位">陷阱 1：注意力掩码形状 <code>(B, 1, 1, max_len + 1)</code> 与“中间空洞”定位</h3>
+<p>在 <code>engine.py</code> 执行 <code>batched_decode</code> 时，历史 KV 与新 token 的拼接时序决定了掩码中 <code>-inf</code> 必须落在<strong>中间区间</strong>，而不是末尾：</p>
+<pre><code class="hljs language-text">请求 i 的真实历史长度 cl_i = 100，批内最大长度 max_cache_len = 200：
+
+进入 model() 前，F.pad 补零至 200：
+索引:  [ 0 ............ 99 | 100 ............ 199 ]
+内容:  [  真实历史 KV (100) |    零填充 Padding (100)  ]
+
+Attention.forward 内部执行 k = cat([kv_cache[0], k_new], dim=2)：
+索引:  [ 0 ............ 99 | 100 ............ 199 |   200   ]
+内容:  [  真实历史 KV (100) |    零填充 Padding (100)  | 新 token ]
+Mask:  [       0.0         |        -inf          |   0.0   ]
+                            ▲                      ▲
+                   cl_i = 100              max_cache_len = 200
+</code></pre>
+<ul>
+<li><strong>致命错误 A（掩码区间写反）</strong>：若误写成 <code>attention_mask[i, 0, 0, cl + 1 :] = float(&quot;-inf&quot;)</code>，则会把索引 <code>max_cache_len</code> 处的<strong>当前新 token 自己给屏蔽掉</strong>，并放行第 100 号零向量！</li>
+<li><strong>致命错误 B（dtype / 布尔掩码语义混淆）</strong>：PyTorch <code>F.scaled_dot_product_attention(..., attn_mask=mask)</code> 对布尔张量（<code>bool</code>）规定 <code>True</code> 表示“允许关注（attend）”，而对浮点张量规定<strong>加性偏置</strong>（<code>0.0</code> 允许关注，<code>-inf</code> 屏蔽）。若新建 <code>torch.zeros(..., dtype=self.dtype)</code> 却混入非 <code>self.dtype</code>（如默认 <code>fp32</code>），会引发类型不匹配或隐式升精度；掩码形状 <code>(B, 1, 1, max_cache_len + 1)</code> 依靠广播机制自动对齐 <code>(B, H_q, q_len=1, kv_len=max_cache_len+1)</code>，绝不能漏掉头维与 query 维的 <code>1</code>。</li>
+</ul>
+<h3 id="陷阱-2rope-的-positionids-错用-maxcachelen-而非各请求真实-cl">陷阱 2：RoPE 的 <code>position_ids</code> 错用 <code>max_cache_len</code> 而非各请求真实 <code>cl</code></h3>
+<p>当批内三条请求长度为 <code>[100, 200, 150]</code> 时：</p>
+<ul>
+<li>新生成的第 1 个待解码 token 对第 0 条请求而言处于绝对位置 <code>100</code>，对第 1 条请求处于 <code>200</code>，对第 2 条请求处于 <code>150</code>。</li>
+<li>如果偷懒把 <code>position_ids</code> 统一传成 <code>max_cache_len = 200</code>，短序列的新 token 就会被施加错位 100 步的旋转角 $\theta \cdot 200$，与它历史缓存中处于位置 $0\dots 99$ 的 K 向量产生错误的相对位置差（$200 - 99 = 101$ 而非 $1$），直接导致复读或胡言乱语。</li>
+<li>至于历史缓存中 <code>[0, cl_i)</code> 的 K 向量，它们早在各自生成时就已施加过正确的 RoPE，不需要也不能重算；而 <code>[cl_i, max_cache_len)</code> 的零填充槽位已被 <code>attention_mask</code> 设为 <code>-inf</code>，Softmax 权重严格为 $0$，其位置编码值完全无关紧要。</li>
+</ul>
+<h3 id="陷阱-3前向返回后-kv-cl-kv--1-精确切片">陷阱 3：前向返回后 <code>kv[:, :, :cl, :]</code> + <code>kv[:, :, -1:, :]</code> 精确切片</h3>
+<p><code>CausalLM.forward</code> 返回的 <code>new_kv_caches[layer]</code> 形状为 <code>(B, H_kv, max_cache_len + 1, head_dim)</code>。如果提取请求 <code>i</code> 的更新缓存时图省事写了 <code>k_full[:, :, :cl + 1, :]</code>：</p>
+<ul>
+<li>当 <code>cl &lt; max_cache_len</code> 时，索引 <code>cl</code> 处存的是<strong>上一步塞进去的零填充</strong>，而真正刚刚算出的新 token K/V 远在末尾 <code>-1</code>（索引 <code>max_cache_len</code>）！</li>
+<li>这会导致新 token 的 K/V 被直接丢弃，并把一个全零向量永久写进该请求的真实历史缓存中。正确做法是<strong>跳过中间空洞</strong>：</li>
+</ul>
+<pre><code class="hljs language-python">k_new = torch.cat([k_full[:, :, :cl, :], k_full[:, :, -<span class="hljs-number">1</span>:, :]], dim=<span class="hljs-number">2</span>)
+v_new = torch.cat([v_full[:, :, :cl, :], v_full[:, :, -<span class="hljs-number">1</span>:, :]], dim=<span class="hljs-number">2</span>)
+</code></pre>
+<h3 id="陷阱-4动态-torchcat-带来的显存碎片与-m2-演进动机">陷阱 4：动态 <code>torch.cat</code> 带来的显存碎片与 M2 演进动机</h3>
+<p>即使前三步写得完全正确，M1 自身仍存在三个无法靠局部修补解决的结构性天花板，这也是 <strong>Milestone 2（PagedAttention）</strong> 必须登场的直接动机：</p>
+<ol>
+<li><strong>二次方级的拷贝放大</strong>：假设输出长度为 $T_{\text{out}}$，每步 <code>torch.cat</code> 都重新分配并复制一份包含全部历史的新张量，总搬运数据量随序列长度呈 $O((L_{\text{in}} + T_{\text{out}})^2)$ 增长。</li>
+<li><strong>CUDA Caching Allocator 碎片化</strong>：同一迭代中同时存在几十个尺寸每步 $+1$ 的变长 <code>k</code>/<code>v</code> 张量，旧块释放后因尺寸不再匹配后续更大请求，容易在显存中留下大量无法合并的“锯齿空洞”，高并发长文本下提前触发 <code>torch.cuda.OutOfMemoryError</code>。</li>
+<li><strong>动态指针彻底封死 CUDA Graph</strong>：由于每步 <code>req.kv_cache</code> 都是全新 <code>torch.cat</code> 出来的对象、GPU 虚拟地址每步改变，无法录制固定内存地址的 CUDA Graph，导致 GPU 在低并发时被 Python/CUDA Launch 延迟牢牢卡住。</li>
+</ol>
+<div class="callout"><p><strong>黄金调试法则：单请求对比检验等价性</strong><br />
+实现完 <code>batched_decode</code> 和 <code>_step_batched</code> 后，务必先用 <code>temperature=0</code>（贪婪解码）跑同一组不同长度（如 17 tokens 和 135 tokens）的并发请求，对照 <code>--mode baseline</code> 逐 token 比对输出文本。只要掩码区间、<code>position_ids</code> 和 KV 切片三者有任何一处错位，短序列的输出必然立刻偏离基线；三者全对时，在相同 BF16 路径下 <code>bench_accuracy.py</code>（MMLU / GSM8K）准确率应与基线高度一致。</p>
+</div>
+<hr>
+<h2 id="5-实战调试与代码实现练习含参考实现">5. 实战调试与代码实现练习（含参考实现）</h2>
+<p>以下三道练习覆盖 M1 核心编码与排错全流程，建议先自行推导后再展开参考答案。</p>
+<details class="problem-details"><summary>练习 1：写出 M1 <code>Scheduler._step_batched()</code> 完整实现，并分析“同步加入 Decode”的边界情况</summary><div class="details-body"><p><strong>题目</strong>：在连续批处理模式下，请给出 <code>Scheduler._step_batched()</code> 的参考实现，并回答：如果某条请求在 Phase 1 <code>engine.prefill(req)</code> 阶段直接生成了停止符（EOS）或设定的 <code>max_new_tokens == 1</code>，调度器应当如何处理？</p>
+<p><strong>参考实现（<code>miniengine/scheduler.py</code>）</strong>：</p>
+<pre><code class="hljs language-python">    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_step_batched</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">list</span>[Request]:
+        <span class="hljs-string">&quot;&quot;&quot;
+        Iteration-level batched step:
+          Phase 1 — admit waiting requests and prefill them (per-request).
+          Phase 2 — batched decode: one token for every running request.
+        Newly prefilled requests join the decode batch in the same step.
+        &quot;&quot;&quot;</span>
+        finished: <span class="hljs-built_in">list</span>[Request] = []
+
+        <span class="hljs-comment"># Phase 1: 在锁保护下一次性按 max_running 配额准入等待请求</span>
+        <span class="hljs-keyword">with</span> <span class="hljs-variable language_">self</span>._lock:
+            to_prefill: <span class="hljs-built_in">list</span>[Request] = []
+            <span class="hljs-keyword">while</span> (
+                <span class="hljs-variable language_">self</span>.waiting <span class="hljs-keyword">and</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.running) + <span class="hljs-built_in">len</span>(to_prefill) &lt; <span class="hljs-variable language_">self</span>.max_running
+            ):
+                to_prefill.append(<span class="hljs-variable language_">self</span>.waiting.popleft())
+
+        <span class="hljs-comment"># 逐条执行 Prefill（持锁外运行，避免阻塞 HTTP 线程 add_request）</span>
+        <span class="hljs-keyword">for</span> req <span class="hljs-keyword">in</span> to_prefill:
+            req.status = RequestStatus.RUNNING
+            token_id = <span class="hljs-variable language_">self</span>.engine.prefill(req)
+            req.output_ids.append(token_id)
+            <span class="hljs-variable language_">self</span>._stream_token(req, token_id)
+            <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>._check_finished(req, token_id):
+                <span class="hljs-variable language_">self</span>._finish_request(req, finished)
+            <span class="hljs-keyword">else</span>:
+                <span class="hljs-variable language_">self</span>.running.append(req)
+
+        <span class="hljs-comment"># Phase 2: 对全部 running 请求（含 Phase 1 刚入列的请求）执行单步批处理 Decode</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.running:
+            token_ids = <span class="hljs-variable language_">self</span>.engine.batched_decode(<span class="hljs-variable language_">self</span>.running)
+            still_running: <span class="hljs-built_in">list</span>[Request] = []
+            <span class="hljs-keyword">for</span> req, token_id <span class="hljs-keyword">in</span> <span class="hljs-built_in">zip</span>(<span class="hljs-variable language_">self</span>.running, token_ids):
+                req.output_ids.append(token_id)
+                <span class="hljs-variable language_">self</span>._stream_token(req, token_id)
+                <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>._check_finished(req, token_id):
+                    <span class="hljs-variable language_">self</span>._finish_request(req, finished)
+                <span class="hljs-keyword">else</span>:
+                    still_running.append(req)
+            <span class="hljs-variable language_">self</span>.running = still_running
+
+        <span class="hljs-keyword">return</span> finished
+</code></pre>
+<p><strong>边界分析</strong>：</p>
+<ol>
+<li><strong>首 token 即结束</strong>：在 Phase 1 执行 <code>prefill(req)</code> 后必须<strong>立即</strong>调用 <code>_check_finished(req, token_id)</code>。如果直接放进 <code>self.running</code>，Phase 2 会多生成一个超出 <code>max_new_tokens</code> 或越过 EOS 的冗余 token，导致服务端多推送一个字且浪费计算。</li>
+<li><strong>持锁粒度最小化</strong>：<code>self._lock</code> 仅包住从 <code>self.waiting</code> 取请求的微秒级队列操作，绝对不能把耗时的 GPU <code>prefill()</code> 包进锁内，否则 FastAPI 线程调用 <code>add_request()</code> 会被卡死数百毫秒。</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>练习 2：写出 <code>Engine.batched_decode()</code> 完整实现，并核对张量维度变换</summary><div class="details-body"><p><strong>题目</strong>：请补全 <code>miniengine/engine.py</code> 中的 <code>batched_decode(self, requests: list[Request]) -&gt; list[int]</code>，并标注每一步张量的精确维度 <code>(B, ...)</code>。</p>
+<p><strong>参考实现（<code>miniengine/engine.py</code>）</strong>：</p>
+<pre><code class="hljs language-python"><span class="hljs-meta">    @torch.inference_mode()</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">batched_decode</span>(<span class="hljs-params">self, requests: <span class="hljs-built_in">list</span>[Request]</span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]:
+        <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> requests:
+            <span class="hljs-keyword">return</span> []
+
+        batch_size = <span class="hljs-built_in">len</span>(requests)
+        num_layers = <span class="hljs-built_in">len</span>(requests[<span class="hljs-number">0</span>].kv_cache)
+
+        <span class="hljs-comment"># 1. 取每条请求最新生成的 token → (B, 1)</span>
+        input_ids = torch.tensor(
+            [[req.output_ids[-<span class="hljs-number">1</span>]] <span class="hljs-keyword">for</span> req <span class="hljs-keyword">in</span> requests],
+            dtype=torch.long,
+            device=<span class="hljs-variable language_">self</span>.device,
+        )
+
+        <span class="hljs-comment"># 2. 各请求真实历史缓存长度与独立 RoPE 坐标 → position_ids: (B, 1)</span>
+        cache_lens = [req.kv_cache[<span class="hljs-number">0</span>][<span class="hljs-number">0</span>].shape[<span class="hljs-number">2</span>] <span class="hljs-keyword">for</span> req <span class="hljs-keyword">in</span> requests]
+        max_cache_len = <span class="hljs-built_in">max</span>(cache_lens)
+        position_ids = torch.tensor(
+            [[cl] <span class="hljs-keyword">for</span> cl <span class="hljs-keyword">in</span> cache_lens],
+            dtype=torch.long,
+            device=<span class="hljs-variable language_">self</span>.device,
+        )
+
+        <span class="hljs-comment"># 3. 逐层右填充 KV Cache 并堆叠 → 每层 K, V: (B, H_kv, max_cache_len, head_dim)</span>
+        padded_kv_caches: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]] = []
+        <span class="hljs-keyword">for</span> layer_idx <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers):
+            k_list, v_list = [], []
+            <span class="hljs-keyword">for</span> req <span class="hljs-keyword">in</span> requests:
+                k, v = req.kv_cache[layer_idx]  <span class="hljs-comment"># (1, H_kv, cl, head_dim)</span>
+                pad_len = max_cache_len - k.shape[<span class="hljs-number">2</span>]
+                <span class="hljs-keyword">if</span> pad_len &gt; <span class="hljs-number">0</span>:
+                    <span class="hljs-comment"># F.pad 按最后两维倒序填：(left, right, top, bottom) = (0, 0, 0, pad_len)</span>
+                    k = F.pad(k, (<span class="hljs-number">0</span>, <span class="hljs-number">0</span>, <span class="hljs-number">0</span>, pad_len))
+                    v = F.pad(v, (<span class="hljs-number">0</span>, <span class="hljs-number">0</span>, <span class="hljs-number">0</span>, pad_len))
+                k_list.append(k)
+                v_list.append(v)
+            padded_kv_caches.append(
+                (torch.cat(k_list, dim=<span class="hljs-number">0</span>), torch.cat(v_list, dim=<span class="hljs-number">0</span>))
+            )
+
+        <span class="hljs-comment"># 4. 构造缝隙注意力掩码 → (B, 1, 1, max_cache_len + 1)</span>
+        attention_mask = torch.zeros(
+            batch_size, <span class="hljs-number">1</span>, <span class="hljs-number">1</span>, max_cache_len + <span class="hljs-number">1</span>,
+            device=<span class="hljs-variable language_">self</span>.device,
+            dtype=<span class="hljs-variable language_">self</span>.dtype,
+        )
+        <span class="hljs-keyword">for</span> i, cl <span class="hljs-keyword">in</span> <span class="hljs-built_in">enumerate</span>(cache_lens):
+            attention_mask[i, <span class="hljs-number">0</span>, <span class="hljs-number">0</span>, cl:max_cache_len] = <span class="hljs-built_in">float</span>(<span class="hljs-string">&quot;-inf&quot;</span>)
+
+        <span class="hljs-comment"># 5. 单次批前向 → logits: (B, 1, vocab), new_kv_caches[l][0]: (B, H_kv, max_cache_len + 1, D)</span>
+        logits, new_kv_caches = <span class="hljs-variable language_">self</span>.model(
+            input_ids,
+            position_ids,
+            kv_caches=padded_kv_caches,
+            attention_mask=attention_mask,
+        )
+
+        <span class="hljs-comment"># 6. 剔除中间填充区间并逐请求采样</span>
+        token_ids: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = []
+        <span class="hljs-keyword">for</span> i, req <span class="hljs-keyword">in</span> <span class="hljs-built_in">enumerate</span>(requests):
+            cl = cache_lens[i]
+            per_req_kv = []
+            <span class="hljs-keyword">for</span> layer_idx <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers):
+                k_full = new_kv_caches[layer_idx][<span class="hljs-number">0</span>][i : i + <span class="hljs-number">1</span>]
+                v_full = new_kv_caches[layer_idx][<span class="hljs-number">1</span>][i : i + <span class="hljs-number">1</span>]
+                k_new = torch.cat([k_full[:, :, :cl, :], k_full[:, :, -<span class="hljs-number">1</span>:, :]], dim=<span class="hljs-number">2</span>)
+                v_new = torch.cat([v_full[:, :, :cl, :], v_full[:, :, -<span class="hljs-number">1</span>:, :]], dim=<span class="hljs-number">2</span>)
+                per_req_kv.append((k_new, v_new))
+            req.kv_cache = per_req_kv
+            token_ids.append(
+                sample_token(
+                    logits[i : i + <span class="hljs-number">1</span>, -<span class="hljs-number">1</span>, :], req.sampling_params, req.output_ids
+                )
+            )
+        <span class="hljs-keyword">return</span> token_ids
+</code></pre>
+<p><strong>维度核对要点</strong>：<code>F.pad(k, (0, 0, 0, pad_len))</code> 的参数元组从张量<strong>最后一维</strong>往前数：<code>(0, 0)</code> 表示 <code>head_dim</code>（dim=3）左右各补 0；<code>(0, pad_len)</code> 表示 <code>seq_len</code>（dim=2）左侧补 0、右侧补 <code>pad_len</code>。若误写成 <code>(0, pad_len)</code>，会把零填充加到 <code>head_dim</code> 维度直接崩溃。</p>
+</div></details>
+<details class="problem-details"><summary>练习 3：排错实战——两条请求同时运行，<code>conc=1</code> 正常但 <code>conc=2</code> 短请求第 2 步起输出乱码，如何 3 步定位根因？</summary><div class="details-body"><p><strong>场景</strong>：你在 M1 完成后跑 <code>bench_serving</code>，发现 <code>conc=1</code> 完全正常，但 <code>conc=2</code> 下每当批内一条请求长为 120、另一条长为 300 时，长为 120 的短请求生成的首个 token 正确，从第 2 个解码 token 开始输出毫无意义的乱码。</p>
+<p><strong>三步定位法</strong>：</p>
+<ol>
+<li><strong>首 token 正常说明 Prefill 无误，问题必在 <code>batched_decode</code></strong>：首 token 由单请求 <code>prefill()</code> 产出，不经过 <code>batched_decode</code>；第 2 个 token 起由 <code>batched_decode</code> 产生并写回更新后的 <code>kv_cache</code>。</li>
+<li><strong>用 <code>temperature=0</code> 打印三组不变量</strong>：在 <code>batched_decode</code> 内对短请求 <code>i</code> 检查：
+<ul>
+<li><strong>检查 <code>position_ids[i]</code></strong>：是否等于 <code>120</code>（若错写成 <code>max_cache_len=300</code> 则会立刻出错）。</li>
+<li><strong>检查 <code>attention_mask[i, 0, 0, :]</code></strong>：索引 <code>0..119</code> 是否全为 <code>0.0</code>，<code>120..299</code> 是否全为 <code>-inf</code>，<code>300</code> 是否为 <code>0.0</code>。若在 <code>model.py</code> 中忘记把 <code>attention_mask</code> 传入 <code>TransformerBlock</code> 或 <code>Attention</code>，会导致短序列在第一步就关注到 <code>120..299</code> 的零向量（零向量经过 LayerNorm/Softmax 仍有非零注意力权重 $e^0=1$！），污染第 1 个解码隐状态从而连带污染后续 KV。</li>
+<li><strong>检查更新后 <code>req.kv_cache[0][0].shape[2]</code> 与末尾切片</strong>：确认第二步前长度恰好变为 <code>121</code>，且 <code>k_new[:, :, -1:, :]</code> 确实取自 <code>k_full[:, :, -1:, :]</code> 而非 <code>k_full[:, :, :121, :]</code>。</li>
+</ul>
+</li>
+<li><strong>验证基准</strong>：开启相同 seed 与 <code>temperature=0</code>，对比 <code>baseline</code> 与 <code>batched</code> 模式下短请求前 5 步 <code>logits</code> 的 $\max |\Delta|$，正常情况下 BF16 浮点累加顺序差异应 $\le 2 \times 10^{-2}$，若出现 $> 0.5$ 的偏差即证明上述三处之一存在逻辑错误。</li>
+</ol>
+</div></details>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../lec18-multitenancy/"><span class="pager-dir">← 上一章 (Lec 18)</span><span class="pager-title">L18 GPU 多租户：LithOS/Prism</span></a>
+        <a class="pager-card next" href="../milestone2-paged-kv/"><span class="pager-dir">下一章 (M2) →</span><span class="pager-title">M2 Paged KV 与 CUDA Graph</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-学习地图与系统定位为什么从连续批处理出发">1. 学习地图与系统定位：为什么从连续批处理出发？</a></li><li class="toc-h2"><a href="#2-端到端请求生命周期全图解end-to-end-request-lifecycle">2. 端到端请求生命周期全图解（End-to-End Request Lifecycle）</a></li><li class="toc-h2"><a href="#3-roofline-算术强度推导qwenqwen3-4b-instruct-2507-跨并发度分析">3. Roofline 算术强度推导：Qwen/Qwen3-4B-Instruct-2507 跨并发度分析</a></li><li class="toc-h3"><a href="#31-模型参数与单-token-kv-体积精确核算">3.1 模型参数与单 Token KV 体积精确核算</a></li><li class="toc-h3"><a href="#32-conc-1-16-算术强度与-l4-roofline-对照表">3.2 conc = 1 .. 16 算术强度与 L4 Roofline 对照表</a></li><li class="toc-h2"><a href="#4-深度审计milestone-1-的-4-大隐蔽工程陷阱bug-audit">4. 深度审计：Milestone 1 的 4 大隐蔽工程陷阱（Bug Audit）</a></li><li class="toc-h3"><a href="#陷阱-1注意力掩码形状-b-1-1-maxlen-1-与中间空洞定位">陷阱 1：注意力掩码形状 (B, 1, 1, max_len + 1) 与“中间空洞”定位</a></li><li class="toc-h3"><a href="#陷阱-2rope-的-positionids-错用-maxcachelen-而非各请求真实-cl">陷阱 2：RoPE 的 position_ids 错用 max_cache_len 而非各请求真实 cl</a></li><li class="toc-h3"><a href="#陷阱-3前向返回后-kv-cl-kv--1-精确切片">陷阱 3：前向返回后 kv[:, :, :cl, :] + kv[:, :, -1:, :] 精确切片</a></li><li class="toc-h3"><a href="#陷阱-4动态-torchcat-带来的显存碎片与-m2-演进动机">陷阱 4：动态 torch.cat 带来的显存碎片与 M2 演进动机</a></li><li class="toc-h2"><a href="#5-实战调试与代码实现练习含参考实现">5. 实战调试与代码实现练习（含参考实现）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

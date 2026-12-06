@@ -3,23 +3,33 @@
   const REGISTRY = {
     'cs349d-roadmap'(el) {
       const TRACKS = [
-        { k: 'all', t: '全部 10 模块' },
-        { k: 'core', t: '引擎与分离 (L1–7)' },
-        { k: 'mem', t: 'KV/算子/MoE (L9–12)' },
-        { k: 'cluster', t: '路由/Agent/多租户 (L14–18)' },
-        { k: 'lab', t: 'MiniEngine 实战 (M1–4)' }
+        { k: 'all', t: '全部 20 模块' },
+        { k: 'core', t: '引擎与分离 (L1–6)' },
+        { k: 'mem', t: '解码/访存/MoE (L7–12)' },
+        { k: 'cluster', t: '路由/Agent/RL/多租户 (L14–18)' },
+        { k: 'lab', t: 'MiniEngine (M1–4)' }
       ];
       const MODS = [
-        { tr: 'core', u: 'parallelism-engines/', n: 'Part 1 · L2–L3 & L8 并行与服务引擎', d: 'FlexFlow、Scaling Inference、Arctic Shift、PagedAttention、SGLang' },
-        { tr: 'core', u: 'batching-disaggregation/', n: 'Part 2 · L5–L6 批处理与 PD 分离', d: 'Clipper、Orca、Sarathi-Serve、DistServe、NVIDIA Dynamo / NIXL' },
-        { tr: 'core', u: 'speculative-decoding/', n: 'Part 3 · L7 投机解码与树验证', d: '无损拒绝采样、SpecInfer 树注意力与 EAGLE-3' },
-        { tr: 'mem', u: 'context-kv-caching/', n: 'Part 4 · L9 分层上下文缓存', d: 'Mooncake KVCache 中心架构、CacheGen 流压缩与 Strata GPU I/O' },
-        { tr: 'mem', u: 'efficient-attention-hybrid/', n: 'Part 5 · L10–L11 注意力与混合模型', d: 'FA1–4 (Blackwell)、FlashInfer、Marconi 混合缓存与 DeepSeek-V3.2 DSA' },
-        { tr: 'mem', u: 'moe-serving/', n: 'Part 6 · L12 大规模 MoE 推理', d: 'MegaScale-Infer 分离式 EP、Helix 时分重切分与 FlashMoE' },
-        { tr: 'cluster', u: 'routing-agentic-workflows/', n: 'Part 7 · L14–L15 路由与 Agent 调度', d: 'Preble、LLMSELECTOR、Autellix 程序级调度与 Parrot 语义变量' },
-        { tr: 'cluster', u: 'agent-memory-rl-serving/', n: 'Part 8 · L16–L17 记忆系统与 RL 推理', d: 'Cartridges 自学习压缩、Mem0/MemGPT、HybridFlow (veRL) 与 RLHFuse' },
-        { tr: 'cluster', u: 'gpu-multitenancy/', n: 'Part 9 · L18 GPU OS 与多租户', d: 'LithOS TPC 窃取、Prism 显存气球 (kvcached) 与冷启动优化' },
-        { tr: 'lab', u: 'miniengine-labs/', n: 'Part 10 · MiniEngine 四大里程碑', d: '全量剖析 miniengine/ 源码与 M1–M4 完整工程实现设计' }
+        { tr: 'core', u: 'lec01-introduction/', n: 'L01 · 导论与论文阅读法', d: 'Keshav 论文阅读法、LLM 推理系统综述与 Clockwork' },
+        { tr: 'core', u: 'lec02-parallelism/', n: 'L02 · 分布式推理并行', d: 'FlexFlow、Scaling Transformer Inference、Alpa、LoongServe、Arctic' },
+        { tr: 'core', u: 'lec03-serving-engines/', n: 'L03 · 现代服务引擎', d: 'vLLM (PagedAttention) 与 SGLang RadixAttention' },
+        { tr: 'core', u: 'lec05-batching/', n: 'L05 · 批处理与调度', d: 'Clipper 自适应批与 Orca 迭代级连续批处理' },
+        { tr: 'core', u: 'lec06-disaggregation/', n: 'L06 · PD 分离与混批', d: 'DistServe、Splitwise、Sarathi-Serve 与 NVIDIA Dynamo / NIXL' },
+        { tr: 'mem', u: 'lec07-speculative-decoding/', n: 'L07 · 投机解码与树验证', d: 'Leviathan 无损拒绝采样、SpecInfer 树验证与 EAGLE-3' },
+        { tr: 'mem', u: 'lec08-sglang-guest/', n: 'L08 · SGLang/RadixArk 特邀', d: 'Ying Sheng 工业级推理栈：零开销调度、前缀感知与演进' },
+        { tr: 'mem', u: 'lec09-context-management/', n: 'L09 · 分层上下文缓存', d: 'Mooncake KVCache 中心架构、CacheGen 流压缩与 Strata GPU I/O' },
+        { tr: 'mem', u: 'lec10-efficient-attention/', n: 'L10 · 高效注意力内核', d: 'FlashAttention 1–4（Blackwell）与 FlashInfer Block-Sparse 内核' },
+        { tr: 'mem', u: 'lec11-hybrid-llms/', n: 'L11 · 混合 LLM 与 DSA', d: 'Marconi 状态缓存、Mamba SSM 与 DeepSeek-V3.2 MLA+DSA' },
+        { tr: 'mem', u: 'lec12-moe-serving/', n: 'L12 · 大规模 MoE 推理', d: 'MegaScale-Infer 空间解耦、Helix 时分重切分与 FlashMoE' },
+        { tr: 'cluster', u: 'lec14-routing-balancing/', n: 'L14 · 路由与负载均衡', d: 'Preble 分布式前缀感知调度与 LLMSELECTOR 多模型选择' },
+        { tr: 'cluster', u: 'lec15-agentic-workflows/', n: 'L15 · Agent 工作流基础设施', d: 'Autellix 程序级调度、Parrot 语义变量、MetaGPT 与 DSPy' },
+        { tr: 'cluster', u: 'lec16-memory/', n: 'L16 · Agent 长期记忆系统', d: 'Cartridges 自学习 KV 压缩、mem0、MemGPT 与 ACE 上下文工程' },
+        { tr: 'cluster', u: 'lec17-rl-serving/', n: 'L17 · RL 推理底座', d: 'HybridFlow (veRL) 3D-HybridEngine、RLHFuse 与 DeepSeek-R1' },
+        { tr: 'cluster', u: 'lec18-multitenancy/', n: 'L18 · GPU OS 与多租户', d: 'LithOS TPC 窃取、Prism (kvcached) 显存气球与冷启动' },
+        { tr: 'lab', u: 'milestone1-batching/', n: 'M1 (L04) · 连续批处理', d: 'GCP VM 部署、MiniEngine 全源码拆解与 Continuous Batching' },
+        { tr: 'lab', u: 'milestone2-paged-kv/', n: 'M2 · Paged KV 与编译图', d: 'kv_memory_pool.py、PagedAttention、torch.compile 与 CUDA Graphs' },
+        { tr: 'lab', u: 'milestone3-chunked-radix/', n: 'M3 (L13) · Chunked & Radix', d: 'Chunked Prefill、radix_cache.py 前缀缓存与 Decode Retraction' },
+        { tr: 'lab', u: 'milestone4-advanced/', n: 'M4 (L19) · 高阶拓展三选一', d: 'Track 1 HiCache (CPU+GPU)、Track 2 投机解码与开放赛道' }
       ];
       let cur = 'all';
       function render() {

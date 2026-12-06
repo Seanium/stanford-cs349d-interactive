@@ -1,349 +1,231 @@
+**Stanford CS349D（Spring 2026）：AI Inference Infrastructure（AI 推理基础设施）** 是斯坦福大学开设的研究生级前沿系统研讨与工程实战课程。随着大语言模型（LLM）与 Agentic AI 技术的快速普及，**高效、低延迟且具成本效益的大规模推理服务（AI Inference at Scale）** 已成为 AI 基础设施领域最核心的技术挑战。本课程围绕生产级 LLM 推理系统背后的核心算法、硬件架构协同设计与工程决策展开，通过 **19 讲（共 48 篇前沿论文研讨、特邀报告与作业辅导）** 与 **CS349D-MiniEngine 四大递增式实战里程碑**，系统打通从单卡算子内核到千卡集群调度的完整知识谱系。
+
+> **独立分章导览**：本课程总览页集中呈现课程理念、教学安排、全 19 讲 48 篇论文日程索引、MiniEngine 系统架构及 Roofline 第一性原理参考公式。各讲论文精研与实验指导均已独立成页——例如 Lecture 1 必选读论文（*How to Read a Paper*、*Efficient LLM Serving Survey*、*Clockwork*）的完整精讲位于 [Lecture 1：AI 推理基础设施导论、系统综述与 Clockwork](lec01-introduction/)（[交互精学版](guide/lec01-introduction/)）。
+
 ---
-title: Stanford CS349D (Spring 2026)：AI 推理基础设施
+
+## 课程基本情况与教学团队（Course Staff & Logistics）
+
+本课程以研究型研讨课（Research Seminar）结合从零构建推理服务引擎（Mini Serving Engine）的形式开展，不设传统纸质教材，所有核心内容依托一线系统顶会论文（OSDI、SOSP、NSDI、ASPLOS、MLSys、ICML、NeurIPS 等）与开源工程代码库推进。
+
+### 教学团队（Course Staff）
+
+| 角色 | 姓名 | 个人主页 | 答疑时间（Office Hours）与地点 |
+| :--- | :--- | :--- | :--- |
+| **主讲教师（Instructor）** | **Christos Kozyrakis** | [web.stanford.edu/~kozyraki](https://web.stanford.edu/~kozyraki/) | 周一（Mon）4:30 PM – 5:30 PM · Gates Hall 444 |
+| **助教（Teaching Assistant）** | **Zhiqiang Xie** | [zhiqiangxie.com](https://zhiqiangxie.com/) | 周三（Wed）3:00 PM – 4:00 PM · Gates 418 |
+| **助教（Teaching Assistant）** | **Swapnil Gandhi** | [swapnilgandhi.com](https://swapnilgandhi.com/) | 周五（Fri）2:00 PM – 3:00 PM · Gates 418 |
+
+### 课堂时间与地点（Logistics）
+
+- **授课时间（Lectures）**：每周一、周三（Mon/Wed）**1:30 PM – 2:50 PM**
+- **上课地点（Location）**：Stanford **[Building 160, Room 124 (160-124)](https://campus-map.stanford.edu/?srch=160-124#)**
+- **开课学期**：Stanford Spring 2026（2026 年 3 月 30 日 – 2026 年 6 月 3 日，共 10 周）
+
 ---
 
-大语言模型（LLM）与 Agentic AI 的规模化部署，已将 AI 系统工程的核心瓶颈从离线预训练全面推向**在线推理基础设施（AI Inference Infrastructure）**。本交互精学版全面整合 **Stanford CS349D（Spring 2026，主讲：Christos Kozyrakis）** 的全部 19 讲课程、29 篇必读与 19 篇选读共 48 篇前沿论文，以及 **CS349D-MiniEngine** 四大系统实战里程碑，构建从单卡 Roofline 第一性原理到千卡集群多租户调度的完整知识体系。
+## 研讨课组织形式与评分标准（Lectures & Grading）
 
-<div class="interactive-widget" data-widget="cs349d-roadmap"></div>
+根据课程官方大纲，CS349D 的课堂教学与考核方式旨在培养学生对前沿系统论文的批判性审视能力与端到端系统构建能力：
 
-## <span class="step-badge">Step 1</span> 课程定位、教学体系与 CS349D-MiniEngine 实战架构
+- **课前论文精读与摘要提交**：绝大多数讲次用于必读论文（Required Readings）的课堂深度研讨。所有学生须在每节课前完成论文阅读，并在 **Gradescope** 提交一篇简短的论文摘要（Paper Summary）。
+- **轮值领读与课堂笔记机制**：每讲指派 **2 名学生**作为主讲人，负责系统性引入当讲论文并主持课堂技术讨论（Introduce the papers and manage the discussion）；另指派 **2 名学生**担任记录员，负责整理高质量的课堂技术笔记（Keep notes）。
+- **工业界特邀讲座（Guest Lectures）**：课程期间穿插来自一线 AI 基础设施工业界专家的专题报告（如第 8 讲邀请 RadixArk 创始人 **Ying Sheng** 分享 SGLang 工业级演进架构）。
+- **暂定评分构成（Tentative Grading Breakdown）**：
+  - **工程作业（Coursework / MiniEngine 里程碑）**：**50%**
+  - **领读一讲论文（Leading a lecture）**：**25%**
+  - **课堂参与与讨论（In-class participation）**：**25%**
 
-Stanford CS349D 是一门高强度的研究生级**前沿论文研讨 + 系统从零构建（Seminar + Systems Building）**混合课程。由于研讨课本身不提供官方教材讲义，本指南旨在充当课程的结构化深度教科书与论文精读手册。
+---
 
-<div class="guide-hero-grid">
-  <div markdown="1" class="guide-card accent-blue">
-    <div class="guide-card-title">教学团队与日程</div>
-    主讲教师：**Christos Kozyrakis**（Mon 4:30–5:30 PM, Gates 444）；助教：**Zhiqiang Xie**（Wed 3:00–4:00 PM, Gates 418）与 **Swapnil Gandhi**（Fri 2:00–3:00 PM, Gates 418）。授课时间为每周一/三 1:30–2:50 PM（教室 160-124）。
-  </div>
-  <div markdown="1" class="guide-card accent-green">
-    <div class="guide-card-title">研讨课评分结构</div>
-    总评构成：**MiniEngine 工程作业 50%**、**领读一讲论文 25%**、**课堂参与与讨论 25%**。每讲指派 2 名学生主讲并主持论文讨论、2 名学生负责课堂记录；所有学生须在课前于 Gradescope 提交必读论文摘要。
-  </div>
-  <div markdown="1" class="guide-card accent-amber">
-    <div class="guide-card-title">工业界前沿接轨</div>
-    覆盖 2017–2026 年跨代际代表作（最晚至 2026 年 3 月 Blackwell 架构的 FlashAttention-4），并在第 8 讲引入工业界特邀讲座（**Ying Sheng**, founder of RadixArk，主讲 SGLang 生产架构）。
-  </div>
-  <div markdown="1" class="guide-card accent-red">
-    <div class="guide-card-title">递增式引擎构建</div>
-    MiniEngine 以 **scheduler** 为核心优化靶点，围绕 `Qwen/Qwen3-4B-Instruct-2507` 跨越 4 个里程碑持续叠加特性——**所有后续里程碑必须与前置功能保持全量兼容**，工程复杂度逐级攀升。
-  </div>
-</div>
+## Spring 2026 完整课程日程、48 篇论文与全站章节索引
 
-### CS349D-MiniEngine 工程基座与评测闭环
+下表完整收录 Stanford CS349D Spring 2026 官方日程（`schedule.js`）中的 **19 讲全部安排**（含 5 月 25 日 Memorial Day 停课日）、**29 篇必读论文（Required）**、**19 篇选读论文（Optional）**、**4 大 MiniEngine 里程碑截止时间**，以及全站 **20 个独立章节**的完整精译版与交互精学版直达链接。
 
-课程配套项目 `CS349D-miniengine` 受到 `mini-sglang` 启发，提供 OpenAI 兼容的流式 HTTP 接口（FastAPI + SSE）与纯 PyTorch 实现的 Qwen3 模型（含 GQA、RoPE 与 SwiGLU，直接加载 HuggingFace Safetensors 权重）。其基础请求执行链路为：
+| 讲次与日期 | 课程主题（Topic） | 必读论文（Required, 29 篇）与选读论文（Optional, 19 篇） | 作业截止（Deadlines） | 本站独立章节（精译版 / 精学版） |
+| :--- | :--- | :--- | :--- | :--- |
+| **L01** · Mon Mar 30 | **Introduction**（推理导论与论文阅读法） | **必读**：[How to Read a Paper](https://dl.acm.org/doi/10.1145/1273445.1273458)<br>**选读**：[Efficient LLM Serving Survey](https://dl.acm.org/doi/full/10.1145/3754448), [Clockwork](https://www.usenix.org/conference/osdi20/presentation/gujarati) | — | [L01 精译版](lec01-introduction/) · [L01 精学版](guide/lec01-introduction/) |
+| **L02** · Wed Apr 1 | **Parallelism**（分布式推理并行） | **必读**：[FlexFlow](https://arxiv.org/abs/1807.05358), [Efficiently Scaling Transformer Inference](https://arxiv.org/abs/2211.05102)<br>**选读**：[LoongServe](https://dl.acm.org/doi/10.1145/3694715.3695948), [Alpa](https://arxiv.org/pdf/2201.12023), [Arctic](https://arxiv.org/abs/2507.11830) | — | [L02 精译版](lec02-parallelism/) · [L02 精学版](guide/lec02-parallelism/) |
+| **L03** · Mon Apr 6 | **Serving Engines**（现代推理服务引擎） | **必读**：[PagedAttention](https://arxiv.org/abs/2309.06180), [SGLang](https://arxiv.org/abs/2312.07104) | — | [L03 精译版](lec03-serving-engines/) · [L03 精学版](guide/lec03-serving-engines/) |
+| **L04** · Wed Apr 8 | **Programming Assignment Meeting 1**（工程作业辅导课 1） | — | — | [M1 精译版](milestone1-batching/) · [M1 精学版](guide/milestone1-batching/) |
+| **L05** · Mon Apr 13 | **Batching**（批处理与迭代级调度） | **必读**：[Orca](https://www.usenix.org/conference/osdi22/presentation/yu), [Clipper](https://www.usenix.org/conference/nsdi17/technical-sessions/presentation/crankshaw) | — | [L05 精译版](lec05-batching/) · [L05 精学版](guide/lec05-batching/) |
+| **L06** · Wed Apr 15 | **Disaggregation**（Prefill-Decode 分离与混批） | **必读**：[DistServe](https://arxiv.org/abs/2401.09670), [Dynamo](https://developer.nvidia.com/blog/introducing-nvidia-dynamo-a-low-latency-distributed-inference-framework-for-scaling-reasoning-ai-models/)<br>**选读**：[SplitWise](https://arxiv.org/abs/2311.18677), [SarathiServe](https://www.usenix.org/conference/osdi24/presentation/agrawal) | — | [L06 精译版](lec06-disaggregation/) · [L06 精学版](guide/lec06-disaggregation/) |
+| **L07** · Mon Apr 20 | **Speculative Decoding**（投机解码） | **必读**：[Speculative Decoding](https://arxiv.org/abs/2211.17192), [SpecInfer](https://arxiv.org/abs/2305.09781) | **Milestone 1 due** | [L07 精译版](lec07-speculative-decoding/) · [L07 精学版](guide/lec07-speculative-decoding/)<br>[M1 源码与连续批处理](milestone1-batching/) |
+| **L08** · Wed Apr 22 | **Guest Lecture: SGLang**（Ying Sheng, founder of RadixArk） | *工业界特邀讲座（无课前必读论文）* | — | [L08 精译版](lec08-sglang-guest/) · [L08 精学版](guide/lec08-sglang-guest/) |
+| **L09** · Mon Apr 27 | **Context Management**（长上下文 KV 缓存管理） | **必读**：[MoonCake](https://arxiv.org/abs/2407.00079), [CacheGen](https://arxiv.org/abs/2310.07240)<br>**选读**：[Strata](https://arxiv.org/abs/2508.18572) | — | [L09 精译版](lec09-context-management/) · [L09 精学版](guide/lec09-context-management/) |
+| **L10** · Wed Apr 29 | **Efficient Attention**（高效注意力内核） | **必读**：[FlashAttention](https://arxiv.org/abs/2205.14135), [FlashInfer](https://arxiv.org/abs/2501.01005)<br>**选读**：[FA3](https://arxiv.org/abs/2407.08608), [FA4](https://arxiv.org/abs/2603.05451) | — | [L10 精译版](lec10-efficient-attention/) · [L10 精学版](guide/lec10-efficient-attention/) |
+| **L11** · Mon May 4 | **Hybrid LLMs**（混合架构与稀疏注意力） | **必读**：[Marconi](https://mlsys.org/virtual/2025/poster/3260), [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556)<br>**选读**：[Mamba](https://arxiv.org/abs/2312.00752) | **Milestone 2 due** | [L11 精译版](lec11-hybrid-llms/) · [L11 精学版](guide/lec11-hybrid-llms/)<br>[M2 Paged KV 与 CUDA Graph](milestone2-paged-kv/) · [M2 精学版](guide/milestone2-paged-kv/) |
+| **L12** · Wed May 6 | **Mixture of Experts**（大规模 MoE 推理） | **必读**：[MegaScale-Infer](https://arxiv.org/abs/2504.02263), [Helix Parallelism](https://arxiv.org/abs/2507.07120)<br>**选读**：[Original MoE paper](https://arxiv.org/abs/1701.06538), [FlashMoE](https://arxiv.org/abs/2506.04667) | — | [L12 精译版](lec12-moe-serving/) · [L12 精学版](guide/lec12-moe-serving/) |
+| **L13** · Mon May 11 | **Programming Assignment Meeting 2**（工程作业辅导课 2） | — | — | [M3 精译版](milestone3-chunked-radix/) · [M3 精学版](guide/milestone3-chunked-radix/) |
+| **L14** · Wed May 13 | **Load Balancing & Routing**（前缀感知路由与负载均衡） | **必读**：[Preble](https://arxiv.org/abs/2407.00023), [LLMSELECTOR](https://arxiv.org/abs/2502.14815) | — | [L14 精译版](lec14-routing-balancing/) · [L14 精学版](guide/lec14-routing-balancing/) |
+| **L15** · Mon May 18 | **Agentic Workflows**（Agentic 工作流编排与调度） | **必读**：[Autellix](https://arxiv.org/abs/2502.13965), [Parrot](https://arxiv.org/abs/2405.19888)<br>**选读**：[MetaGPT](https://arxiv.org/abs/2308.00352), [DSPy](https://arxiv.org/abs/2310.03714) | **Milestone 3 due** | [L15 精译版](lec15-agentic-workflows/) · [L15 精学版](guide/lec15-agentic-workflows/)<br>[M3 Chunked & Radix](milestone3-chunked-radix/) · [M3 精学版](guide/milestone3-chunked-radix/) |
+| **L16** · Wed May 20 | **Memory**（Agent 长期记忆与上下文压缩） | **必读**：[Cartridges](https://arxiv.org/abs/2506.06266), [mem0](https://arxiv.org/abs/2504.19413)<br>**选读**：[MemGPT](https://arxiv.org/abs/2310.08560), [Agentic Context Engineering](https://arxiv.org/abs/2510.04618) | — | [L16 精译版](lec16-memory/) · [L16 精学版](guide/lec16-memory/) |
+| *—* · Mon May 25 | *Memorial Day — No Class*（美国阵亡将士纪念日停课） | — | — | — |
+| **L17** · Wed May 27 | **Reinforcement Learning**（大规模 RL 推理底座） | **必读**：[HybridFlow](https://arxiv.org/abs/2409.19256), [RLHFuse](https://arxiv.org/abs/2409.13221)<br>**选读**：[DeepSeek R1 Technical Report](https://arxiv.org/abs/2501.12948) | — | [L17 精译版](lec17-rl-serving/) · [L17 精学版](guide/lec17-rl-serving/) |
+| **L18** · Mon Jun 1 | **Multi-tenancy**（GPU 多租户与资源隔离） | **必读**：[LithOS](https://arxiv.org/abs/2504.15465), [Prism](https://arxiv.org/abs/2505.04021)<br>**选读**：[Fork in the Road](https://www.usenix.org/conference/osdi25/presentation/chai-xiaohu) | **Milestone 4 due** | [L18 精译版](lec18-multitenancy/) · [L18 精学版](guide/lec18-multitenancy/)<br>[M4 高阶三选一](milestone4-advanced/) · [M4 精学版](guide/milestone4-advanced/) |
+| **L19** · Wed Jun 3 | **Project Presentations**（期末项目展示与答辩） | *学生 M4 高阶特性与自主提案成果展示* | — | [M4 & L19 精译版](milestone4-advanced/) · [M4 & L19 精学版](guide/milestone4-advanced/) |
+
+> **阅读提示**：课程官网脚注注明“Readings may be updated closer to each class date”。上表完整保留了 Spring 2026 最终锁定的全部 19 讲 48 篇论文链接；其中 L04 与 L13 两次编程作业辅导课（Programming Assignment Meetings）及 L19 期末展示分别并入对应的 MiniEngine 里程碑实战章节深入展开。
+
+---
+
+## Coursework：CS349D-MiniEngine 实战体系与四大里程碑
+
+课程实战项目旨在让学生在全面了解 LLM 服务系统原理的同时，亲手从零打磨一个现代推理引擎。课程提供官方基准代码库 **[CS349D-miniengine](https://github.com/stanford-mast/CS349D-miniengine)**（受 [mini-sglang](https://github.com/sgl-project/mini-sglang) 启发），包含起始代码框架、基准测试脚本与共享 GCP GPU 运行环境。学生在 4 个里程碑中基于同一份引擎代码库持续叠加新特性——**所有后续里程碑必须与前置特性保持全量兼容（All features must remain compatible）**，因此工程复杂度随进度逐步升级。
+
+### 官方四大里程碑（Milestones）与专项会议
+
+课程主页初步规划了 4 个演进方向（并行加速、连续批处理与 PagedAttention、上下文缓存与分块预填充、以及投机解码/分层缓存/PD 分离或自主提案），Spring 2026 实际发布的 `CS349D-miniengine` 里程碑任务及配套辅导安排如下：
+
+1. **Milestone 1（L04 PA Meeting 1 辅导 · L07 Apr 20 截止）** — [源码底座与连续批处理](milestone1-batching/)（[精学版](guide/milestone1-batching/)）
+   - 完成 GCP L4 GPU VM 环境搭建、`miniengine/` 全模块源码导读，将单请求阻塞式 `baseline` 模式升级为支持多并发请求的 `batched` Padded Continuous Batching 调度与批处理解码。
+   - **L04（Programming Assignment Meeting 1）**：重点对齐 MiniEngine 架构边界、OpenAI 流式异步队列语义，以及 `bench_serving.py` / `bench_accuracy.py` 双轨评测流。
+2. **Milestone 2（L11 May 4 截止）** — [预分配 Paged KV 池、PagedAttention 与编译加速](milestone2-paged-kv/)（[精学版](guide/milestone2-paged-kv/)）
+   - 实现静态显存池 `kv_memory_pool.py`（页大小可配的 Page-Major 布局 `(num_pages, page_size, num_kv_heads, head_dim)` 与 Page 0 Scratch Sink）、Packed Varlen Prefill 与 PagedAttention 解码，并集成 `torch.compile` 与 Extra-credit CUDA Graphs 消除 Python/Kernel 启动开销。
+3. **Milestone 3（L13 PA Meeting 2 辅导 · L15 May 18 截止）** — [分块预填充、Radix 缓存与 Retraction](milestone3-chunked-radix/)（[精学版](guide/milestone3-chunked-radix/)）
+   - 实现 `--prefill-chunk-size` 分块预填充以压制激活显存峰值并消除 Prefill 对 Decode 的延迟尖峰；实现基于基数树（Radix Tree）与 LRU 淘汰的前缀复用缓存 `radix_cache.py`；并实现 Decode OOM 抢占恢复（Retraction）机制保证高并发稳定性。
+   - **L13（Programming Assignment Meeting 2）**：深入剖析 Chunked Prefill 混合批调度边界、Radix 页所有权与引用计数陷阱，以及 `bench_cache.py` 多轮对话/共享前缀命中率调优。
+4. **Milestone 4（L18 Jun 1 截止 · L19 Jun 3 展示）** — [高阶三选一与 L19 期末展示](milestone4-advanced/)（[精学版](guide/milestone4-advanced/)）
+   - 三选一开放式高阶特性挑战：**Track 1** GPU+CPU 分层 KV 缓存（HiCache）；**Track 2** 基于 Qwen3-0.6B 或 EAGLE-3 的投机解码（Speculative Decoding）；**Track 3** 学生自主提案（如 PD 分离、量化 KV 等研究课题）。
+   - **L19（Project Presentations）**：全班现场汇报 Milestone 4 系统设计、精度回归结果（MMLU/GSM8K）与生产级负载性能消融曲线。
+
+### MiniEngine 端到端数据流与完整源码架构表
+
+MiniEngine 默认以 `Qwen/Qwen3-4B-Instruct-2507`（或 `Qwen/Qwen3-8B`）为目标模型，对外提供与 OpenAI `/v1/chat/completions` 兼容的 SSE 流式接口，核心执行链路如下：
 
 ```text
-Client (curl / bench_serving.py) ──▶ FastAPI Server (server.py)
-                                           │
-                                           ▼
-                                  Scheduler Thread (scheduler.py)  ◀── 核心优化目标
-                                           │
-                                           ▼
-                       Engine (engine.py) ──▶ Qwen3 Model (model.py) + Sampler (sampler.py)
+Client (curl / benchmark) ──▶ FastAPI HTTP Server (server.py)
+                                       │
+                                       ▼
+                              Scheduler Thread (scheduler.py)  ◀── 核心优化靶点
+                                       │
+                                       ▼
+                Engine (engine.py) ──▶ Qwen3 Model (model.py) + Sampler (sampler.py)
+                       │
+                       ├──▶ KVMemoryPool (kv_memory_pool.py, M2+)
+                       └──▶ RadixCache   (radix_cache.py, M3+)
 ```
 
-- **核心模块分工**：`core.py` 定义 `Request`、`SamplingParams` 与 `TokenOutput`；`model.py` 实现无封装依赖的 Qwen3 前向计算；`engine.py` 封装分词、Prefill 与逐请求/批处理 Decode；`sampler.py` 实现 Top-k、Top-p、Temperature 与重复惩罚采样；`scheduler.py` 承载主调度循环；完整扩展形态进一步纳入 `kv_memory_pool.py` 与 `radix_cache.py` 支撑分页显存与前缀树缓存。
-- **双轨验证基准**：
-  - **性能压测（`benchmark/bench_serving.py`）**：从 `WildChat` 采样真实提示词并截断/填充至目标长度（默认 `--input-len 1024 --output-len 512 --randomness 0.5`，扫描并发度 `1,2,4,8,16,32`），按并发度输出 **TTFT p50/p99**、**Completion Latency p50/p99**、**TPOT p50/p99** 与 **Generation Throughput (tok/s)**。
-  - **精度回归（`benchmark/bench_accuracy.py`）**：在 **MMLU**（200 题短输出）与 **GSM8K**（100 题数学推理）上校验所有系统优化（并行切分、分页 KV、分块预填充、前缀缓存、投机解码等）是否严格保真，防止“提速降质”。
-- **四大官方里程碑（Milestones）**：
-  1. **Milestone 1（L7 截止，Apr 20）**：数据并行（DP）与张量并行（TP）——提升集群吞吐并支持更大参数量模型。
-  2. **Milestone 2（L11 截止，May 4）**：连续批处理（Continuous Batching）与 PagedAttention——消除显存碎片与批处理气泡，提高 GPU 利用率。
-  3. **Milestone 3（L15 截止，May 18）**：上下文缓存（Context Caching）与分块预填充（Chunked Prefill）——降低长前缀 TTFT 并消除 Prefill 导致的解码停顿。
-  4. **Milestone 4（L18 截止，Jun 1）**：前沿高级特性——投机解码（Speculative Decoding）、分层上下文缓存（Hierarchical Context Caching）、Prefill-Decode 分离（PD Disaggregation）或自选研究方向。完整源码精读与实现设计见 [Part 10：MiniEngine 实战全解](miniengine-labs/)。
+| 模块 / 文件路径 | 核心职责与工程定位 | 对应里程碑 |
+| :--- | :--- | :--- |
+| `miniengine/__main__.py` | CLI 入口，解析 `--model`、`--mode`（`baseline` / `batched` / `paged`）、`--mem-fraction-static`、`--page-size`、`--torch-compile`、`--cuda-graph` 等运行参数并启动服务 | 全里程碑 |
+| `miniengine/core.py` | 定义贯穿全系统的核心数据结构：`RequestStatus`（`WAITING`/`RUNNING`/`FINISHED`）、`SamplingParams`、`Request` 与流式交付单元 `TokenOutput` | M1+ |
+| `miniengine/model.py` | 纯 PyTorch 手写裸金属 Qwen3 模型（36 层 TransformerBlock、RMSNorm、GQA + QK-Norm + RoPE、SwiGLU MLP 与 tied LM Head），直接通过 `load_state_dict()` 加载 HuggingFace Safetensors 权重 | M1+ |
+| `miniengine/engine.py` | 封装 `CausalLM` 的黑盒执行层：负责模型加载、Chat-Template 分词/解码、Prefill/Decode 前向调度（含 `baseline`/`batched` 独立 KV 与 `paged` 模式下的 `_paged_state` 与 `FlashInferContext` 适配） | M1–M4 |
+| `miniengine/sampler.py` | Token 采样模块，实现基于 GPU `(batch=1, vocab)` logits 的 Greedy、Temperature、Top-k、Top-p（Nucleus）与重复惩罚（Repetition Penalty）采样 | M1+ |
+| `miniengine/scheduler.py` | 后台调度线程与主调度循环（**全课程核心优化靶点**）：负责准入等待请求、协同执行 Prefill/Decode 步、回收完成请求并向客户端 `token_queue` 推流 | M1–M4 |
+| `miniengine/server.py` | 轻量级 OpenAI 兼容 FastAPI HTTP 服务层（`POST /v1/chat/completions`、`GET /v1/models`、`GET /health`），仅负责 HTTP 协议与内部 `Request` 对象的双向转换 | M1+ |
+| `miniengine/kv_memory_pool.py` | **M2 静态分页 KV 显存池（`KVMemoryPool`）**：按固定页容量预分配显存张量 `K, V: (num_pages, page_size, num_kv_heads, head_dim)`，保留 Page 0 作为 CUDA Graph 越界写入隔离槽（Scratch Sink） | M2+ |
+| `miniengine/radix_cache.py` | **M3 基数树前缀缓存（Radix Tree + LRU）**：按 Token 前缀索引已计算完成的 KV 页并向 `/cache_stats` 汇报 `CacheMetrics`（查询次数、命中 token 数、插入/淘汰页数） | M3+ |
+| `benchmark/bench_serving.py` | 性能压测工具：从 [WildChat-1M](https://huggingface.co/datasets/allenai/WildChat-1M) 采样提示词并截断/填充，支持闭环并发扫描（`--concurrencies 1,2,4,8,16,32`）与开环泊松到达（`--request-rate`），输出 TTFT p50/p99、Completion Latency p50/p99、TPOT p50/p99 与 Generation Throughput (tok/s) | M1–M4 |
+| `benchmark/bench_accuracy.py` | 精度回归基准：通过异步 HTTP 请求向运行中的 MiniEngine 发送 **MMLU**（默认 200 题）与 **GSM8K**（默认 100 题数学题）评测集，验证批处理、分页、分块、缓存与投机解码均无精度退化 | M1–M4 |
+| `benchmark/bench_cache.py` | 前缀缓存专项基准：提供 `shared`（K 组长公共前缀 + 短独立尾部）与 `multiturn`（多轮对话历史累积前缀）双负载模式，对比 `--disable-radix-cache` 与开启缓存时的 Wall Time、TTFT 与 Hit Rate | M3–M4 |
+
+### MiniEngine 快速启动与基准测试命令
 
 ```bash
-# 1. 安装并启动基于 Qwen3-4B 的本地 OpenAI 兼容推理服务
+# 1. 安装依赖（editable 模式）
 pip install -e .
+
+# 2. 启动基础服务（首次运行自动下载 Qwen/Qwen3-4B-Instruct-2507 权重）
 python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507
 
-# 2. 性能基准测试（默认 1024 in / 512 out, randomness 0.5, 并发度 1→32）
-python -m benchmark.bench_serving --input-len 1024 --output-len 512 --randomness 0.5
+# 3. 使用 curl 验证 OpenAI 兼容流式接口
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "max_tokens": 64,
+    "stream": true
+  }'
 
-# 3. 精度回归校验（验证系统优化不损害模型生成质量）
+# 4. 性能压测（默认 1024 in / 512 out, randomness 0.5, 扫描并发度 1→32）
+python -m benchmark.bench_serving
+python -m benchmark.bench_serving --input-len 512 --output-len 256 --randomness 0.5
+python -m benchmark.bench_serving --concurrencies 1,4,16 --num-requests 50
+# 开环泊松到达压测（例如 8 req/s）
+python -m benchmark.bench_serving --request-rate 8 --num-requests 200
+
+# 5. 精度回归校验（MMLU / GSM8K）
 python -m benchmark.bench_accuracy --dataset mmlu --num-samples 200
 python -m benchmark.bench_accuracy --dataset gsm8k --num-samples 100
+
+# 6. 前缀缓存专项压测（M3+）
+python -m benchmark.bench_cache --workload shared --num-requests 100
+python -m benchmark.bench_cache --workload multiturn --num-sessions 16 --turns-per-session 5
 ```
 
----
+**`bench_serving.py` 核心参数说明**：
 
-## <span class="step-badge">Step 2</span> Lecture 1 必读精讲：S. Keshav《How to Read a Paper》与 AI 系统论文审视法
-
-第 1 讲（Introduction）的唯一必读论文是 **S. Keshav, *How to Read a Paper*（ACM SIGCOMM Computer Communication Review, 2007）**。在 10 周 48 篇系统论文的高密度研讨节奏下，论文阅读本身就是一项需要算法化管理的系统工程。
-
-### (a) 核心问题：线性通读的认知吞吐瓶颈
-
-研究者阅读系统论文的常见失效模式是从 Abstract 到 Conclusion 逐字线性通读（Linear Pass）：在尚未建立问题边界与核心假设之前，就被陷入局部实现细节或数学符号中，不仅单篇耗时失控，且难以区分论文的**本质架构创新**与**工程包装细节**。Keshav 指出，高效的论文阅读必须采用**分层渐进的多遍过滤机制（Iterative Multi-Pass Reading）**，在每一遍结束时主动决策是否深化投入。
-
-### (b) 核心机制：三遍阅读法（Three-Pass Method）与 AI 推理系统版 Five Cs
-
-<div class="compare-grid">
-  <div markdown="1" class="compare-card">
-    <h4>Pass 1 · 鸟瞰扫描（5–10 分钟）</h4>
-    精读标题、摘要、引言、各节标题与结论，快速扫视参考文献列表以定位学术谱系。完成后必须能回答 **Five Cs**：
-    1. **Category**：属于算子内核、单机引擎、分布式调度还是硬件协同设计？
-    2. **Context**：建立在哪些前序系统之上（如 vLLM、Orca、FlashAttention）？
-    3. **Correctness**：系统假设在目标硬件与负载下是否自洽？
-    4. **Contributions**：核心机制创新（非调参增益）是什么？
-    5. **Clarity**：架构与评测表述是否清晰可复现？
-  </div>
-  <div markdown="1" class="compare-card">
-    <h4>Pass 2 · 脉络精读（约 1 小时）</h4>
-    通读全文但**暂跳过复杂数学证明的逐行推导**，重点剖析系统架构图、关键伪代码与所有实验图表（审视坐标轴单位、误差棒、Baseline 选型与消融实验）。在页边标注关键未读引用，完成 Pass 2 后应能向同行准确复述论文核心思路与实验证据链——这正是 CS349D 课前提交 Gradescope 摘要与参与课堂讨论的最低门槛。
-  </div>
-  <div markdown="1" class="compare-card">
-    <h4>Pass 3 · 虚拟重实现（4–5 小时）</h4>
-    以论文作者的身份在脑中**从零重构该系统（Virtual Re-implementation）**：在相同硬件约束下，自己会如何设计内存布局、调度策略与通信原语？通过比对“你的设计”与“论文设计”，精准暴露隐含假设、未报告的开销与失效边界。这是 CS349D **领读一讲（25%）**与 **MiniEngine 里程碑实现（50%）**必需达到的深度。
-  </div>
-</div>
-
-<div markdown="1" class="intuition-box">
-  <div class="box-label">CS349D 专项适配 · 审视 AI 推理系统论文的 5 个硬核拷问</div>
-  将 Keshav 的 *Correctness* 与 *Pass 3* 落实到本课程的 LLM Inference 论文时，每次精读必须额外核验以下 5 项系统真相：
-  1. **硬件与互联假设**：加速比是在高带宽 NVLink（如 H100 SXM 900 GB/s）还是 PCIe/IB 网络下测得？跨卡通信开销是否随集群规模恶化？
-  2. **Baseline 公平性**：对比基线（如 vLLM、TensorRT-LLM、SGLang）是否处于同一版本代际？是否同样开启了 Continuous Batching、CUDA Graph、FP8 量化与 Prefix Caching？
-  3. **Workload Trace 代表性**：评测采用的是定长合成负载，还是真实生产分布（如 WildChat、ShareGPT、Azure LLM Trace、多轮 Agent 长前缀负载）？输入输出比（$L_{\text{in}} / L_{\text{out}}$）如何主导结论？
-  4. **吞吐 vs Goodput**：声称的“$N\times$ 吞吐提升”是否以牺牲尾延迟（p99 TTFT / p99 TPOT）为代价？在严格 SLO 约束下的有效吞吐（Goodput）增益是多少？
-  5. **数值与质量保真度**：涉及 KV 压缩、稀疏注意力、量化或近似缓存时，是否在长上下文检索（Needle-in-a-Haystack）与复杂推理（GSM8K/MMLU/LiveCodeBench）上无明显掉点？
-</div>
-
-### (c) 数学与时间代价模型：为何 48 篇论文必须分级调度
-
-设一学期共需处理 $N_{\text{req}} = 29$ 篇必读论文与 $N_{\text{opt}} = 19$ 篇选读论文，其中作为领读者与 MiniEngine 深度参考需做 Pass 3 虚拟重实现的论文为 $N_{\text{deep}} = 6$ 篇。设三遍阅读的单位耗时分别为 $t_1 \approx 0.15\text{ h}$（9 分钟）、$t_2 \approx 1.0\text{ h}$、$t_3 \approx 4.5\text{ h}$。
-
-<div markdown="1" class="formula-card">
-  <div class="box-label">阅读时间复杂度与分级收益模型</div>
-
-$$T_{\text{uniform}} = (N_{\text{req}} + N_{\text{opt}}) \cdot (t_1 + t_2 + t_3) = 48 \times 5.65\text{ h} \approx 271.2\text{ h}$$
-
-$$T_{\text{tiered}} = N_{\text{opt}} \cdot t_1 + (N_{\text{req}} - N_{\text{deep}}) \cdot (t_1 + t_2) + N_{\text{deep}} \cdot (t_1 + t_2 + t_3)$$
-
-代入 CS349D Spring 2026 课程规模：
-
-$$T_{\text{tiered}} = 19 \times 0.15 + 23 \times 1.15 + 6 \times 5.65 = 2.85 + 26.45 + 33.90 = 63.2\text{ h}$$
-
-</div>
-
-在 10 周学期内，分级三遍法将总阅读时间从不可行的 **27.1 小时/周** 压缩至可持续的 **6.3 小时/周**（节省 **76.7%** 时间），同时保证了全部 48 篇论文的谱系覆盖（Pass 1）、全部 29 篇必读论文的机制与实验把控（Pass 2），以及核心领读与工程论文的深度重实现（Pass 3）。
-
-### (d) 实证收益与权衡边界
-
-- **收益**：在文献调研（Literature Survey）阶段，配合 Keshav 的引用图扩张法（先选 3–5 篇领域枢纽论文做 Pass 1，再追踪高频共引论文与顶会 OSDI/SOSP/NSDI/ASPLOS/MLSys/ICML 最新录用），可在数小时内定位整个子领域的演进主线。
-- **权衡与陷阱**：若过度依赖 Pass 1，极易落入系统论文的“摘要幻觉”——许多论文的瓶颈假设仅在特定老旧 GPU 或小批大小下成立（例如在 H100 上 Compute-Bound 的算子在 B200 上可能因非对称缩放重新变为 SFU/SMEM 瓶颈，参见 L10 FlashAttention-4）。因此，**凡是决定引入生产引擎或作为基准对比的论文，必须进入 Pass 2/Pass 3 核验实验设定与硬件代际**。
-
-### (e) 研讨课批判性讨论题
-
-1. 在 AI 基础设施领域，论文实验高度依赖闭源集群、专有 CUDA 内核与迅速过时的硬件型号，Keshav 提出的“Pass 3 虚拟重实现”应如何结合开源代码仓（如 vLLM、SGLang、MiniEngine）与微基准测试（Microbenchmarks）落地？
-2. 当一篇系统论文同时提出多个耦合组件（例如调度器 + 自定义通信库 + 压缩编码器）但缺乏严格消融实验时，如何在 Pass 2 中辨别究竟是哪一层贡献了主要加速比？
+| 参数 | 默认值 | 含义说明 |
+| :--- | :--- | :--- |
+| `--input-len` | `1024` | 目标输入长度（tokens） |
+| `--output-len` | `512` | 目标输出长度（tokens） |
+| `--randomness` | `0.5` | 长度随机度：`1.0` 表示固定使用目标长度；`0.0` 表示在 `[1, target]` 内均匀随机；`0.5` 表示在 `[target/2, target]` 内均匀随机 |
+| `--concurrencies` | `1,2,4,8,16,32` | 闭环压测并发度扫描序列 |
+| `--num-requests` | `max(conc*2, 8)` | 每个并发度下的总请求数 |
+| `--request-rate` | 无限（闭环） | 设定有限值时切换为开环泊松到达模式（每秒平均到达请求数） |
 
 ---
 
-## <span class="step-badge">Step 3</span> Lecture 1 选读合成：LLM 推理优化分类学与 Clockwork 确定性基线
+## 第一性原理参考：推理指标体系与 Roofline 模型
 
-Lecture 1 的两篇选读论文分别从**横向全景分类（Taxonomy）**与**纵向历史演进（Pre-LLM vs LLM Serving）**为全课程建立坐标系。
+贯穿 CS349D 全部 19 讲论文的核心性能分析框架，建立在**服务等级指标体系（TTFT / TPOT / TBT / Goodput）**与**硬件 Roofline 算术强度模型**这两组基石方程之上。
 
-### 选读 1：*Efficient LLM Serving Survey*（ACM Computing Surveys, 2025）
+### 1. 服务延迟与有效吞吐指标（TTFT、TPOT、TBT 与 Goodput）
 
-该综述（DOI `10.1145/3754448`）将现代 LLM 推理系统的优化空间划分为四个正交且相互制约的系统层级，恰好对应 CS349D Spring 2026 的课程骨架：
+对于单个输入长度为 $L_{\text{in}}$ tokens、输出长度为 $L_{\text{out}}$ tokens 的自回归请求 $r$：
 
-| 优化层级 | 核心瓶颈靶点 | 代表技术原语 | CS349D 对应讲次与章节 |
-| :--- | :--- | :--- | :--- |
-| **Model-Level（模型与算法层）** | 参数量 $P$、KV 维度 $C_{\text{KV}}$、注意力 $O(L^2)$ | 量化、剪枝、GQA/MLA、稀疏注意力（DSA）、混合 SSM/Mamba、MoE、离线 KV 蒸馏（Cartridges） | L11–L12, L16 → [Part 5](efficient-attention-hybrid/)、[Part 6](moe-serving/)、[Part 8](agent-memory-rl-serving/) |
-| **Kernel-Level（算子与硬件层）** | HBM 访存带宽、SRAM/TMEM 利用率、通信-计算重叠 | IO-Aware Tiling（FlashAttention 1–4）、Paged/Ragged 统一内核（FlashInfer）、单核融合 MoE（FlashMoE） | L10, L12 → [Part 5](efficient-attention-hybrid/)、[Part 6](moe-serving/) |
-| **Engine-Level（单机/单实例引擎层）** | 显存碎片、队列头阻塞、解码低算术强度 | Continuous Batching（Orca）、PagedAttention（vLLM）、RadixAttention（SGLang）、Chunked Prefill（Sarathi）、Speculative Decoding、分层 KV 缓存（Strata/CacheGen） | L3, L5, L7, L9 → [Part 1](parallelism-engines/)、[Part 2](batching-disaggregation/)、[Part 3](speculative-decoding/)、[Part 4](context-kv-caching/) |
-| **Cluster-Level（集群与多租户层）** | Prefill-Decode 干扰、跨节点 KV 亲和、多模型显存孤岛、Agent 工作流延迟 | 多维并行（FlexFlow/Alpa/Arctic/Helix）、PD 分离（DistServe/Splitwise/Dynamo/Mooncake）、前缀感知路由（Preble）、程序级调度（Autellix/Parrot）、RL 混合引擎（HybridFlow）、GPU OS 与显存气球（LithOS/Prism） | L2, L6, L9, L12, L14–L18 → [Part 1](parallelism-engines/)、[Part 2](batching-disaggregation/)、[Part 7](routing-agentic-workflows/)、[Part 8](agent-memory-rl-serving/)、[Part 9](gpu-multitenancy/) |
-
-### 选读 2：*Clockwork*（Gujarati et al., OSDI 2020）
-
-**Clockwork** 是前 LLM 时代 DNN 推理服务系统的里程碑作品，旨在解决多模型共享 GPU 集群时的**可预测毫秒级尾延迟（Predictable Tail Latency）**难题。
-
-- **核心洞察（Bottom-Up Determinism）**：传统推理系统的尾延迟爆炸并非源于模型计算本身，而是由软件栈各层叠加的**非确定性（Non-determinism）**引起——包括操作系统线程抢占、GPU 驱动上下文切换、动态显存分配器抖动、非确定性并发 Kernel 执行以及不可控的动态批处理。Clockwork 选择**自底向上消除所有不确定性**：
-  1. **确定性 Worker 层**：关闭并发 Kernel 竞争、采用静态预分配显存与固定执行图，对每个 `(Model, BatchSize)` 组合离线标定极窄的确定性执行时间边界 $T_{\text{exec}}(m, b)$（微秒级方差）。
-  2. **集中式 SLO 准入控制器（Centralized Controller）**：基于底层确定性画像，控制器精确维护每张 GPU 的待执行时间队列；仅当新请求预计完成时间满足 $t_{\text{now}} + T_{\text{wait}} + T_{\text{exec}}(m, b) \le \text{Deadline}$ 时才予放行，否则提前拒绝以保护已承诺请求的尾延迟。
-  3. **跨层设计启示**：Clockwork 证明了“**底层执行方差收敛是上层 SLO 调度可解的前提**”。尽管自回归 LLM 打破了其静态单次前向假设，但这一系统哲学直接延续到 **Mooncake 的预测式早期拒绝（L9）**、**DistServe 的两阶段物理隔离（L6）** 与 **LithOS 的微秒级内核原子化调度（L18）**。
-
-<div class="compare-grid">
-  <div markdown="1" class="compare-card">
-    <h4>Clockwork 范式（静态 DNN 推理，2020）</h4>
-    - **执行模型**：单次前向传播（如 ResNet、BERT），计算量与显存占用由 `(Model, BatchSize)` 完全静态决定。
-    - **状态管理**：无跨步持久激活状态，请求间完全无状态隔离。
-    - **延迟指标**：单一端到端延迟（E2E Latency）。
-    - **调度可行性**：静态精确时长预测 $\Rightarrow$ 集中式确定性调度即可严格锁死 p99 SLO。
-  </div>
-  <div markdown="1" class="compare-card">
-    <h4>现代 LLM 推理范式（自回归生成，2022–2026）</h4>
-    - **执行模型**：多步自回归循环，输出长度 $L_{\text{out}}$ 直到采样出 `EOS` 前完全未知。
-    - **状态管理**：每个请求携带随长度线性增长的巨量动态 KV Cache，成为显存容量与带宽主瓶颈。
-    - **延迟指标**：分裂为首字延迟（TTFT）与字间延迟（TPOT），且 Prefill 与 Decode 相互干扰。
-    - **演进启示**：Clockwork “消除底层干扰以换取上层 SLO 可预测性”的思想直接演化为 **PD 分离（L6）**、**缓存感知调度（L9）** 与 **GPU 核原子化隔离（L18 LithOS）**。
-  </div>
-</div>
-
----
-
-## <span class="step-badge">Step 4</span> 第一性原理参考卡：核心指标与 Prefill/Decode Roofline 模型
-
-贯穿 CS349D 全部 19 讲论文的核心物理规律，均可归约到**延迟/有效吞吐指标体系**与**硬件 Roofline 算术强度模型**这两组基本方程。
-
-### 1. LLM 推理服务核心指标（Service-Level Metrics）
-
-<div markdown="1" class="formula-card">
-  <div class="box-label">延迟分解、有效吞吐（Goodput）与 SLA 达成率</div>
-
-对于单个包含 $L_{\text{in}}$ 个输入 token、生成 $L_{\text{out}}$ 个输出 token 的请求 $r$：
+- **首字延迟（TTFT, Time To First Token）**：从请求进入系统到生成第 1 个输出 token 的耗时，包含排队等待时间与 Prefill 计算时间：
 
 $$T_{\text{TTFT}}(r) = T_{\text{queue}}(r) + T_{\text{prefill}}(r)$$
 
-$$T_{\text{TPOT}}(r) = \frac{T_{\text{E2E}}(r) - T_{\text{TTFT}}(r)}{L_{\text{out}} - 1}, \qquad T_{\text{E2E}}(r) = T_{\text{TTFT}}(r) + (L_{\text{out}} - 1)\cdot T_{\text{TPOT}}(r)$$
+- **字间延迟（TPOT / TBT, Time Per Output Token / Time Between Tokens）**：衡量流式生成阶段平均或相邻两个输出 token 之间的时间间隔。若令首字之后尚需生成 $L_{\text{out}} - 1$ 个 token，第 $k$ 个输出 token 的生成时间为 $t_k$（$k=1,\dots,L_{\text{out}}$），则：
 
-设在观测窗口 $\Delta t$ 内到达的请求集合为 $\mathcal{R}_{\Delta t}$，给定严格的 TTFT 与 TPOT 服务等级目标 $(\text{SLO}_{\text{TTFT}}, \text{SLO}_{\text{TPOT}})$，**有效吞吐（Goodput）**与 **SLA 达成率（SLA Attainment）**定义为：
+$$T_{\text{TPOT}}(r) = \frac{T_{\text{E2E}}(r) - T_{\text{TTFT}}(r)}{L_{\text{out}} - 1}, \qquad T_{\text{TBT}, k}(r) = t_k - t_{k-1} \quad (k \ge 2)$$
 
-$$\text{Goodput} = \frac{1}{\Delta t}\sum_{r \in \mathcal{R}_{\Delta t}} \mathbb{I}\!\left[T_{\text{TTFT}}(r) \le \text{SLO}_{\text{TTFT}} \;\wedge\; T_{\text{TPOT}}(r) \le \text{SLO}_{\text{TPOT}}\right]$$
+- **端到端延迟（E2E Latency）**：
+
+$$T_{\text{E2E}}(r) = T_{\text{TTFT}}(r) + \sum_{k=2}^{L_{\text{out}}} T_{\text{TBT}, k}(r) = T_{\text{TTFT}}(r) + (L_{\text{out}} - 1) \cdot T_{\text{TPOT}}(r)$$
+
+- **有效吞吐（Goodput）与 SLA 达成率（SLA Attainment）**：在观测窗口 $\Delta t$ 内到达请求集合 $\mathcal{R}_{\Delta t}$，给定双边服务等级目标 $(\text{SLO}_{\text{TTFT}}, \text{SLO}_{\text{TPOT}})$（部分系统如 DistServe/Splitwise 对逐跳抖动采用 $\max_k T_{\text{TBT}, k} \le \text{SLO}_{\text{TBT}}$ 约束），仅有同时满足所有 SLA 阈值的请求才计入有效吞吐：
+
+$$\text{Goodput} = \frac{1}{\Delta t} \sum_{r \in \mathcal{R}_{\Delta t}} \mathbb{I}\!\left[T_{\text{TTFT}}(r) \le \text{SLO}_{\text{TTFT}} \;\wedge\; T_{\text{TPOT}}(r) \le \text{SLO}_{\text{TPOT}}\right]$$
 
 $$\text{SLA Attainment} = \frac{\sum_{r \in \mathcal{R}_{\Delta t}} \mathbb{I}\!\left[T_{\text{TTFT}}(r) \le \text{SLO}_{\text{TTFT}} \;\wedge\; T_{\text{TPOT}}(r) \le \text{SLO}_{\text{TPOT}}\right]}{|\mathcal{R}_{\Delta t}|}$$
 
-</div>
+### 2. Roofline 屋脊点、KV 体积与 Prefill vs Decode 算术强度
 
-- **TTFT（Time to First Token）**决定用户感知的初始响应速度，主导因素是**队列等待**与 **Prefill 计算量**（含长上下文 KV 加载 I/O）。
-- **TPOT / ITL（Time Per Output Token / Inter-Token Latency）**决定流式输出的平滑度（通常要求 $\le 30\text{–}100\text{ ms/token}$ 以匹配人类阅读速率或 Agent 工具调用节奏），主导因素是 **Decode 阶段的 HBM 带宽读取**与**跨卡通信延迟**。
-- **Throughput vs Goodput**：单纯调大 Batch Size 总能推高原始吞吐（tokens/s），但会拉长 TTFT 和 TPOT；现代系统论文（如 DistServe、Mooncake、Preble）的核心优化目标均是在给定 SLA 达成率（如 $\ge 90\%$ 或 $99\%$）下最大化 **Goodput per GPU**。这与 `bench_serving.py` 同时汇报 `TTFT p50/p99`、`TPOT p50/p99` 与 `generation throughput` 完全一致。
-
-### 2. 第一性原理 Roofline 模型：为什么 Prefill 与 Decode 存在本质硬件割裂？
-
-任一算子在 GPU 上的执行性能受限于计算峰值 $\Pi_{\text{peak}}$（FLOP/s）与显存带宽 $\beta_{\text{HBM}}$（Byte/s），其转折点称为硬件**屋脊点（Ridge Point / Operational Intensity Threshold）**：
+任一 GPU 算子的实际执行速度受限于峰值计算吞吐 $\Pi_{\text{peak}}$（FLOP/s）与高带宽显存带宽 $\beta_{\text{HBM}}$（Byte/s），两者的比值定义为硬件**屋脊点（Ridge Point）**：
 
 $$I^* = \frac{\Pi_{\text{peak}}}{\beta_{\text{HBM}}}$$
 
-以 **NVIDIA H100 SXM5** 为基准参照（BF16 Tensor Core 稠密算力 $\Pi_{\text{peak}} \approx 989\text{ TFLOPS}$，HBM3 带宽 $\beta_{\text{HBM}} \approx 3.35\text{ TB/s}$），硬件屋脊点为：
+以主流数据中心 GPU 与课程实验环境为例：
+- **NVIDIA H100 SXM5（BF16 Tensor Core）**：$\Pi_{\text{peak}} \approx 989\text{ TFLOPS}$，$\beta_{\text{HBM}} \approx 3.35\text{ TB/s}$，则硬件屋脊点 $I^*_{\text{H100, BF16}} \approx 295\text{ FLOPs/Byte}$。
+- **NVIDIA L4 24GB（GCP MiniEngine 默认实验卡，BF16/FP16 Tensor Core）**：$\Pi_{\text{peak}} \approx 121\text{ TFLOPS}$，$\beta_{\text{GDDR6}} \approx 300\text{ GB/s}$，则硬件屋脊点 $I^*_{\text{L4, FP16}} \approx 403\text{ FLOPs/Byte}$。
 
-$$I^*_{\text{H100, BF16}} = \frac{989 \times 10^{12}}{3.35 \times 10^{12}} \approx 295\text{ FLOPs/Byte}$$
-
-当算子的**算术强度（Arithmetic Intensity）** $I = \frac{\text{FLOPs}}{\text{Bytes}}$ 满足 $I > I^*$ 时，处于**计算受限区（Compute-Bound）**；当 $I < I^*$ 时，处于**访存带宽受限区（Memory-Bandwidth-Bound）**。
-
-<div markdown="1" class="formula-card">
-  <div class="box-label">稠密 Transformer（参数量 $P$，精度 $b_{\text{dtype}}=2\text{ B}$）的 KV 体积与两阶段算术强度推导</div>
-
-**（1）单 Token KV Cache 显存占用（GQA 架构）：**
+对于层数为 $n_{\text{layers}}$、KV 头数为 $n_{\text{kv\_heads}}$、单头维度为 $d_{\text{head}}$、精度字节数为 $b_{\text{dtype}}$（BF16/FP16 为 $2\text{ B}$）的 GQA Transformer（总模型参数量为 $P$），单 token 的 KV Cache 占用为：
 
 $$C_{\text{KV}} = 2 \cdot n_{\text{layers}} \cdot n_{\text{kv\_heads}} \cdot d_{\text{head}} \cdot b_{\text{dtype}}$$
 
-例如 Llama-3 70B（$n_{\text{layers}}=80$，$n_{\text{kv\_heads}}=8$，$d_{\text{head}}=128$，BF16 $b_{\text{dtype}}=2\text{ B}$）：
+比较 **Prefill** 与 **Decode** 两个自回归阶段的线性层（QKV/O 投影与 MLP）主导算术强度 $I = \frac{\text{FLOPs}}{\text{Bytes}}$：
 
-$$C_{\text{KV}} = 2 \times 80 \times 8 \times 128 \times 2\text{ B} = 327{,}680\text{ B} = 320\text{ KB/token}$$
+1. **Prefill 阶段（单请求并行处理 $L_{\text{in}}$ 个输入 token）**：
+   模型权重（$2P$ 字节）只需从显存读取一次即可复用 $L_{\text{in}}$ 个 token 的矩阵乘计算（线性层约 $2 P L_{\text{in}}$ FLOPs，另含 $O(L_{\text{in}}^2)$ 注意力运算）：
 
-**（2）Prefill 阶段（单请求并行处理 $L_{\text{in}}$ 个输入 token）：**
+$$I_{\text{prefill}} \approx \frac{2 P L_{\text{in}}}{2P + \text{Activations}} \approx L_{\text{in}}$$
 
-每层线性投影（QKV/O/FFN）需约 $2 P L_{\text{in}}$ 次浮点运算（若计入注意力得分矩阵，另加 $4 n_{\text{layers}} d_{\text{model}} L_{\text{in}}^2$ 次运算），而模型权重只需从 HBM 读取一次（$2P$ 字节），因此线性层算术强度为：
+   只要输入序列 $L_{\text{in}} > I^*$（例如 H100 上 $L_{\text{in}} \ge 295$），即使并发度 $B = 1$，Prefill 也处于**计算受限区（Compute-Bound）**。
 
-$$I_{\text{prefill}} \approx \frac{2 P L_{\text{in}}}{2 P + \text{Activations}} \approx L_{\text{in}}$$
-
-当 $L_{\text{in}} \ge 512 > I^* \approx 295$ 时，Prefill 即使在 $B=1$ 时也稳居 **Compute-Bound**，Tensor Core 利用率（MFU）可轻松逼近 60%–76%。
-
-**（3）Decode 阶段（批大小 $B$，平均上下文长度 $S$，每步生成 $B$ 个 token）：**
-
-每步线性层总计算量约 $2 P B$ FLOPs（外加注意力 $4 n_{\text{layers}} d_{\text{model}} B S$ FLOPs），但每步都必须重新从 HBM 完整读取一遍模型权重（$2P$ 字节）以及全部 $B$ 个请求的历史 KV Cache（$B \cdot S \cdot C_{\text{KV}}$ 字节）。忽略相对微小的注意力 FLOPs 占比，全局算术强度为：
+2. **Decode 阶段（批大小 $B$，平均历史上下文长度 $S$，每步输出 $B$ 个 token）**：
+   每一步生成仅处理 $B$ 个新 token（线性层计算量约 $2PB$ FLOPs），但每步都必须重新流式读取完整模型权重（$2P$ 字节）与全部 $B$ 个并发请求的历史 KV Cache（$B \cdot S \cdot C_{\text{KV}}$ 字节）：
 
 $$I_{\text{decode}}(B, S) \approx \frac{2 P B}{2 P + B \cdot S \cdot C_{\text{KV}}}$$
 
-</div>
+   由此可得两项决定系统上限的关键推论：
+   - **临界批大小（Critical Batch Size）$B^*$**：令 $I_{\text{decode}}(B^*, S) = I^*$，解得进入计算受限区所需的最小批大小：
 
-从 $I_{\text{decode}}(B, S)$ 的闭式解可以直接推导出 LLM 推理基础设施的**两大物理天花板**：
+$$B^* = \frac{2 P \cdot I^*}{2P - I^* \cdot S \cdot C_{\text{KV}}} \qquad \left(\text{要求 } S \cdot C_{\text{KV}} < \frac{2P}{I^*}\right)$$
 
-1. **小批权重带宽墙（$B \cdot S \cdot C_{\text{KV}} \ll 2P$）**：此时 $I_{\text{decode}} \approx B \ll I^*$。在 $B=1$ 时，算术强度仅约 $1\text{ FLOP/Byte}$，GPU 的 Tensor Core 利用率不足 **0.34%**，绝大部分时间都在空等 HBM 搬运权重。单步最低延迟被硬锁在 $T_{\text{step}}^{\min} = \frac{2P}{\beta_{\text{HBM}}}$。
-2. **长上下文 KV 带宽与容量墙（$B \cdot S \cdot C_{\text{KV}} \gtrsim 2P$）**：增大批大小 $B$ 虽能分摊权重读取，却会线性放大 KV Cache 读取量 $B \cdot S \cdot C_{\text{KV}}$，使 $I_{\text{decode}}$ 趋近于渐近上限 $\frac{2P}{S \cdot C_{\text{KV}}}$；同时 HBM 总容量约束 $2P + B \cdot S \cdot C_{\text{KV}} \le M_{\text{HBM}}$ 会提前锁死最大批大小 $B_{\max}$。
-
-<div markdown="1" class="intuition-box">
-  <div class="box-label">用 Roofline 方程统一俯瞰 CS349D 全课程 19 讲</div>
-  本课程的几乎每一项里程碑技术，都在精准改写上述 Roofline 方程中的某一项：
-  - **压缩权重读取 $2P$**：张量并行 TP（聚合多卡 $\beta_{\text{HBM}}$，L2）、MoE 稀疏激活（仅读取激活专家权重，L12）、权重整型量化（FP8/INT4）。
-  - **突破有效批大小 $B$**：Continuous Batching（L5）、PagedAttention（消除碎片以扩大 $B_{\max}$，L3）、Speculative Decoding（单请求并行验证 $\gamma$ 个草稿 token，等效将 $B$ 乘以 $\gamma$，L7）。
-  - **削减 KV 体积 $S \cdot C_{\text{KV}}$ 与重复预填充**：GQA/MLA 与稀疏注意力 DSA（L11）、RadixAttention/Strata/Mooncake/CacheGen 分层缓存与压缩（L3, L9）、Marconi 混合模型缓存（L11）、Cartridges 离线 KV 蒸馏（L16）。
-  - **消除两阶段硬件冲突**：Chunked Prefill（将 Decode 搭便车混入 Prefill 块，L6）与 Prefill-Decode Disaggregation（物理隔离计算密集池与带宽密集池，L6）。
-  - **贴近硬件屋脊极限**：FlashAttention 1–4 与 FlashInfer 消除中间 $O(L^2)$ HBM 读写（L10），Helix 与 FlashMoE 消除集群通信暴露（L12），LithOS 与 Prism 压榨多租户碎片算力与空闲显存（L18）。
-</div>
-
----
-
-## <span class="step-badge">Step 5</span> Spring 2026 完整 19 讲 & 48 篇论文总览表
-
-下表完整映射 Stanford CS349D Spring 2026 官方日程（`schedule.js`）中的**全部 19 讲（含特邀讲座与作业讨论课）、29 篇必读论文、19 篇选读论文、4 大 MiniEngine 里程碑截止节点**及本精学版的直达章节链接：
-
-| 讲次 & 日期 | 课程主题 | 必读论文（Required, 29 篇） | 选读论文（Optional, 19 篇） | 里程碑 & 精学章节 |
-| :--- | :--- | :--- | :--- | :--- |
-| **L1** · Mar 30 | Introduction | How to Read a Paper | Efficient LLM Serving Survey, Clockwork | 本章（Part 0） |
-| **L2** · Apr 1 | Parallelism | FlexFlow, Efficiently Scaling Transformer Inference | LoongServe, Alpa, Arctic | [Part 1：并行与引擎](parallelism-engines/) |
-| **L3** · Apr 6 | Serving Engines | PagedAttention, SGLang | — | [Part 1：并行与引擎](parallelism-engines/) |
-| **L4** · Apr 8 | Programming Assignment Meeting 1 | — | — | [Part 10：MiniEngine 实战](miniengine-labs/) |
-| **L5** · Apr 13 | Batching | Orca, Clipper | — | [Part 2：批处理与 PD 分离](batching-disaggregation/) |
-| **L6** · Apr 15 | Disaggregation | DistServe, Dynamo | SplitWise, SarathiServe | [Part 2：批处理与 PD 分离](batching-disaggregation/) |
-| **L7** · Apr 20 | Speculative Decoding | Speculative Decoding, SpecInfer | — | **Milestone 1 Due** · [Part 3：投机解码](speculative-decoding/) |
-| **L8** · Apr 22 | *Guest Lecture*: SGLang（Ying Sheng, RadixArk） | — | — | [Part 1：并行与引擎](parallelism-engines/) |
-| **L9** · Apr 27 | Context Management | MoonCake, CacheGen | Strata | [Part 4：分层上下文缓存](context-kv-caching/) |
-| **L10** · Apr 29 | Efficient Attention | FlashAttention, FlashInfer | FA3, FA4 | [Part 5：注意力与混合模型](efficient-attention-hybrid/) |
-| **L11** · May 4 | Hybrid LLMs | Marconi, DeepSeek-V3.2 | Mamba | **Milestone 2 Due** · [Part 5：注意力与混合模型](efficient-attention-hybrid/) |
-| **L12** · May 6 | Mixture of Experts | MegaScale-Infer, Helix Parallelism | Original MoE paper, FlashMoE | [Part 6：大规模 MoE 推理](moe-serving/) |
-| **L13** · May 11 | Programming Assignment Meeting 2 | — | — | [Part 10：MiniEngine 实战](miniengine-labs/) |
-| **L14** · May 13 | Load Balancing & Routing | Preble, LLMSELECTOR | — | [Part 7：路由与 Agent 调度](routing-agentic-workflows/) |
-| **L15** · May 18 | Agentic Workflows | Autellix, Parrot | MetaGPT, DSPy | **Milestone 3 Due** · [Part 7：路由与 Agent 调度](routing-agentic-workflows/) |
-| **L16** · May 20 | Memory | Cartridges, mem0 | MemGPT, Agentic Context Engineering | [Part 8：记忆与 RL 推理](agent-memory-rl-serving/) |
-| *— · May 25* | *Memorial Day — No Class* | — | — | 放假无课 |
-| **L17** · May 27 | Reinforcement Learning | HybridFlow, RLHFuse | DeepSeek R1 Technical Report | [Part 8：记忆与 RL 推理](agent-memory-rl-serving/) |
-| **L18** · Jun 1 | Multi-tenancy | LithOS, Prism | Fork in the Road | **Milestone 4 Due** · [Part 9：GPU OS 与多租户](gpu-multitenancy/) |
-| **L19** · Jun 3 | Project Presentations | — | — | [Part 10：MiniEngine 实战](miniengine-labs/) |
-
----
-
-## <span class="step-badge">Step 6</span> 导学思考与定量练习（Orientation Exercises）
-
-{% details 思考题 1：长上下文场景下，增大 Batch Size 能否让 Llama-3 70B 的 Decode 阶段进入 Compute-Bound？ %}
-
-**问题设定**：考虑在 **4 张 NVIDIA H100 SXM5（80 GB HBM3/卡）** 上以张量并行 $\text{TP}=4$ 部署 BF16 精度的 Llama-3 70B（参数量 $P = 70 \times 10^9$，总权重 $2P = 140\text{ GB}$，每卡权重 $35\text{ GB}$；单 token KV Cache 体积 $C_{\text{KV}} = 320\text{ KB/token}$）。假设每卡预留 $10\text{ GB}$ 用于激活、CUDA Graph 与框架开销，因此 4 卡可用于存储 KV Cache 的总显存预算为 $M_{\text{KV}} = 4 \times (80 - 35 - 10) = 140\text{ GB}$。已知 H100 BF16 屋脊点 $I^* \approx 295\text{ FLOPs/Byte}$。
-
-1. 分别计算平均上下文长度 $S = 1\text{K}$ 与 $S = 32\text{K}$ 时的**显存容量最大批大小** $B_{\max}$。
-2. 将 $B_{\max}$ 代入解码算术强度公式 $I_{\text{decode}}(B, S) = \frac{2PB}{2P + B \cdot S \cdot C_{\text{KV}}}$，判断两种场景是否能达到 $I^* \approx 295$。
-3. 结合结果说明为何长上下文 Decode 必须引入 MLA/DSA（L11）、KV 压缩（L9/L16）或 Helix 并行（L12）。
-
-**解析与推导**：
-
-1. **最大批大小 $B_{\max}$**：
-   - 当 $S = 1\text{K} = 1{,}024\text{ tokens}$ 时，单请求 KV 体积为 $1{,}024 \times 320\text{ KB} = 320\text{ MB} \approx 0.3125\text{ GB}$。
-     $$B_{\max}(1\text{K}) = \left\lfloor \frac{140\text{ GB}}{0.3125\text{ GB}} \right\rfloor = 448$$
-   - 当 $S = 32\text{K} = 32{,}768\text{ tokens}$ 时，单请求 KV 体积为 $32 \times 0.3125\text{ GB} = 10\text{ GB}$。
-     $$B_{\max}(32\text{K}) = \left\lfloor \frac{140\text{ GB}}{10\text{ GB}} \right\rfloor = 14$$
-
-2. **对应最大算术强度 $I_{\text{decode}}(B_{\max}, S)$**：
-   注意在 $B = B_{\max}$ 时，KV Cache 恰好占满 $140\text{ GB}$，与模型权重体积 $2P = 140\text{ GB}$ 相等，因此分母 $2P + B_{\max} S C_{\text{KV}} = 280\text{ GB} = 2 \cdot (2P)$，故有简洁关系 $I_{\text{decode}}(B_{\max}, S) \approx \frac{B_{\max}}{2}$：
-   - 当 $S = 1\text{K}$，$B_{\max} = 448$ 时：
-     $$I_{\text{decode}}(448, 1\text{K}) \approx \frac{140 \times 448}{140 + 140} = 224\text{ FLOPs/Byte} < 295$$
-     已接近屋脊点，继续采用 FP8 权重/KV 量化或更大集群即可触及计算受限区。
-   - 当 $S = 32\text{K}$，$B_{\max} = 14$ 时：
-     $$I_{\text{decode}}(14, 32\text{K}) \approx \frac{140 \times 14}{140 + 140} = 7\text{ FLOPs/Byte} \ll 295$$
-     即便不考虑显存容量限制，令 $B \to \infty$ 得到的渐近算术强度天花板也仅为：
-     $$\lim_{B \to \infty} I_{\text{decode}}(B, 32\text{K}) = \frac{2P}{S \cdot C_{\text{KV}}} = \frac{140\text{ GB}}{10\text{ GB}} = 14\text{ FLOPs/Byte} \ll 295$$
-
-3. **系统启示**：在长上下文解码中，KV Cache 读取量成为不可绕过的物理瓶颈，单纯增大 Batch 永远无法跨越屋脊点（且 $B_{\max}$ 被显存容量硬锁在 14）。因此必须双管齐下：一方面通过 **MLA / 稀疏注意力 DSA / CacheGen / Cartridges** 压缩有效 $S \cdot C_{\text{KV}}$，另一方面通过 **Helix Parallelism** 在注意力阶段跨卡切分 KV 带宽，突破单池显存与带宽双重枷锁。
-
-{% enddetails %}
-
-{% details 思考题 2：从 Clockwork 确定性原则与 Keshav Five Cs 视角，剖析 MiniEngine 评测负载（`--randomness 0.5`）对尾延迟的破坏机制 %}
-
-**问题设定**：在 `CS349D-miniengine` 的默认基准命令 `python -m benchmark.bench_serving --input-len 1024 --output-len 512 --randomness 0.5` 中，每个请求的输入长度在 $[512, 1024]$ 内均匀采样，输出长度在 $[256, 512]$ 内均匀采样。
-
-1. 若基线调度器采用类似传统静态批处理（Request-Level Batching，整批等待最长请求生成完 `EOS` 后才释放并接纳新批次），说明为何 `--randomness 0.5` 比 `--randomness 1.0` 会产生显著更高的 **p99 TTFT** 与 **GPU 算力浪费**，以及为何 Clockwork 的静态确定性调度器在此负载下会直接失效。
-2. 若某篇 LLM Serving 论文声称在 `--randomness 1.0`（全定长输入输出）上实现 $3\times$ 吞吐加速，用 Keshav 的 *Correctness* 原则指出至少两项最关键的评测盲区。
-
-**解析与推导**：
-
-1. **变长负载下的尾延迟与空转机制**：
-   - 在 Request-Level 静态批处理中，设批大小为 $B$，批内各请求输出长度 $L_i \sim \text{Uniform}[256, 512]$，则整批的完成步数由顺序统计量最大值 $L_{\max} = \max_{1 \le i \le B} L_i$ 决定。其期望为 $\mathbb{E}[L_{\max}] = 256 + 256 \cdot \frac{B}{B+1}$。当 $B=16$ 时，$\mathbb{E}[L_{\max}] \approx 497$ 步，而平均有效生成长度仅 $\mathbb{E}[L_i] = 384$ 步——这意味着短请求早早输出 `EOS` 后仍占据批槽位与 KV 显存，造成约 **22.7%** 的无用解码计算与显存滞留（气泡），且队列中等待进入下一批的新请求被迫经历长达近 500 步解码周期的头阻塞（Head-of-Line Blocking），导致 **p99 TTFT 飙升**。
-   - **Clockwork 失效原因**：Clockwork 依赖“执行前即精确已知单请求固定耗时”来实现集中式准入与无抢占调度；但在 LLM 中，单请求最终输出步数 $L_i$ 是运行期依语义概率采样的随机变量，调度器无法在请求到达时预知其总执行时间与峰值 KV 占用，从而倒逼系统演化出 **Orca 迭代级连续批处理（L5）** 与 **PagedAttention 动态按需分页（L3）**。
-2. **基于 Keshav *Correctness* 的评测审视盲区**：
-   - **掩盖批内碎片与调度器开销**：全定长（`--randomness 1.0`）使所有请求同步结束，人为消除了静态批处理的气泡与 PagedAttention/Continuous Batching 的真实优势，也无法暴露显存碎片与抢占（Preemption/Recomputation）抖动。
-   - **隐藏 Prefill-Decode 抢占干扰与前缀局部性**：定长且无公共前缀的合成测试无法反映真实 WildChat/Agent 负载中的长短输入混跑（长 Prefill 阻塞短请求 Decode 导致 p99 TPOT 尖峰）以及跨请求共享前缀（RadixAttention/Strata 的真实命中率）。
-
-{% enddetails %}
-
-<div markdown="1" class="takeaway">
-  <strong>本章核心带走（Key Takeaway）</strong>：AI 推理基础设施的一切复杂性，都源于自回归 LLM 打破了传统 DNN 服务（如 Clockwork）的“静态无状态确定性”假设——计算密集的 Prefill 与带宽/容量双受限的 Decode 共处同一套 GPU 硬件，且状态（KV Cache）随不可预知的生成长度动态膨胀。带着 Keshav 的三遍批判框架与 Roofline 第一性原理，我们将在下一章进入 [Part 1：推理并行策略与现代服务引擎架构（L2–L3 & L8）](parallelism-engines/)。
-</div>
+   - **长上下文物理渐近天花板与显存容量边界**：当 $S \cdot C_{\text{KV}} \ge \frac{2P}{I^*}$ 时，无论批大小 $B$ 增大到多少，算术强度渐近上限 $\lim_{B \to \infty} I_{\text{decode}}(B, S) = \frac{2P}{S \cdot C_{\text{KV}}} \le I^*$，Decode 永久被锁死在**显存带宽受限区（Memory-Bandwidth-Bound）**；同时可用显存预算 $M_{\text{HBM}}$ 施加了硬容量约束 $2P + B \cdot S \cdot C_{\text{KV}} \le M_{\text{HBM}}$。这正是贯穿全课程并行策略、PagedAttention、PD 分离、投机解码、KV 压缩、MLA/DSA 与混合架构的核心驱动力。

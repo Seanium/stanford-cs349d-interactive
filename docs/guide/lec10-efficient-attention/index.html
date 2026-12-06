@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lecture 10：高效注意力内核——FlashAttention 1–4 与 FlashInfer · 交互精学版 · Stanford CS349D</title>
+  <meta name="description" content="IO 感知分块 Online Softmax、Hopper/Blackwell 非对称硬件适配与 Block-Sparse 内核" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../lec10-efficient-attention/" class="">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link active" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Lec 10 · 交互精学版 · Stanford CS349D</div>
+        <h1 class="chapter-title">Lecture 10：高效注意力内核——FlashAttention 1–4 与 FlashInfer</h1>
+        <p class="chapter-subtitle">IO 感知分块 Online Softmax、Hopper/Blackwell 非对称硬件适配与 Block-Sparse 内核</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../../lec10-efficient-attention/">切换至完整精译版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在 AI 推理基础设施的完整技术栈中，<strong>Lecture 10（Efficient Attention）</strong> 处于“硬件算力与显存物理极限”同“在线服务引擎调度”直接交锋的核心枢纽位置：如果注意力内核仍将 $O(N^2)$ 中间矩阵写入 HBM，或者在长尾变长批处理下引发严重的 SM 空转，那么上层的连续批处理、PD 分离与前缀缓存都将丧失底层算力支撑。本精学版带你从第一性原理推演 <strong>Online Softmax 数学不变式</strong>、追踪 <strong>FA1 $\to$ FA2 $\to$ FA3 $\to$ FA4</strong> 四代微架构瓶颈的转移（尤其是 Blackwell 上 Tensor Core 翻倍反超 SFU 导致的指数单元瓶颈），并用数据流图与实战代码彻底打通 <strong>FlashInfer</strong> 到 <a href="../milestone2-paged-kv/">CS349D-MiniEngine Milestone 2</a> 的最后一公里。</p>
+<div class="guide-hero-grid">
+  <div class="guide-card accent-blue">
+    <div class="guide-card-title">1. IO 感知基石（FlashAttention）</div>
+    <p>打破 $O(N^2)$ HBM 带宽墙：用 SRAM 分块、Online Softmax 单遍不变式与反向重算将 HBM IO 压降至 $\Theta(N^2 d^2 / M)$。</p>
+  </div>
+  <div class="guide-card accent-green">
+    <div class="guide-card-title">2. Hopper 异步流水（FA3）</div>
+    <p>打破 35% 利用率瓶颈：Producer TMA + Consumer WGMMA 专业化、双 Warpgroup Ping-Pong 隐藏 SFU 与 FP8 Hadamard 降噪。</p>
+  </div>
+  <div class="guide-card accent-amber">
+    <div class="guide-card-title">3. Blackwell 非对称缩放（FA4）</div>
+    <p>TC 翻倍至 ~2.25 PFLOPS 而 SFU 停滞：用 FMA 多项式仿真 <code>exp2</code>、条件重缩放、TMEM 与 2-CTA 消除 MUFU 阻塞。</p>
+  </div>
+  <div class="guide-card accent-red">
+    <div class="guide-card-title">4. 统一推理内核（FlashInfer）</div>
+    <p>以 Block-Sparse Row（BSR）统合 Paged/Ragged/Radix 前缀树，<code>plan()</code>/<code>run()</code> 兼顾负载均衡与 CUDA Graph，直驱 MiniEngine M2。</p>
+  </div>
+</div>
+<div class="interactive-widget" data-widget="cs349d-attn-matrix"></div>
+<hr>
+<h2 id="step-1-online-softmax-数学不变式与-hbm-io-最优性证明"><span class="step-badge">Step 1</span> Online Softmax 数学不变式与 HBM IO 最优性证明</h2>
+<h3 id="11-为什么分块不能直接算-softmax">1.1 为什么分块不能直接算 Softmax？</h3>
+<p>给定一行注意力分数向量 $x = [x^{(1)}, x^{(2)}, \dots, x^{(T_c)}] \in \mathbb{R}^{N}$（已按列块 $B_c$ 切分为 $T_c$ 段，每段 $x^{(j)} \in \mathbb{R}^{B_c}$）以及对应的值矩阵分块 $V_1, \dots, V_{T_c} \in \mathbb{R}^{B_c \times d}$，全局精确注意力的该行输出为：</p>
+<p>\[O^* = \frac{\sum_{j=1}^{T_c} \sum_{k=1}^{B_c} e^{x_k^{(j)} - m^*}\, V_{j}[k,:]}{\sum_{j=1}^{T_c} \sum_{k=1}^{B_c} e^{x_k^{(j)} - m^*}}, \qquad m^* = \max_{1 \le j \le T_c} \max_{1 \le k \le B_c} x_k^{(j)}\]</p>
+<p>由于全局最大值 $m^*$ 与全局归一化分母 $\ell^* = \sum_{j,k} e^{x_k^{(j)} - m^*}$ 依赖尚未读入 SRAM 的后续分块，单遍分块扫描看似无法完成归一化。FlashAttention 借助 <strong>Online Softmax 数学不变式</strong> 彻底消除了两遍扫描需求。</p>
+<div class="formula-card"><div class="box-label">严格推导 · Online Softmax 分块单遍递推的数学归纳法证明</div>
+<p>设处理完前 $j$ 个 $(K, V)$ 分块后，我们维护三个状态变量 $(m^{(j)}, \ell^{(j)}, O^{(j)})$，并要求在任意前缀步 $j \in \{1, \dots, T_c\}$ 均满足如下<strong>循环不变式（Loop Invariant）</strong>：</p>
+<ol>
+<li>$m^{(j)} = \max_{1 \le t \le j} m_{\text{loc}}^{(t)}$，即前 $j$ 块内的精确局部最大值；</li>
+<li>$\ell^{(j)} = \sum_{t=1}^{j} \sum_{k=1}^{B_c} e^{x_k^{(t)} - m^{(j)}}$，即以当前最大值 $m^{(j)}$ 为基准的精确指数和；</li>
+<li>$O^{(j)} = \frac{1}{\ell^{(j)}} \sum_{t=1}^{j} \sum_{k=1}^{B_c} e^{x_k^{(t)} - m^{(j)}} V_t[k,:]$，即截断至前 $j$ 块的<strong>精确注意力输出</strong>。</li>
+</ol>
+<p><strong>基例（$j = 1$）</strong>：载入第 1 块，令 $m^{(1)} = \max_k x_k^{(1)}$，$\tilde{P}^{(1)} = e^{x^{(1)} - m^{(1)}}$，$\ell^{(1)} = \sum_k \tilde{P}_k^{(1)}$，$O^{(1)} = \frac{1}{\ell^{(1)}} \tilde{P}^{(1)} V_1$，三条不变式显然成立。</p>
+<p><strong>归纳步（$j-1 \to j$）</strong>：假设不变式对 $j-1$ 成立。载入第 $j$ 块并计算局部统计量 $m_{\text{loc}}^{(j)} = \max_k x_k^{(j)}$、$\tilde{P}^{(j)} = e^{x^{(j)} - m_{\text{loc}}^{(j)}}$、$\tilde{\ell}^{(j)} = \sum_k \tilde{P}_k^{(j)}$。令新最大值为：</p>
+<p>\[m^{(j)} = \max\!\left(m^{(j-1)},\, m_{\text{loc}}^{(j)}\right)\]</p>
+<p>将前 $j-1$ 块的指数基准从 $m^{(j-1)}$ 平移到 $m^{(j)}$，只需将原有指数和与未归一化分子同时乘以重缩放因子 $\alpha = e^{m^{(j-1)} - m^{(j)}} \le 1$（保证指数永远非正、绝对不会上溢！），并将第 $j$ 块基准从 $m_{\text{loc}}^{(j)}$ 平移到 $m^{(j)}$（乘以 $\beta = e^{m_{\text{loc}}^{(j)} - m^{(j)}} \le 1$）：</p>
+<p>\[\begin{aligned}
+\ell^{(j)} &= \sum_{t=1}^{j-1} \sum_k e^{x_k^{(t)} - m^{(j)}} + \sum_k e^{x_k^{(j)} - m^{(j)}} \\
+&= e^{m^{(j-1)} - m^{(j)}} \underbrace{\sum_{t=1}^{j-1} \sum_k e^{x_k^{(t)} - m^{(j-1)}}}_{\ell^{(j-1)}} + e^{m_{\text{loc}}^{(j)} - m^{(j)}} \underbrace{\sum_k e^{x_k^{(j)} - m_{\text{loc}}^{(j)}}}_{\tilde{\ell}^{(j)}} \\
+&= e^{m^{(j-1)} - m^{(j)}} \ell^{(j-1)} + e^{m_{\text{loc}}^{(j)} - m^{(j)}} \tilde{\ell}^{(j)}
+\end{aligned}\]</p>
+<p>同理，展开前 $j$ 块的输出分子 $\ell^{(j)} O^{(j)}$：</p>
+<p>\[\begin{aligned}
+\ell^{(j)} O^{(j)} &= \sum_{t=1}^{j-1} \sum_k e^{x_k^{(t)} - m^{(j)}} V_t[k,:] + \sum_k e^{x_k^{(j)} - m^{(j)}} V_j[k,:] \\
+&= e^{m^{(j-1)} - m^{(j)}} \left(\ell^{(j-1)} O^{(j-1)}\right) + e^{m_{\text{loc}}^{(j)} - m^{(j)}} \left(\tilde{P}^{(j)} V_j\right)
+\end{aligned}\]</p>
+<p>两边同除以 $\ell^{(j)}$，即得精确递推式：</p>
+<p>\[O^{(j)} = \frac{1}{\ell^{(j)}} \left( e^{m^{(j-1)} - m^{(j)}} \ell^{(j-1)} O^{(j-1)} + e^{m_{\text{loc}}^{(j)} - m^{(j)}} \tilde{P}^{(j)} V_j \right)\]</p>
+<p>当迭代推进至 $j = T_c$ 时，必有 $m^{(T_c)} = m^*$、$\ell^{(T_c)} = \ell^*$，从而 <strong>$O^{(T_c)} \equiv O^*$ 严格成立</strong>。更进一步，将上述证明中的“单块 $(m_{\text{loc}}^{(j)}, \tilde{\ell}^{(j)}, \tilde{P}^{(j)} V_j)$”替换为任意两个独立子区间各自算完的统计三元组 $(m^{(A)}, \ell^{(A)}, O^{(A)})$ 与 $(m^{(B)}, \ell^{(B)}, O^{(B)})$，即可直接导出 <strong>Split-KV（FlashDecoding）</strong> 与 <strong>FlashInfer Cascade Attention</strong> 的结合律合并公式：</p>
+<p>\[m = \max(m^{(A)}, m^{(B)}), \qquad O = \frac{e^{m^{(A)} - m}\ell^{(A)} O^{(A)} + e^{m^{(B)} - m}\ell^{(B)} O^{(B)}}{e^{m^{(A)} - m}\ell^{(A)} + e^{m^{(B)} - m}\ell^{(B)}}\]</p>
+</div>
+<h3 id="12-fa1-vs-fa2内外循环顺序对-hbm-写流量的决定性影响">1.2 FA1 vs FA2：内外循环顺序对 HBM 写流量的决定性影响</h3>
+<p>理解 FA1 到 FA2 的演进，关键在于观察<strong>累加器 $O_i$ 的生命周期落在哪一层循环</strong>：</p>
+<ul>
+<li><strong>FA1（外层遍历 $K_j, V_j$，内层遍历 $Q_i$）</strong>：每次切换 $K_j, V_j$ 时，内层都要依次滑过全部 $T_r$ 个 $Q_i$ 块，不得不把每个 $O_i$ 写回 HBM 并在下一个 $j$ 步重新读回——总共产生 $\Theta(N^2 d^2 / M)$ 级别的 $Q, O$ 往返 HBM 流量。</li>
+<li><strong>FA2（外层遍历 $Q_i$，内层遍历 $K_j, V_j$）</strong>：每个线程块锁定一个固定的 $Q_i$ 块，$O_i$ 全程常驻于极高速的片上<strong>寄存器（未归一化累加器 $\tilde{O}_i$，仅在所有 $K_j, V_j$ 扫完后于末尾一次性除以 $\ell_i$）</strong>，不再发生任何中间 $O_i$ 的 HBM 读写！这使得每个 $Q_i$ 仅读 1 次、$O_i$ 仅写 1 次，同时大幅减少了重缩放除法指令数量。</li>
+</ul>
+<div class="callout"><p><strong>工程启示 · 反向重算为何“多算 FLOPs 却更省时间”？</strong>
+根据 Roofline 模型，A100 FP16 Tensor Core 算力高达 312 TFLOPS，而 HBM2e 带宽仅 ~2.0 TB/s，硬件拐点（Ridge Point）为 <strong>156 FLOPs/Byte</strong>。标准注意力缓存并读取 $N \times N$ 矩阵 $P$ 的算术强度极低，被死死按在访存斜坡上；FlashAttention 反向传播宁愿多花一次 $Q_i K_j^\top$ 的廉价 Tensor Core 重算（换取 0 次 $O(N^2)$ HBM 访存），本质是用富余的 Tensor Core 算力槽位去置换最稀缺的 HBM 带宽与显存容量。</p>
+</div>
+<hr>
+<h2 id="step-2-fa1-to-fa3-to-fa4四代微架构瓶颈转移与-blackwell-sfu-危机"><span class="step-badge">Step 2</span> FA1 $\to$ FA3 $\to$ FA4：四代微架构瓶颈转移与 Blackwell SFU 危机</h2>
+<p>GPU 架构每两年一次的演进并非所有硬件单元按同比例放大。下表与推导揭示了一个反直觉的系统事实：<strong>注意力的瓶颈已从片外 HBM 带宽墙（Ampere），转移到同步调度气泡（Hopper），最终在 Blackwell 上演变为片上 SFU <code>exp2</code> 吞吐墙</strong>。</p>
+<div class="compare-grid">
+<div class="compare-card"><h4>FA1 / FA2 · Ampere (`sm_80`)</h4>
+    <p><strong>主导瓶颈</strong>：HBM 带宽墙（$O(N^2)$ 物化）。<br><strong>关键原语</strong>：<code>cp.async</code> + 同步 <code>mma</code>。<br><strong>解药</strong>：SRAM 分块 + Online Softmax + FA2 寄存器常驻 $O_i$。</p></div>
+<div class="compare-card"><h4>FA3 · Hopper (`sm_90`)</h4>
+    <p><strong>主导瓶颈</strong>：同步阻塞导致 H100 利用率仅 35%。<br><strong>关键原语</strong>：TMA + <code>wgmma</code> + <code>setmaxnreg</code>。<br><strong>解药</strong>：Warp 专业化 + WG0/WG1 Ping-Pong + FP8 Hadamard。</p></div>
+<div class="compare-card"><h4>FA4 · Blackwell (`sm_100`)</h4>
+    <p><strong>主导瓶颈</strong>：<strong>非对称缩放</strong>（TC 翻倍，SFU/SMEM 停滞）。<br><strong>关键原语</strong>：<code>tcgen05</code> (UMMA) + TMEM + 2-CTA。<br><strong>解药</strong>：FMA 多项式 <code>exp2</code> + 条件重缩放 + CuTe-DSL。</p></div>
+</div>
+<h3 id="21-定量推导为什么-blackwell-会突然爆发-sfu-exp2-瓶颈">2.1 定量推导：为什么 Blackwell 会突然爆发 SFU <code>exp2</code> 瓶颈？</h3>
+<div class="formula-card"><div class="box-label">核心推导 · Hopper vs Blackwell 的 SFU-to-TC 周期瓶颈比 $\rho_{\text{SFU/TC}}$</div>
+<p>考察前向传播单个注意力分块 $(B_r, B_c, d)$ 的内循环计算窗口：</p>
+<ol>
+<li><strong>Tensor Core 工作量</strong>：包含两次矩阵乘 $S_{ij} = Q_i K_j^\top$（$2 B_r B_c d$ FLOPs）与 $\tilde{O}_i \mathrel{+}= \tilde{P}_{ij} V_j$（$2 B_r B_c d$ FLOPs），总计 <strong>$4 B_r B_c d$ FLOPs</strong>。</li>
+<li><strong>SFU 工作量</strong>：对矩阵块 $S_{ij}$ 的全部 $B_r B_c$ 个元素执行底层硬件指数指令 <code>MUFU.EX2</code>（即通过 $e^x = 2^{x \log_2 e}$ 计算 <code>exp2</code>），共需 <strong>$B_r B_c$ 次 SFU 操作</strong>（尚未计入行 <code>max</code> 规约、缩放与条件重缩放乘法）。</li>
+</ol>
+<p>设单 SM 的 BF16 Tensor Core 峰值吞吐为 $T_{\text{TC}}$（FLOPs/cycle/SM），SFU <code>exp2</code> 峰值吞吐为 $T_{\text{SFU}}$（ops/cycle/SM），则理想执行周期分别为：</p>
+<p>\[t_{\text{TC}} = \frac{4 B_r B_c d}{T_{\text{TC}}}, \qquad t_{\text{SFU}} = \frac{B_r B_c}{T_{\text{SFU}}}\]</p>
+<p>两者比值定义 <strong>SFU-to-TC 周期瓶颈比</strong> $\rho_{\text{SFU/TC}}$（注意分块尺寸 $B_r B_c$ 在分子分母中精确消去，该比值完全由硬件微架构比例与头维度 $d$ 决定）：</p>
+<p>\[\rho_{\text{SFU/TC}} = \frac{t_{\text{SFU}}}{t_{\text{TC}}} = \frac{T_{\text{TC}}}{4 d \cdot T_{\text{SFU}}}\]</p>
+<p>代入 NVIDIA Hopper（H100）与 Blackwell（B200，BF16 峰值 ~2.25 PFLOPS）的典型单 SM 硬件规格（$T_{\text{SFU}} = 16\text{ ops/cycle/SM}$；H100 <code>wgmma</code> $T_{\text{TC}}^{\text{H100}} = 4096\text{ FLOPs/cycle/SM}$；B200 <code>tcgen05.mma</code> 翻倍至 $T_{\text{TC}}^{\text{B200}} = 8192\text{ FLOPs/cycle/SM}$）：</p>
+<ul>
+<li><strong>Hopper (H100, $d = 128$)</strong>：
+\[\rho_{\text{SFU/TC}}^{\text{H100}}(d=128) = \frac{4096}{4 \times 128 \times 16} = \mathbf{0.50}\]
+SFU 仅占用 Tensor Core 周期的 <strong>50%</strong>！因此 FA3 只需让两个 Consumer Warpgroup 做 Ping-Pong 交错，即可把 SFU 完美隐藏在 <code>wgmma</code> 的阴影下。</li>
+<li><strong>Blackwell (B200, $d = 128$)</strong>：
+\[\rho_{\text{SFU/TC}}^{\text{B200}}(d=128) = \frac{8192}{4 \times 128 \times 16} = \mathbf{1.00}\]
+仅纯 <code>exp2</code> 一项就已经 <strong>100% 占满</strong> 整个 Tensor Core 时间窗口，没有任何空余周期留给指令发射气泡、归约或缩放！</li>
+<li><strong>Blackwell (B200, $d = 64$)</strong>：
+\[\rho_{\text{SFU/TC}}^{\text{B200}}(d=64) = \frac{8192}{4 \times 64 \times 16} = \mathbf{2.00}\]
+<strong>Tensor Core 比 SFU 快了整整 2 倍！</strong> 即使实现零延迟数据搬运，若全量 <code>exp2</code> 依赖硬件 SFU，Tensor Core 至少有 <strong>50%</strong> 的时间在干等 MUFU 流水线排空。</li>
+</ul>
+</div>
+<h3 id="22-fa3hopper与-fa4blackwell片上流水线结构对比">2.2 FA3（Hopper）与 FA4（Blackwell）片上流水线结构对比</h3>
+<pre><code class="hljs language-text">[FA3 · Hopper sm_90：双 Warpgroup Ping-Pong 掩盖 50% SFU]
+  Producer WG (低寄存器):  [ TMA Load K0,V0 ] ──▶ [ TMA Load K1,V1 ] ──▶ [ TMA Load K2,V2 ]
+  Consumer WG0 (Tensor):   [   WGMMA QK0 + PV0   ]   [  SFU exp2  ]   [   WGMMA QK2 + PV2   ]
+  Consumer WG1 (Tensor):      [  SFU exp2  ]   [   WGMMA QK1 + PV1   ]   [  SFU exp2  ]
+                                              ▲ Ping-Pong 消除 TC 空泡 (740 TFLOPS / 75%)
+
+[FA4 · Blackwell sm_100：UMMA + TMEM + FMA 软件仿真 exp2 打破 2x SFU 墙]
+  TMA Producer           :  [ Async TMA -&gt; SMEM (更大 Tile) ]
+  Single-Thread UMMA     :  [ tcgen05 QK^T -&gt; TMEM ] ──▶ [ tcgen05 PV -&gt; TMEM (异步全满载) ]
+  Softmax / Rescale      :  ├─ 硬件 SFU (MUFU.EX2): 计算 (1-β) 比例的 exp2
+                            └─ FP32 FMA 多项式仿真: 计算 β 比例的 exp2 (n 位移 + p(f) FFMA)
+                            └─ 条件重缩放: 仅当 m_ij - m_old &gt; τ 时触发 O 乘法校正
+  Backward (2-CTA Mode)  :  [ CTA_0 + CTA_1 协同 tcgen05 ] ──▶ SMEM 减半 &amp; 减少 dQ atomicAdd 竞争
+</code></pre>
+<h3 id="23-fa3-fp8-hadamard-非相干处理-fa4-fma-软件仿真-exp2">2.3 FA3 FP8 Hadamard 非相干处理 + FA4 FMA 软件仿真 <code>exp2</code></h3>
+<ol>
+<li><strong>FA3 的 FP8 正交扩散机理</strong>：E4M3 格式仅有 3 位尾数，当某几个隐藏通道出现大幅值离群点（Outlier）时，整块的缩放因子 $\text{scale} = \max(|X|) / 448$ 会被单一离群点拉大数倍，导致其余正常值全部退化为零（量化下溢）。FA3 在量化前执行快速 Walsh-Hadamard 变换 $Q' = Q H, K' = K H$（其中 $H$ 由随机对角符号阵与规范 Hadamard 阵组成，$H H^\top = I$），一方面数学上保持注意力点积 $Q'K'^\top = QK^\top$ <strong>零失真</strong>，另一方面把尖锐离群能量均匀打散至全部 $d$ 个坐标轴，使分块量化误差直降 <strong>2.6×</strong>。</li>
+<li><strong>FA4 的 FMA 多项式 <code>exp2</code> 机理</strong>：对缩放后输入 $y = x \cdot \frac{\log_2 e}{\sqrt{d}}$ 做拆分 $y = n + f$（整数 $n = \lfloor y \rfloor$，小数 $f \in [0, 1)$）。<code>2^f</code> 在区间 $[0, 1)$ 上极为光滑，可用 3–4 阶极小极大（Minimax）多项式 $p(f) = c_0 + f(c_1 + f(c_2 + c_3 f))$ 通过短短几条 FP32 <code>FFMA</code> 指令高精度逼近；再将 $n$ 左移 23 位直接加到 IEEE-754 浮点数的指数域，即得 $2^n \cdot p(f)$。这相当于用空闲的 CUDA Core FMA 吞吐为硬件 SFU 扩容了一倍以上，最终在 B200 BF16 上跑出 <strong>1,613 TFLOPS（71% 峰值，1.3× cuDNN 9.13，2.7× Triton）</strong>。</li>
+</ol>
+<hr>
+<h2 id="step-3-flashinfer-数据流拆解与-cs349d-miniengine-milestone-2-实战"><span class="step-badge">Step 3</span> FlashInfer 数据流拆解与 CS349D-MiniEngine Milestone 2 实战</h2>
+<p>FlashAttention 解决的是“单次稠密矩阵注意力的片上 IO”，而 <strong>FlashInfer</strong> 解决的是“<strong>生产级推理服务引擎中千变万化的异构批处理调度</strong>”。</p>
+<h3 id="31-统一-bsr-抽象cascade-attention-与-planrun-数据流">3.1 统一 BSR 抽象、Cascade Attention 与 <code>plan()</code>/<code>run()</code> 数据流</h3>
+<pre><code class="hljs language-text">生产级混合批次输入 (Ragged Queries + Radix Tree 共享前缀 + Paged KV Pool)
+  ├─ Req 0: [ 系统提示词 P0 (共享) ] ──▶ [ 私有后缀 S0 ] (长 64K)
+  ├─ Req 1: [ 系统提示词 P0 (共享) ] ──▶ [ 私有后缀 S1 ] (长 128)
+  └─ Req 2: [ 系统提示词 P0 (共享) ] ──▶ [ 私有后缀 S2 ] (长 256)
+                │
+                ▼  CPU 侧前向开始前执行一次 wrapper.plan(...)
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 1. BSR 抽象与 Composable Formats：                                  │
+  │    - Level 1 (共享前缀 BSR): 把 B 个 Query 打包为 (B*G, d), 只读 1 次 P0│
+  │    - Level 2 (私有后缀 BSR): 各自通过 kv_indptr/kv_indices 索引私有页 │
+  │ 2. Load-Balanced Split-KV 装箱：                                    │
+  │    - 长序列 Req 0 拆为多个 Tile 工作单元, 与短序列均衡分配给固定数量 CTA│
+  │    - 调度元数据写入预分配静态 GPU Buffer (支持 CUDA Graph 重放!)      │
+  └─────────────────────────────────────────────────────────────────────┘
+                │
+                ▼  模型全部 L 层依次执行 (Eager 或 CUDA Graph Replay 内)
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ Layer 0..35: append_paged_kv_cache(..., kv_layout=&quot;NHD&quot;)            │
+  │              ──▶ wrapper.run(q_v, (k_pool, v_pool))                 │
+  │                  ├─ Persistent CTA 消费静态队列完成局部注意力        │
+  │                  └─ LSE Merge 内核精确合并 Cascade 多级 / Split-KV 结果│
+  └─────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<div class="callout"><p><strong>工程陷阱提示 · 为什么 <code>plan()</code> 绝不能放进 CUDA Graph 录制区间？</strong>
+CUDA Graph 录制的是固定 GPU 虚拟内存地址与固定 Grid/Block 启动维度的算子序列，禁止在图内发生动态设备内存分配、动态 Grid 尺寸改变或主机-设备同步。在连续批处理中，每一步各请求的序列长度和 Split-KV 切分数都会变化，因此必须在图重放<strong>之前</strong>由主机端执行 <code>wrapper.plan(...)</code>，将新调度表原地拷贝进构造期绑定的静态缓冲区；随后图内的 <code>wrapper.run(...)</code> 始终以恒定 Grid 维度启动持久化 CTA，并从固定指针读取最新任务队列。</p>
+</div>
+<h3 id="32-直连-cs349d-miniengine-milestone-2-源码剖析">3.2 直连 CS349D-MiniEngine Milestone 2 源码剖析</h3>
+<p>在 <a href="../milestone2-paged-kv/">Milestone 2 实战页面</a> 中，<code>upstream-miniengine/miniengine/engine.py</code> 与 <code>model.py</code> 给出了 FlashInfer 在真实推理引擎中的教科书级集成范式（默认 <code>--attention-backend flashinfer</code>）：</p>
+<ol>
+<li><strong>非 CUDA Graph 模式（<code>PagedEngine._fi_kwargs_prefill</code> / <code>_fi_kwargs_decode</code>）</strong>：
+<ul>
+<li>在每步模型前向开始前，<code>engine.py</code> 根据各请求的逻辑页表构建 CSR/BSR 索引张量：<code>kv_indptr</code>（每请求累积页数前缀和，长度 <code>B+1</code>）、<code>kv_indices</code>（所有请求的物理页号拼接）、<code>kv_last_page_len</code>（尾页有效 token 数 <code>(n - 1) % page_size + 1</code>），以及 Prefill 所需的 <code>qo_indptr</code>。</li>
+<li>调用 <code>self._fi_prefill_wrapper.plan(...)</code> 或 <code>self._fi_decode_wrapper.plan(...)</code> 生成负载均衡调度元数据，并将上下文打包为 <code>FlashInferContext</code>（定义于 <code>model.py</code> 第 35 行）传入 <code>model.forward</code>。</li>
+<li>在 <code>model.py</code> 的每一层注意力中，先通过 <code>flashinfer.append_paged_kv_cache(k_v, v_v, batch_indices=fi_ctx.batch_indices, positions=fi_ctx.positions, paged_kv_cache=(k_pool, v_pool), ..., kv_layout=&quot;NHD&quot;)</code> 将新生成的 K/V 散列写入全局静态物理页池，随即执行 <code>out = fi_ctx.wrapper.run(q_v, (k_pool, v_pool))</code>。</li>
+</ul>
+</li>
+<li><strong>CUDA Graph 捕获与重放模式（<code>PagedGraphRunner._capture_flashinfer</code> / <code>_run_flashinfer</code>）</strong>：
+<ul>
+<li><strong>初始化阶段</strong>：在 <code>engine.py</code> 为每个批量大小桶（<code>1, 2, 4, 8, 16, 32</code>）预分配固定地址的静态 GPU 缓冲区 <code>e._fi_graph_buffers[bs]</code>，并以 <code>use_cuda_graph=True</code> 绑定构建 <code>BatchDecodeWithPagedKVCacheWrapper</code>。</li>
+<li><strong>捕获阶段（<code>_capture_flashinfer</code>）</strong>：先用每个请求占满 <code>max_pages</code> 个 <code>scratch</code> 页的最坏情况（注意用不同的 <code>positions</code> 槽位避免填充页写入竞争）在图外运行一次 <code>wrapper.plan(...)</code>，再将包含 36 层 <code>append_paged_kv_cache</code> 与 <code>wrapper.run</code> 的模型前向录制为 <code>torch.cuda.CUDAGraph()</code>。</li>
+<li><strong>重放阶段（<code>_run_flashinfer</code>）</strong>：每步 Decode 仅把实际请求的页表（以及剩余 <code>bs - B</code> 个 padding 槽位指向 <code>self.scratch</code> 页）原地 <code>.copy_()</code> 写入 <code>bufs</code>，在图外调用一次 <code>wrapper.plan(...)</code> 刷新内部工作区状态，然后直接执行 <code>g[&quot;graph&quot;].replay()</code>——彻底消除 36 层 Python 与 CUDA Launch 开销，相比 <code>paged + torch.compile</code> 再提速 20% 以上。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="step-4-自测思考题与定量推导练习"><span class="step-badge">Step 4</span> 自测思考题与定量推导练习</h2>
+<details class="problem-details"><summary>练习 1：Blackwell FA4 的 SFU 瓶颈比计算与 FMA 多项式卸载下界</summary><div class="details-body"><p><strong>题目</strong>：假设在 NVIDIA B200（<code>sm_100</code>）GPU 上，单 SM 的 BF16 Tensor Core 吞吐为 $T_{\text{TC}} = 8192\text{ FLOPs/cycle}$，SFU 吞吐为 $T_{\text{SFU}} = 16\text{ ops/cycle}$。</p>
+<ol>
+<li>当头维度分别取 $d = 64$ 与 $d = 128$ 时，如果所有 <code>exp2</code> 均仅由硬件 SFU 执行，计算对应的周期瓶颈比 $\rho_{\text{SFU/TC}}$，并求此时 Tensor Core 理论利用率的硬上限。</li>
+<li>当 $d = 64$ 时，若采用 FA4 的软件仿真技术将比例为 $\beta$ 的 <code>exp2</code> 运算卸载到 FP32 FMA 单元并行执行，至少需要卸载多少比例 $\beta$，才能让剩余硬件 SFU 的耗时不再拖慢 Tensor Core？</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li>
+<p>代入公式 $\rho_{\text{SFU/TC}} = \frac{T_{\text{TC}}}{4 d \cdot T_{\text{SFU}}}$：</p>
+<ul>
+<li>当 $d = 128$ 时：$\rho_{\text{SFU/TC}} = \frac{8192}{4 \times 128 \times 16} = \mathbf{1.00}$。纯 <code>exp2</code> 已完全填满 TC 窗口，若计入 <code>max</code> 规约、重缩放与其他流水线停顿，TC 利用率必然低于 $100\%$（实测常跌至 60% 以下）。</li>
+<li>当 $d = 64$ 时：$\rho_{\text{SFU/TC}} = \frac{8192}{4 \times 64 \times 16} = \mathbf{2.00}$。硬件 SFU 耗时是 Tensor Core 的 <strong>2 倍</strong>，内核总体周期至少为 $t_{\text{SFU}} = 2 t_{\text{TC}}$，Tensor Core 理论利用率硬上限被直接腰斩至 <strong>50%</strong>。</li>
+</ul>
+</li>
+<li>
+<p>卸载比例 $\beta$ 后，硬件 SFU 仅处理 $(1 - \beta)$ 份元素，所需周期为 $(1 - \beta) t_{\text{SFU}}$。令其不超过 Tensor Core 窗口 $t_{\text{TC}}$：</p>
+<p>\[(1 - \beta) \cdot \rho_{\text{SFU/TC}}(d=64) \le 1 \implies (1 - \beta) \cdot 2 \le 1 \implies \beta \ge \mathbf{50\%}\]</p>
+<p>因此，在 $d=64$ 的配置下至少需要将 <strong>50% 以上</strong> 的 <code>exp2</code> 卸载到 FMA 多项式路径（并辅以条件重缩放节省 FMA 周期），才能重新解放 Blackwell 翻倍后的 Tensor Core 算力。</p>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>练习 2：Online Softmax 数值验证与 FA1 vs FA2 的 HBM 写流量对比</summary><div class="details-body"><p><strong>题目</strong>：设某行 Query 对应的注意力分数分两块到达（每块 $B_c = 2$）：第一块 $x^{(1)} = [1.0, 3.0]$，对应值向量（标量简化）$V_1 = [2.0, 4.0]^\top$；第二块 $x^{(2)} = [4.0, 2.0]$，对应 $V_2 = [10.0, 6.0]^\top$（计算中保留 4 位小数，设 $e^1 \approx 2.7183, e^2 \approx 7.3891, e^{-1} \approx 0.3679, e^{-2} \approx 0.1353$）。</p>
+<ol>
+<li>按 Online Softmax 递推公式逐步计算第 1 步状态 $(m^{(1)}, \ell^{(1)}, O^{(1)})$ 与第 2 步更新后的 $(m^{(2)}, \ell^{(2)}, O^{(2)})$，并验证其与全局一次性 Softmax 结果是否一致。</li>
+<li>若序列长度 $N = 8192$、头维度 $d = 128$、片上分块取 $B_r = 64, B_c = 64$（共 $T_c = 128$ 个 KV 块），计算 FA1 外层循环 $K, V$ 导致对中间输出矩阵 $O$（BF16, 2 字节/元素）的 HBM 额外读写总量，并与 FA2 对比。</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li><strong>第 1 步</strong>：$m^{(1)} = \max(1.0, 3.0) = 3.0$，$\tilde{P}^{(1)} = [e^{-2}, e^0] = [0.1353, 1.0000]$，$\ell^{(1)} = 1.1353$，
+\[O^{(1)} = \frac{0.1353 \times 2.0 + 1.0000 \times 4.0}{1.1353} = \frac{4.2706}{1.1353} \approx \mathbf{3.7617}\]
+<strong>第 2 步</strong>：局部统计量 $m_{\text{loc}}^{(2)} = \max(4.0, 2.0) = 4.0$，$\tilde{P}^{(2)} = [e^0, e^{-2}] = [1.0000, 0.1353]$，$\tilde{\ell}^{(2)} = 1.1353$，局部输出和 $\tilde{P}^{(2)} V_2 = 1.0000 \times 10.0 + 0.1353 \times 6.0 = 10.8118$。
+更新全局最大值：$m^{(2)} = \max(3.0, 4.0) = 4.0$。重缩放系数：$e^{3.0 - 4.0} = e^{-1} = 0.3679$，$e^{4.0 - 4.0} = 1.0000$。
+\[\ell^{(2)} = 0.3679 \times 1.1353 + 1.0000 \times 1.1353 = 0.4177 + 1.1353 = \mathbf{1.5530}\]
+\[O^{(2)} = \frac{0.3679 \times 4.2706 + 1.0000 \times 10.8118}{1.5530} = \frac{1.5712 + 10.8118}{1.5530} = \frac{12.3830}{1.5530} \approx \mathbf{7.9736}\]
+<strong>全局验算</strong>：以 $m^* = 4.0$ 一次性计算 $[e^{-3}, e^{-1}, e^0, e^{-2}] = [0.0498, 0.3679, 1.0000, 0.1353]$，总和为 $1.5530$，加权和为 $0.0498\times 2 + 0.3679\times 4 + 1.0000\times 10 + 0.1353\times 6 = 12.3830$，结果完全一致。</li>
+<li>单个头输出矩阵 $O$ 大小为 $8192 \times 128 \times 2\text{ B} = \mathbf{2\text{ MB}}$。
+<ul>
+<li><strong>FA1（外层遍历 $T_c = 128$ 块 $K,V$）</strong>：每个外层步都要读回并写回完整的 $O$（以及统计量），仅 $O$ 矩阵的 HBM 读写流量即高达 $128 \times 2 \times 2\text{ MB} = \mathbf{512\text{ MB/head}}$（假设 32 头则达 16 GB 额外流量）。</li>
+<li><strong>FA2（外层遍历 $Q$，内层遍历 $K,V$）</strong>：$O_i$ 全程常驻片上寄存器，仅在最终写回 HBM 一次，流量骤降至 <strong>2 MB/head</strong>（减少 <strong>256×</strong>）。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>练习 3：FlashInfer Cascade Attention 带宽收益与 MiniEngine M2 CUDA Graph 不变式</summary><div class="details-body"><p><strong>题目</strong>：考虑运行在 CS349D-MiniEngine 上的 Qwen3-4B 模型（$H_q = 32, H_{kv} = 8, d = 128$，BF16 每元素 $b = 2$ 字节，共 36 层），当前并发批次大小为 $B = 32$，所有请求共享一段长 $L_p = 4096$ tokens 的工具调用系统提示词，并各自拥有 $L_s = 256$ tokens 的私有对话历史。</p>
+<ol>
+<li>对比“独立 Paged Decode”与“FlashInfer Cascade Attention”，计算单步 Decode 全模型（36 层合计）的总 KV Cache HBM 读取量（GB），以及共享前缀计算阶段的算术强度变化。</li>
+<li>结合 <code>upstream-miniengine/miniengine/engine.py</code> 的 <code>_capture_flashinfer</code> 与 <code>_run_flashinfer</code> 实现，说明在推理每步动态向请求追加新页时，为什么 Padding 槽位必须使用不同的 <code>positions</code> 索引写入 <code>self.scratch</code> 页？</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li>单层单 token 的 K+V 字节数为 $2 \times H_{kv} \times d \times b = 2 \times 8 \times 128 \times 2 = 4096\text{ B} = 4\text{ KB}$；全模型 36 层合计 $36 \times 4\text{ KB} = 144\text{ KB/token}$。
+<ul>
+<li><strong>独立 Paged Decode 基线</strong>：所有请求独立读取完整前缀与后缀，总读取 token 引用数为 $B(L_p + L_s) = 32 \times (4096 + 256) = 139{,}264$ tokens，36 层总 HBM 读流量 $= 139{,}264 \times 144\text{ KB} \approx \mathbf{19.12\text{ GB}}$。由于 GQA 组比 $G = H_q / H_{kv} = 4$，算术强度锁定在 $\text{AI}_{\text{base}} = 2G / b = \mathbf{4\text{ FLOPs/Byte}}$。</li>
+<li><strong>FlashInfer Cascade Attention</strong>：共享前缀 $L_p$ 仅读 1 次，总读取 token 数为 $L_p + B L_s = 4096 + 32 \times 256 = 12{,}288$ tokens，36 层总 HBM 读流量 $= 12{,}288 \times 144\text{ KB} \approx \mathbf{1.69\text{ GB}}$，HBM 带宽压力直降 <strong>$11.33\times$</strong>！Level 1 将 $B=32$ 个请求的 Query 打包共享同一前缀 KV，算术强度同步放大 $32\times$ 跃升至 $\mathbf{128\text{ FLOPs/Byte}}$。</li>
+</ul>
+</li>
+<li>在 CUDA Graph 固定批量大小桶 <code>bs</code> 内，当真实请求数 $B < bs$ 时，余下的 $n_{\text{pad}} = bs - B$ 个填充槽位在重放 <code>append_paged_kv_cache</code> 时同样会被并行执行 K/V 散列写入。这些填充槽位的 <code>kv_indices</code> 都指向同一个物理 <code>self.scratch</code> 页；如果在 <code>_run_flashinfer</code> 中不赋予它们互不相同的 <code>positions</code>（代码中采用 <code>positions.extend(range(n_pad))</code>），多个 GPU 线程块就会并发写入该页内的同一个偏移槽位，引发未定义的写写数据竞争（Data Race）。给予互异槽位可确保写入无冲突且不污染任何有效请求的物理页。</li>
+</ol>
+</div></details>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../lec09-context-management/"><span class="pager-dir">← 上一章 (Lec 09)</span><span class="pager-title">L09 上下文管理：Mooncake/CacheGen</span></a>
+        <a class="pager-card next" href="../lec11-hybrid-llms/"><span class="pager-dir">下一章 (Lec 11) →</span><span class="pager-title">L11 混合架构与 DeepSeek DSA</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#step-1-online-softmax-数学不变式与-hbm-io-最优性证明">Step 1 Online Softmax 数学不变式与 HBM IO 最优性证明</a></li><li class="toc-h3"><a href="#11-为什么分块不能直接算-softmax">1.1 为什么分块不能直接算 Softmax？</a></li><li class="toc-h3"><a href="#12-fa1-vs-fa2内外循环顺序对-hbm-写流量的决定性影响">1.2 FA1 vs FA2：内外循环顺序对 HBM 写流量的决定性影响</a></li><li class="toc-h2"><a href="#step-2-fa1-to-fa3-to-fa4四代微架构瓶颈转移与-blackwell-sfu-危机">Step 2 FA1 $\to$ FA3 $\to$ FA4：四代微架构瓶颈转移与 Blackwell SFU 危机</a></li><li class="toc-h3"><a href="#21-定量推导为什么-blackwell-会突然爆发-sfu-exp2-瓶颈">2.1 定量推导：为什么 Blackwell 会突然爆发 SFU exp2 瓶颈？</a></li><li class="toc-h3"><a href="#22-fa3hopper与-fa4blackwell片上流水线结构对比">2.2 FA3（Hopper）与 FA4（Blackwell）片上流水线结构对比</a></li><li class="toc-h3"><a href="#23-fa3-fp8-hadamard-非相干处理-fa4-fma-软件仿真-exp2">2.3 FA3 FP8 Hadamard 非相干处理 + FA4 FMA 软件仿真 exp2</a></li><li class="toc-h2"><a href="#step-3-flashinfer-数据流拆解与-cs349d-miniengine-milestone-2-实战">Step 3 FlashInfer 数据流拆解与 CS349D-MiniEngine Milestone 2 实战</a></li><li class="toc-h3"><a href="#31-统一-bsr-抽象cascade-attention-与-planrun-数据流">3.1 统一 BSR 抽象、Cascade Attention 与 plan()/run() 数据流</a></li><li class="toc-h3"><a href="#32-直连-cs349d-miniengine-milestone-2-源码剖析">3.2 直连 CS349D-MiniEngine Milestone 2 源码剖析</a></li><li class="toc-h2"><a href="#step-4-自测思考题与定量推导练习">Step 4 自测思考题与定量推导练习</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

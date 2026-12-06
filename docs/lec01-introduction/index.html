@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lecture 01：AI 推理基础设施导论、系统综述与 Clockwork · 完整精译版 · Stanford CS349D</title>
+  <meta name="description" content="Keshav 论文三遍阅读法、LLM 推理系统全景分类学与确定性服务基线" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>完整精译版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/lec01-introduction/" class="">交互精学版</a>
+        <a href="./" class="active">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link active" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Lec 01 · 完整精译版 · Stanford CS349D</div>
+        <h1 class="chapter-title">Lecture 01：AI 推理基础设施导论、系统综述与 Clockwork</h1>
+        <p class="chapter-subtitle">Keshav 论文三遍阅读法、LLM 推理系统全景分类学与确定性服务基线</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../guide/lec01-introduction/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>本讲为 <strong>Stanford CS349D（Spring 2026）：AI 推理基础设施（AI Inference Infrastructure）</strong> 的开篇导论（Lecture 01 · Mon Mar 30），确立了贯穿全课程 19 讲、48 篇前沿论文及 <strong>CS349D-MiniEngine</strong> 实战项目的三块基石：<strong>高效率系统论文研读方法论</strong>、<strong>大语言模型推理优化全景分类学</strong>，以及<strong>面向可预测尾延迟的确定性推理服务基线</strong>。</p>
+<h2 id="一课程定位与导论框架course-scope-amp-seminar-structure">一、课程定位与导论框架（Course Scope &amp; Seminar Structure）</h2>
+<p>Stanford CS349D 由 Christos Kozyrakis 主讲（助教为 Zhiqiang Xie 与 Swapnil Gandhi），聚焦规模化生产环境中部署大语言模型（LLM）与 Agentic AI 所需的推理系统基础设施。课程采用“<strong>高密度前沿论文研讨 + 递增式推理引擎构建（<code>CS349D-miniengine</code>）</strong>”的双轨模式：</p>
+<ul>
+<li><strong>研讨课节奏与评分构成</strong>：总评由 <strong>MiniEngine 工程作业（50%）</strong>、<strong>领读一讲论文并主持讨论（25%）</strong> 以及 <strong>课前论文摘要与课堂参与（25%）</strong> 构成。全学期共覆盖 <strong>29 篇必读论文（Required）</strong> 与 <strong>19 篇选读论文（Optional）</strong>，横跨 2017–2026 年的经典与前沿系统工作。</li>
+<li><strong>Lecture 01 的文献组合</strong>：
+<ul>
+<li><strong>必读（Required）</strong>：S. Keshav, <em>How to Read a Paper</em>（ACM SIGCOMM CCR, 2007）——解决如何在 10 周高密度研讨中系统性吞吐并批判性剖析海量系统论文的方法论问题。</li>
+<li><strong>选读 1（Optional）</strong>：<em>Efficient LLM Serving Survey<em>（</em>A Survey on Efficient Inference for Large Language Models</em>, ACM Computing Surveys, 2025, DOI: <code>10.1145/3754448</code>）——提供横跨模型算法层与系统底层的多层级推理优化分类体系。</li>
+<li><strong>选读 2（Optional）</strong>：Arpan Gujarati et al., <em>Serving DNNs like Clockwork: Performance Predictability from the Bottom Up</em>（USENIX OSDI '20）——建立前 LLM 时代“自底向上消除非确定性以保证微秒级可预测尾延迟”的系统参考系，并对照揭示自回归 LLM 打破传统推理假设的本质根源。</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="二必读论文精研s-keshavhow-to-read-a-paper">二、必读论文精研：S. Keshav《How to Read a Paper》</h2>
+<p>在 2007 年发表于 <em>ACM SIGCOMM Computer Communication Review</em> 的经典短文中，S. Keshav 指出：研究人员出于<strong>追踪学科前沿</strong>、<strong>评审论文（Refereeing）</strong> 或 <strong>开展文献综述（Literature Survey）</strong> 等目的，每年需要阅读大量学术论文，但大多数初学者习惯从摘要到结论逐字线性通读（Linear Pass），往往在尚未把握文章全局结构与问题边界前，就过早陷入复杂数学推导或局部工程细节中，导致时间消耗失控且难以判断论文价值。</p>
+<p>为此，Keshav 提出了经典的分层过滤机制——<strong>三遍阅读法（The Three-Pass Approach）</strong>，核心原则是在每一遍结束时主动评估是否值得继续投入时间。</p>
+<h3 id="1-第一遍first-pass510-分钟鸟瞰全局与-five-cs">1. 第一遍（First Pass）：5–10 分钟鸟瞰全局与 Five Cs</h3>
+<p>第一遍的目标是快速建立论文的宏观鸟瞰视图（Bird's-eye view），判断后续是否需要投入更深的时间。应严格按以下五个步骤执行，总耗时控制在 <strong>5 至 10 分钟</strong>：</p>
+<ol>
+<li><strong>精读标题、摘要与引言（Title, Abstract, and Introduction）</strong>：明确作者试图解决什么核心问题以及给出的高层答案。</li>
+<li><strong>通览章节与小节标题（Section and Sub-section Headings）</strong>：仅看结构脉络，刻意忽略正文内容（Ignore everything else）。</li>
+<li><strong>扫视数学内容的理论基础（如有）</strong>：快速了解论文依赖的理论框架与核心假设，跳过逐行证明。</li>
+<li><strong>阅读结论（Conclusions）</strong>：确认作者最终宣称达成的目标与局限性。</li>
+<li><strong>浏览参考文献列表（References）</strong>：在心中勾选自己已经读过的相关工作，以此定位该论文在学术谱系中的位置。</li>
+</ol>
+<p>完成第一遍后，读者必须能够准确回答所谓的 <strong>Five Cs（五个 C）</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">维度</th>
+<th style="text-align:left">核心问题</th>
+<th style="text-align:left">在系统论文中的具体落点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Category（类别）</strong></td>
+<td style="text-align:left">这是一篇什么类型的论文？</td>
+<td style="text-align:left">是真实生产系统测量论文（Measurement Paper）、现有系统瓶颈分析（Analysis of an Existing System），还是新型研究原型系统设计（Description of a Research Prototype）？</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Context（上下文）</strong></td>
+<td style="text-align:left">它与哪些工作相关？理论与系统基石是什么？</td>
+<td style="text-align:left">它建立在哪些前序框架或原语之上（例如在 AI 推理中是否基于 Continuous Batching、PagedAttention 或 FlashAttention）？</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Correctness（正确性）</strong></td>
+<td style="text-align:left">文中的前提假设是否合理有效？</td>
+<td style="text-align:left">系统假设是否与真实硬件约束、网络拓扑或生产负载特征相符？是否存在明显脱离实际的强假设？</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Contributions（贡献）</strong></td>
+<td style="text-align:left">论文的主要贡献是什么？</td>
+<td style="text-align:left">核心机制创新是什么？收益是来自新的系统抽象/调度算法/内核原语，还是仅仅来自参数调优？</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Clarity（清晰度）</strong></td>
+<td style="text-align:left">论文的写作与组织是否清晰？</td>
+<td style="text-align:left">问题定义、架构图、实验设置与核心权衡是否表述清晰、无歧义且具有可复现性？</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>第一遍结束后的决策门控</strong>：基于 Five Cs 的判断，如果论文超出你的当前兴趣范围、所属领域并非你需要深究的方向、或者核心前提假设存在明显漏洞，此时应<strong>果断停止阅读（Stop）</strong>。第一遍已经足以帮助你跟进跨领域技术动向或筛选文献。</p>
+<h3 id="2-第二遍second-pass约-1-小时掌握主干内容与证据链">2. 第二遍（Second Pass）：约 1 小时掌握主干内容与证据链</h3>
+<p>如果决定进入第二遍，阅读节奏应当放慢并仔细研读全文，但仍需<strong>忽略诸如数学证明逐行推导等极细粒度的技术细节（Ignore details such as proofs）</strong>。第二遍通常耗时约 <strong>1 小时</strong>，关键操作包括：</p>
+<ol>
+<li><strong>边读边记页边批注（Margin Notes）</strong>：记录核心论点、系统不变量以及阅读过程中产生的疑问，便于后续复盘或向作者/同行提问。</li>
+<li><strong>审慎剖析所有图表与曲线（Figures, Diagrams, and Graphs）</strong>：这是第二遍中最具信息量的部分。需重点核查：
+<ul>
+<li>坐标轴物理量、单位与刻度（线性坐标 vs 对数坐标）是否标注严谨？</li>
+<li>实验结果是否附带误差棒（Error bars）或分位数分布，从而判断结论是否具有统计显著性？</li>
+<li>对比基线是否覆盖了业界公认的强基线，实验设置是否存在明显偏袒？
+Keshav 强调，图表的严谨程度往往能迅速将“草率拼凑的工作（Sloppy work）”与“真正扎实的系统工作”区分开来。</li>
+</ul>
+</li>
+<li><strong>标记关键未读参考文献</strong>：将正文中引用、自己尚未读过的重要前置文献圈出，作为后续补齐背景知识的阅读清单。</li>
+</ol>
+<p><strong>第二遍结束后的决策门控</strong>：完成第二遍后，你应当能够抓住论文的核心主旨（Main thrust），并用自己的语言向他人清晰总结该论文的逻辑链条与实验证据。对于<strong>非自己主攻研究子领域的专业论文</strong>，第二遍的深度通常已经完全够用（这同样对应 CS349D 课程中课前提交 Gradescope 摘要并参与课堂讨论的标准要求）。</p>
+<p>若读完第二遍后仍感觉理解受阻，通常源于三类原因：作者使用了大量陌生专业术语与缩写、文中依赖了自己尚未掌握的数学/硬件背景知识，或者论文写作本身晦涩难懂。此时可以选择：（a）先将论文搁置一旁，除非不理解它就无法推进自己的研究；（b）补足背景文献后再回头重读；或者（c）在必要时硬着头皮进入第三遍。</p>
+<h3 id="3-第三遍third-pass数小时虚拟重实现与深度批判">3. 第三遍（Third Pass）：数小时“虚拟重实现”与深度批判</h3>
+<p>当你需要对一篇论文进行<strong>同行评审（Refereeing）</strong>、将其核心设计纳入生产系统，或者在其基础上开展改进研究时（对应 CS349D 中<strong>领读一讲 25% 评分</strong>及 <strong>MiniEngine 工程实现 50% 评分</strong>的要求），必须进入第三遍。</p>
+<p>第三遍的核心钥匙在于<strong>虚拟重实现论文（Virtually re-implement the paper）</strong>：</p>
+<ul>
+<li><strong>方法定义</strong>：显式采纳与作者完全相同的初始假设，然后合上原论文细节，完全靠自己从头在脑中（或纸面上/代码原型中）重新构建这套系统或重新推演这套机制（Re-create the work）。</li>
+<li><strong>对比诊断</strong>：将自己“重新发明”的系统架构、数据结构、内存布局或证明步骤，与原论文的实际设计逐项比对。这种硬碰硬的对照能够极其敏锐地揭示出：
+<ul>
+<li>论文真正的<strong>本质创新（True innovations）</strong>究竟在哪里；</li>
+<li>作者在正文中隐晦带过甚至故意掩盖的<strong>隐含假设（Hidden assumptions）</strong>；</li>
+<li>潜在的<strong>失效模式、边界条件缺陷（Hidden failings）</strong>以及实验设置与性能分析中的隐蔽漏洞。</li>
+</ul>
+</li>
+<li><strong>精细化记录与耗时</strong>：在第三遍期间，应当敏锐捕捉并记录未来可探索的新研究问题（Future work ideas）。对于初学者，第三遍通常需要 <strong>4–5 小时</strong>；随着研究经验积累，有经验的学者可以在 <strong>1 小时左右</strong>完成深度虚拟重实现。</li>
+</ul>
+<h3 id="4-基于三遍法的文献综述流程doing-a-literature-survey">4. 基于三遍法的文献综述流程（Doing a Literature Survey）</h3>
+<p>在进入一个全新研究领域（例如首次系统梳理 AI 推理基础设施）时，Keshav 给出了一套结合三遍法的高效文献调研工作流：</p>
+<ol>
+<li><strong>阶段一：学术检索与核心论文 Pass 1 扫描</strong>
+使用 Google Scholar、CiteSeer、ACM Digital Library 或 IEEE Xplore 等工具检索关键主题词，定位该领域近期的 <strong>3 至 5 篇高影响力或综述性文献</strong>。对这几篇论文逐一执行 <strong>Pass 1</strong> 以建立领域问题全貌，随后精读它们的<strong>相关工作（Related Work）</strong>小节——你通常能借此获得一份该领域近期演进的高浓缩摘要，如果幸运的话，还能直接发现一篇近期权威综述（Survey Paper），从而大幅压缩前期摸索时间。</li>
+<li><strong>阶段二：共引图谱扩张与核心学者追踪</strong>
+扫描上述核心论文的参考文献列表，找出<strong>被多篇论文反复共同引用的共享文献（Shared citations）</strong>以及<strong>高频出现的关键作者姓名</strong>。这些往往是该领域的奠基性工作与主力研究团队。下载这些高频共引论文并搁置待读，同时访问关键作者的主页，查看他们近期发表的最新论文与正在推进的研究方向，顺藤摸瓜定位该领域最活跃的研究组。</li>
+<li><strong>阶段三：顶会会议录近期扫描</strong>
+通过查阅领域权威学者近期发表论文的去向，锁定该领域的<strong>顶级学术会议（Top Conferences）</strong>（在 AI 系统与推理基础设施领域主要包括 <strong>OSDI、SOSP、NSDI、ASPLOS、ISCA、MLSys、SC、ICML、NeurIPS</strong>）。浏览这些顶会最近几年的会议录（Proceedings），快速定位刚刚发表、尚未积累起高引用量但代表前沿趋势的高质量工作。将这些最新论文与阶段二收集的高频引用论文合并，逐一执行 <strong>Pass 1/Pass 2</strong>，并对核心枢纽论文执行 <strong>Pass 3</strong>。</li>
+</ol>
+<h3 id="5-面向-ai-推理系统的论文批判性审视方法">5. 面向 AI 推理系统的论文批判性审视方法</h3>
+<p>将 Keshav 的 <em>Correctness</em>、<em>Pass 2 图表审计</em> 与 <em>Pass 3 虚拟重实现</em> 映射到 CS349D 的 AI Systems 论文研讨中，每篇系统论文都必须通过以下五个硬核维度的检验：</p>
+<ol>
+<li><strong>工作负载代表性（Workloads &amp; Traces）</strong>：
+<ul>
+<li>实验是仅仅在人工合成的固定长度（Fixed-length）请求上测试，还是采用了真实生产级流量轨迹（如 <strong>WildChat、ShareGPT、Azure LLM Inference Trace</strong> 或多轮工具调用 Agent 轨迹）？</li>
+<li>输入长度 $L_{\text{in}}$ 与输出长度 $L_{\text{out}}$ 的比例分布、请求到达间隔（泊松到达 vs 突发脉冲 Bursty Traffic）以及前缀共享度（Prefix Overlap）如何影响系统表现？在固定长序列上表现优异的静态调度器，在变长重尾负载下往往会崩溃。</li>
+</ul>
+</li>
+<li><strong>基线公平性与系统代际对齐（Baseline Fairness）</strong>：
+<ul>
+<li>所对比的基线引擎（如 vLLM、SGLang、TensorRT-LLM、FasterTransformer）是否处于相近的版本代际？</li>
+<li>基线是否同样开启了业界标准优化（如 Continuous Batching、PagedAttention、Chunked Prefill、Prefix Caching、CUDA Graphs、FP8 量化与 FlashAttention/FlashInfer）？</li>
+<li>是否存在“用自己开了量化与编译优化的新引擎去对比未开任何优化的旧版基线”这类不公平对比？硬件平台（如 H100 SXM NVLink 900 GB/s vs PCIe 互联）在所有对比组间是否一致？</li>
+</ul>
+</li>
+<li><strong>尾延迟与有效吞吐（Tail Latency, SLOs &amp; Goodput）</strong>：
+<ul>
+<li>仅汇报平均延迟（Mean Latency）或离线最大吞吐（Raw Throughput, tokens/s）在在线推理场景中具有极强误导性——盲目扩大批大小（Batch Size）几乎总能推高原始吞吐，但代价是排队时间与单步延迟飙升。</li>
+<li>必须严格核验<strong>首字延迟尾部分位数（p95/p99 TTFT）</strong>、<strong>字间延迟尾部分位数（p95/p99 TPOT / ITL）</strong>，以及在给定服务等级目标（SLO）约束下的<strong>有效吞吐（Goodput）</strong>。</li>
+</ul>
+</li>
+<li><strong>消融实验严谨性与组件归因（Ablation Validity）</strong>：
+<ul>
+<li>现代系统论文常常一次性打包提出三到四个耦合模块（例如“新路由器 + 新显存池 + 定制 CUDA 内核 + 压缩协议”）。必须检查论文是否提供了严格的逐项消融实验（Ablation Study），以量化每一个独立组件对端到端加速比的实际贡献，防止某一个工程实现技巧（如更换更快的内核库）掩盖了核心调度算法其实并无实质增益的事实。</li>
+</ul>
+</li>
+<li><strong>模型输出质量保真度（Quality &amp; Numerical Fidelity）</strong>：
+<ul>
+<li>凡涉及量化、稀疏注意力、KV Cache 压缩/驱逐、近似投机或状态截断的系统，必须在长上下文检索（如 Needle-in-a-Haystack / RULER）与复杂推理基准（如 <strong>MMLU、GSM8K、LiveCodeBench</strong>）上验证其精度无显著退化，绝不能以隐蔽的模型智商滑坡换取系统提速。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="三选读论文-1-精研efficient-llm-serving-survey全景分类学">三、选读论文 1 精研：《Efficient LLM Serving Survey》全景分类学</h2>
+<p><em>A Survey on Efficient Inference for Large Language Models</em>（ACM Computing Surveys, 2025, DOI: <code>10.1145/3754448</code>）对当前大规模语言模型推理面临的核心系统困境与跨栈优化技术进行了系统化梳理，构建了一套自上而下涵盖<strong>模型层</strong>与<strong>系统层</strong>的完整分类学（Taxonomy）。</p>
+<h3 id="1-llm-推理面临的本质约束">1. LLM 推理面临的本质约束</h3>
+<p>与传统判别式模型（如 ResNet、BERT 分类器）的单次确定性前向传播不同，生成式 LLM 推理呈现出高度异构且动态的双阶段计算特征：</p>
+<ul>
+<li><strong>Prefill（预填充）阶段</strong>：并行处理用户输入的全部 $L_{\text{in}}$ 个提示词（Prompt）Token，计算密集度高（矩阵-矩阵乘法 GEMM 主导），输出首个 Token 的时间决定 <strong>TTFT</strong>。</li>
+<li><strong>Decode（解码）阶段</strong>：以自回归方式逐个生成输出 Token，每一步仅处理 1 个新 Token（批大小为 $B$ 时处理 $B$ 个 Token），需要重复从 GPU 高带宽显存（HBM）读取全部模型权重以及不断增长的 <strong>Key-Value Cache（KV Cache）</strong>，计算形式退化为矩阵-向量乘法（GEMV）为主的<strong>访存带宽受限（Memory-Bandwidth-Bound）</strong>操作，单步耗时决定 <strong>TPOT / ITL</strong>；且生成步数 $L_{\text{out}}$ 在采样出结束符 <code>EOS</code> 前不可预知。</li>
+</ul>
+<p>围绕突破计算墙、HBM 带宽墙、显存容量墙与分布式通信墙，该综述将现有优化技术划分为两大正交维度：<strong>模型级（Model-Level）优化</strong>与<strong>系统级（System-Level）优化</strong>。</p>
+<h3 id="2-模型级优化model-level-optimizations">2. 模型级优化（Model-Level Optimizations）</h3>
+<p>模型级优化通过修改模型表示精度、稀疏度、参数结构或推理计算路径，从算法源头削减计算量（FLOPs）、参数体积 $P$ 与 KV Cache 状态尺寸：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">子方向</th>
+<th style="text-align:left">核心技术机制</th>
+<th style="text-align:left">关键代表方法与系统影响</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>模型量化（Quantization）</strong></td>
+<td style="text-align:left">将高精度浮点权重、激活或 KV Cache（FP16/BF16）映射至低比特表示（FP8、INT8、INT4 乃至更低），通过缩放因子（Scaling Factor）与零点（Zero-Point）控制量化误差。分为<strong>训练后量化（PTQ）</strong>与<strong>量化感知训练（QAT）</strong>。</td>
+<td style="text-align:left">• <strong>权重量化（Weight-Only, 如 GPTQ / AWQ）</strong>：主要削减 Decode 阶段权重从 HBM 读取的字节数，直接突破访存带宽墙。<br>• <strong>权重-激活联合量化（W8A8 / FP8, 如 SmoothQuant）</strong>：利用平滑因子抑制激活异常值（Outliers），启用低比特 Tensor Core 算力翻倍加速 Prefill。<br>• <strong>KV Cache 量化</strong>：将 FP16 KV 压至 INT8/FP8/INT4，线性扩大单卡可容纳的并发批大小 $B_{\max}$ 与上下文长度。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>模型剪枝（Pruning）</strong></td>
+<td style="text-align:left">移除神经网络中冗余的权重连接或结构单元，以缩减模型有效规模。</td>
+<td style="text-align:left">• <strong>非结构化/半结构化剪枝（如 SparseGPT, Wanda）</strong>：在无需重训练下识别低重要性权重，结合硬件级 $2:4$ 结构化稀疏加速矩阵乘。<br>• <strong>结构化剪枝</strong>：直接裁剪注意力头（Heads）、FFN 中间维度或整层网络，直接降低密集矩阵维度。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>知识蒸馏（Knowledge Distillation）</strong></td>
+<td style="text-align:left">利用大型教师模型（Teacher）的软标签（Logits）、中间层特征或合成数据训练紧凑学生模型（Student）。</td>
+<td style="text-align:left">• <strong>白盒与黑盒蒸馏</strong>：将千亿参数推理能力迁移至 7B/8B 端侧或高并发模型。<br>• <strong>上下文蒸馏（Context Distillation）</strong>：将静态长文档知识离线蒸馏进紧凑参数或小型 KV Cache（如后续 L16 的 Cartridges）。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>高效架构设计（Efficient Architectures）</strong></td>
+<td style="text-align:left">从计算图拓扑层面重构注意力与前馈网络，消除二次复杂度与冗余 KV 副本。</td>
+<td style="text-align:left">• <strong>KV 共享与压缩注意力</strong>：从多头注意力（MHA）演进至多查询注意力（MQA）、分组查询注意力（GQA），再到 DeepSeek 提出的<strong>多头潜在注意力（MLA）</strong>（低秩联合投影压缩 KV）；以及滑动窗口注意力、分块稀疏注意力（如 DSA）。<br>• <strong>线性复杂度与混合架构</strong>：线性注意力、状态空间模型（SSM / Mamba）以恒定维度隐状态取代随长度增长的 KV Cache。<br>• <strong>混合专家模型（MoE）</strong>：通过门控路由（Top-$k$ Gating）在海量总参数中仅稀疏激活极少部分专家权重，大幅降低单步 Decode 计算量。</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>动态推理与投机解码（Dynamic Inference）</strong></td>
+<td style="text-align:left">根据输入或生成难易度自适应调整单步算力分配。</td>
+<td style="text-align:left">• <strong>早退（Early Exiting）与 Token 裁剪</strong>：简单样本在浅层直接输出或丢弃冗余视觉/文本 Token。<br>• <strong>投机解码（Speculative Decoding）</strong>：由轻量草稿模型（Draft Model）或局部预测头连续猜出多个未来 Token，交由目标大模型单次前向并行验证并做无损拒绝采样，将串行解码转化为近似批量验证，大幅提升算术强度。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="3-系统级优化system-level-optimizations">3. 系统级优化（System-Level Optimizations）</h3>
+<p>系统级优化在不改变模型数学等价语义的前提下，通过重构运行时引擎、内存虚拟化、批处理调度器、底层 GPU 内核与集群分布式拓扑来压榨硬件极限：</p>
+<ol>
+<li><strong>内存管理（Memory Management）</strong>：
+<ul>
+<li>针对自回归生成导致的 KV Cache 动态增长与传统连续分配产生的严重内外部显存碎片问题，借鉴操作系统虚拟内存分页机制，提出 <strong>PagedAttention</strong>（将 KV Cache 切分为固定大小的物理块，通过块表映射非连续逻辑序列），将显存浪费压至单个块尾以内，极大释放并发批大小上限。</li>
+<li>构建跨设备<strong>分层 KV 存储池（GPU HBM $\leftrightarrow$ CPU DRAM $\leftrightarrow$ NVMe SSD）</strong>与跨模型动态显存共享/气球机制（如后续 L9 Strata 与 L18 Prism），化解单卡显存容量天花板。</li>
+</ul>
+</li>
+<li><strong>批处理与调度策略（Batching &amp; Request Scheduling）</strong>：
+<ul>
+<li><strong>迭代级连续批处理（Iteration-Level / Continuous Batching, 如 Orca）</strong>：打破请求级静态批处理必须等待批内最长请求结束才能接纳新请求的限制，在每一个单 Token 生成迭代边界动态回收已结束请求并立即插入新到达请求。</li>
+<li><strong>Prefill-Decode 干扰缓解</strong>：针对长 Prefill 插入阻塞正在运行的 Decode 请求导致 TPOT 剧烈抖动的问题，提出 <strong>Chunked Prefill（分块预填充, 如 Sarathi-Serve）</strong>——将长 Prompt 切分为固定 Token 预算的微块，并将 Decode Token 搭便车混批进同一前向步中实现无停顿（Stall-Free）流水。</li>
+<li><strong>前缀复用调度（Prefix Caching）</strong>：利用 Radix Tree（如 SGLang 的 RadixAttention）在多轮对话、Few-shot 与 Agent 工作流间自动识别并共享公共前缀的 KV Cache，跳过重复 Prefill 计算。</li>
+</ul>
+</li>
+<li><strong>算子内核与编译器级优化（Kernel-Level &amp; Hardware Co-Design）</strong>：
+<ul>
+<li><strong>IO-Aware 算子融合（FlashAttention 系列）</strong>：通过分块（Tiling）与 Online Softmax 技术将 $Q K^\top$、Softmax 与 $A V$ 完全保留在 GPU 片上高速 SRAM 中完成，彻底避免规模为 $O(L^2)$ 的中间注意力矩阵往返 HBM 的读写瓶颈。</li>
+<li><strong>变长与分页统一内核（FlashInfer）</strong>：原生支持 Ragged Tensor 与 Paged KV 布局的高效 JIT 定制内核。</li>
+<li><strong>消除软件调度开销</strong>：利用 <strong>CUDA Graph</strong> 将固定形状的 Decode 计算图整体录制并一次性下发 GPU，消除 Python/CPU 端频繁 Kernel Launch 导致的微秒级气泡；并采用反量化融合 GEMM 内核减少权重格式转换开销。</li>
+</ul>
+</li>
+<li><strong>分布式与集群级服务（Distributed &amp; Cluster-Level Serving）</strong>：
+<ul>
+<li><strong>多维模型并行</strong>：在单卡算力或显存不足时，综合编排<strong>张量并行（TP）</strong>、<strong>流水线并行（PP）</strong>、<strong>序列/上下文并行（SP/CP）</strong>与<strong>专家并行（EP）</strong>；甚至在推理过程中按并发度与上下文长度动态切换并行策略（如 Arctic Shift Parallelism、Helix 时分重切分）。</li>
+<li><strong>Prefill-Decode 物理分离（PD Disaggregation）</strong>：如 DistServe、Splitwise、Mooncake 与 NVIDIA Dynamo，将算力敏感的 Prefill 与带宽/容量敏感的 Decode 部署到相互独立的节点池，允许各自独立配置并行度与扩缩容比例，通过 NVLink 或 RDMA（如 NIXL）高速传递 KV Cache，彻底根除两阶段资源争抢。</li>
+<li><strong>集群路由与多租户隔离</strong>：基于前缀缓存亲和性的分布式路由（如 Preble）、面向多步 Agent 程序图的端到端调度（如 Autellix），以及支持微架构级算力与显存强隔离的 GPU OS（如 LithOS 与 Prism）。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="四选读论文-2-精研clockwork确定性服务基线">四、选读论文 2 精研：《Clockwork》确定性服务基线</h2>
+<p>在转向动态复杂的 LLM 推理之前，<strong>Arpan Gujarati 等人发表于 USENIX OSDI '20 的《Serving DNNs like Clockwork: Performance Predictability from the Bottom Up》</strong> 代表了前 LLM 时代深度神经网络（DNN）推理服务系统追求<strong>极致尾延迟可预测性（Predictable Tail Latency）</strong>的巅峰之作。</p>
+<h3 id="1-问题背景为什么传统推理系统尾延迟不可预测">1. 问题背景：为什么传统推理系统尾延迟不可预测？</h3>
+<p>工业界推理平台常常需要在有限的 GPU 集群上同时托管成百上千个不同的 DNN 模型（如各类图像分类、目标检测或编码器模型），并在高资源利用率下严格满足毫秒级 <strong>SLO（Service Level Objective，例如 p99 延迟 $\le 100\text{ ms}$）</strong>。然而，既有系统（如 TensorFlow Serving、Clipper、Nexus）即使在上层调度器引入复杂的排队论估算或动态超时控制，仍频繁遭遇严重的<strong>尾延迟不可预测性（Tail Latency Unpredictability）</strong>。</p>
+<p>Clockwork 团队对整个推理软件栈进行了深度的底层剖析，发现<strong>单次推断本应是一个固定计算图的确定性过程，但现实中的长尾延迟抖动是由底层软硬件栈各处叠加的“合并非确定性干扰（Coalesced Interference）”所引爆的</strong>：</p>
+<ol>
+<li><strong>硬件并发争抢与缓存驱逐（Concurrent Execution &amp; Cache Eviction）</strong>：当同一张 GPU 上多个推理流或模型并发执行时，SM 算力时间片、L2 Cache 容量、显存控制器带宽以及 PCIe 总线会发生不可控的隐式竞争，导致缓存行频繁被驱逐，单次推理耗时出现剧烈方差。</li>
+<li><strong>动态内存分配与运行时垃圾回收（Memory Allocation &amp; GC Jitter）</strong>：通用深度学习框架在执行期间按需动态申请与释放张量显存/内存，触发底层分配器锁竞争、显存碎片整理以及主机端运行时（如 JVM/Python/C++ 分配器）的随机垃圾回收（GC）停顿，极易制造数十毫秒的尾部毛刺。</li>
+<li><strong>不可控的动态批处理与异步排队（Uncontrolled Dynamic Batching &amp; Async Queues）</strong>：框架与驱动内部隐藏的多级异步任务队列、自适应批大小等待窗以及 GPU 上下文切换（Context Switching）导致单个请求的等待与执行耗时相互耦合，使上层调度器根本无法精确回答“某个批次在某张 GPU 上到底何时会完成”。</li>
+</ol>
+<h3 id="2-核心设计哲学自底向上的确定性bottom-up-determinism">2. 核心设计哲学：自底向上的确定性（Bottom-Up Determinism）</h3>
+<p>面对底层非确定性，传统系统的思路往往是“在不可预测的 Worker 之上，依赖概率统计边界与大量冗余资源预留（Over-provisioning）来勉强兜底 SLO”。Clockwork 反其道而行之，提出了一个激进却极为有效的系统公理：<strong>消除底层所有非确定性来源，把整个分布式推理集群变成一台精密咬合、可精确预测到微秒级的“发条时钟（Clockwork）”</strong>。</p>
+<p>其完整系统架构由<strong>确定性 Worker 层</strong>与<strong>集中式全局控制器</strong>两级构成：</p>
+<h4>（1）底层：确定性 Worker 执行层（Deterministic Workers）</h4>
+<p>Clockwork 在每台承载 GPU 的 Worker 节点上强行建立<strong>确定性执行不变量（Deterministic Execution Invariants）</strong>：</p>
+<ul>
+<li><strong>无抢占的独占式串行执行（Preemption-Free Isolated Execution）</strong>：每张 GPU 在任意时刻只按严格串行队列执行来自控制器的单个原子命令（Commands），具体分为四类原子动作：<code>LoadWeights</code>（将模型权重从主机内存拷入 GPU）、<code>EvictWeights</code>、<code>Infer</code>（包含 H2D 输入拷贝、执行固定图推理、D2H 输出拷贝）以及对应缓存管理动作。<strong>严禁多个模型或请求在同一张 GPU 上同时并发争抢 SM 与缓存</strong>，彻底消灭并发缓存驱逐与驱动上下文切换。</li>
+<li><strong>全静态预分配内存池（Static Pre-Allocated Memory）</strong>：在 Worker 启动初始化阶段，一次性将所有主机锁页内存（Pinned Host Memory）与 GPU 显存划分完毕，预分配固定大小的权重槽位（Cache Slots）与输入输出/中间激活缓冲区。请求处理全链路<strong>零动态 <code>malloc/free</code>、零运行时 GC</strong>。</li>
+<li><strong>可精确复现的微秒级执行时间画像（Microsecond-Level Timing Profiles）</strong>：在消除上述一切系统抖动源后，Clockwork 实测发现：给定一个模型 $m$ 与批大小 $b$，其在特定 GPU 上的推理耗时 $T_{\text{exec}}(m, b)$ 以及权重加载耗时 $T_{\text{load}}(m)$ 几乎完全确定——<strong>执行时间的抖动方差收敛至微秒级（相对误差通常低于 1%–2%）</strong>。系统只需在模型上线前离线标定每个 <code>(Model, BatchSize)</code> 组合的紧致执行时间边界即可。</li>
+</ul>
+<h4>（2）上层：集中式全局控制器（Centralized Controller）</h4>
+<p>由于底层 Worker 的每一个动作耗时都精确已知且无并发干扰，上层调度问题从“在随机噪声中盲人摸象”瞬间简化为“精确的确定性时间轴编排”：</p>
+<ul>
+<li><strong>全知全局时间轴跟踪</strong>：单一集中式控制器（Centralized Controller）掌握集群内<strong>每一张 GPU 的精确状态</strong>——包括当前显存中驻留了哪些模型的权重，以及每张 GPU 任务队列排期结束的<strong>精确未来时间戳 $t_{\text{avail}}(g)$</strong>。</li>
+<li><strong>精确 SLO 准入控制与批合并（Exact SLO Enforcement &amp; Batching）</strong>：
+当携带截止期限 $D_r = t_{\text{arrival}} + \text{SLO}$ 的请求 $r$ 到达时，控制器在全局视图中推算将其分配给不同 GPU $g$（复用已加载热权重，或在冷节点加载权重并组成批大小 $b$）的精确预计完成时间：
+\[t_{\text{finish}}(r, g, b) = \max\bigl(t_{\text{now}},\, t_{\text{avail}}(g)\bigr) + T_{\text{load\_if\_cold}}(m, g) + T_{\text{exec}}(m, b)\]
+控制器在所有可行策略中选择能满足 $t_{\text{finish}} \le D_r$ 的最优调度方案（优先复用已缓存模型的热 GPU 并尽可能合并批处理以提高效率），并在下发任务时精确指定该动作的<strong>最早/最晚执行时间窗</strong>。</li>
+<li><strong>主动早拒绝（Proactive Early Rejection）</strong>：
+如果在当前系统负载下，没有任何 GPU 能在截止期限 $D_r$ 前完成该请求，控制器会在<strong>请求尚未进入 GPU 队列前直接拒绝（Reject）</strong>。这一机制至关重要：它防止已经注定违约的请求占用宝贵的 GPU 周期，从而像防火墙一样保护所有已承诺请求严格兑现其 SLO。</li>
+<li><strong>高密度多模型整合（High-Density Model Consolidation）</strong>：
+借助全集群统一的确定性冷热权重调度与微秒级时间编排，Clockwork 能够在同一套共享 GPU 集群上高密度整合<strong>数千个独立 DNN 模型</strong>（模型的数量远超单卡显存容量总和，按需在 CPU 主存与 GPU HBM 间精确调度换入换出），同时在极高负载下维持极高的 SLO 达成率（如 $99.999\%$ 级确定性）。</li>
+</ul>
+<h3 id="3-clockwork-对现代-llm-推理系统的启示与边界">3. Clockwork 对现代 LLM 推理系统的启示与边界</h3>
+<p>Clockwork 是理解 CS349D 后续全部课程演进的关键历史参照点：</p>
+<ul>
+<li><strong>为何无法直接照搬到自回归 LLM？</strong>
+<ol>
+<li><strong>动态未知的执行步数</strong>：Clockwork 依赖在运行前就精确知晓 <code>(Model, BatchSize)</code> 的全部计算耗时；而 LLM 的自回归 Decode 步数 $L_{\text{out}}$ 直到采样出 <code>EOS</code> 前完全未知，无法在请求到达时一次性算出总执行时间。</li>
+<li><strong>有状态且膨胀的 KV Cache</strong>：Clockwork 假设每次推理无状态、中间激活在请求结束后立即销毁；LLM 必须在多步迭代间持久化不断增长的 KV Cache，无法用简单的静态固定槽位预分配同时高效服务长度跨越 $100\text{–}100{,}000$ token 的异构请求。</li>
+<li><strong>多阶段资源异构冲突</strong>：LLM 同时存在计算受限的 Prefill 与显存带宽受限的 Decode，若像 Clockwork 那样完全禁止并发或采用固定单请求串行模型，在 Decode 阶段 GPU Tensor Core 利用率将跌至不足 $1\%$。</li>
+</ol>
+</li>
+<li><strong>一脉相承的系统基因</strong>：
+尽管运行机制演变为动态批处理与虚拟分页显存，但 Clockwork 确立的<strong>“底层隔离与方差消除是上层 SLO 可预测性前提”</strong>这一思想，在现代 LLM 推理架构中以全新形态反复重现：
+<ul>
+<li><strong>DistServe / Splitwise（Lecture 06）</strong> 通过 Prefill-Decode 物理分离，消除两阶段混跑造成的相互干扰，重建各自可控的延迟分布；</li>
+<li><strong>Mooncake（Lecture 09）</strong> 直接延续了 Clockwork 的<strong>基于预测的早期准入拒绝（Prediction-Based Early Rejection）</strong>思想，在过载时果断拒收注定违背 TTFT/TPOT SLO 的请求；</li>
+<li><strong>LithOS（Lecture 18）</strong> 则在 GPU 硬件调度最底层重拾 Clockwork 的确定性追求，通过 <strong>Kernel Atomizer（内核原子化切分）</strong> 与 <strong>TPC 空间窃取调度</strong> 在微秒粒度上实现真正可预测的多租户尾延迟隔离。</li>
+</ul>
+</li>
+</ul>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../index.html"><span class="pager-dir">← 上一章 (Overview)</span><span class="pager-title">课程总览与 19 讲论文谱系</span></a>
+        <a class="pager-card next" href="../lec02-parallelism/"><span class="pager-dir">下一章 (Lec 02) →</span><span class="pager-title">L02 分布式并行与 Arctic</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一课程定位与导论框架course-scope-amp-seminar-structure">一、课程定位与导论框架（Course Scope &amp;amp; Seminar Structure）</a></li><li class="toc-h2"><a href="#二必读论文精研s-keshavhow-to-read-a-paper">二、必读论文精研：S. Keshav《How to Read a Paper》</a></li><li class="toc-h3"><a href="#1-第一遍first-pass510-分钟鸟瞰全局与-five-cs">1. 第一遍（First Pass）：5–10 分钟鸟瞰全局与 Five Cs</a></li><li class="toc-h3"><a href="#2-第二遍second-pass约-1-小时掌握主干内容与证据链">2. 第二遍（Second Pass）：约 1 小时掌握主干内容与证据链</a></li><li class="toc-h3"><a href="#3-第三遍third-pass数小时虚拟重实现与深度批判">3. 第三遍（Third Pass）：数小时“虚拟重实现”与深度批判</a></li><li class="toc-h3"><a href="#4-基于三遍法的文献综述流程doing-a-literature-survey">4. 基于三遍法的文献综述流程（Doing a Literature Survey）</a></li><li class="toc-h3"><a href="#5-面向-ai-推理系统的论文批判性审视方法">5. 面向 AI 推理系统的论文批判性审视方法</a></li><li class="toc-h2"><a href="#三选读论文-1-精研efficient-llm-serving-survey全景分类学">三、选读论文 1 精研：《Efficient LLM Serving Survey》全景分类学</a></li><li class="toc-h3"><a href="#1-llm-推理面临的本质约束">1. LLM 推理面临的本质约束</a></li><li class="toc-h3"><a href="#2-模型级优化model-level-optimizations">2. 模型级优化（Model-Level Optimizations）</a></li><li class="toc-h3"><a href="#3-系统级优化system-level-optimizations">3. 系统级优化（System-Level Optimizations）</a></li><li class="toc-h2"><a href="#四选读论文-2-精研clockwork确定性服务基线">四、选读论文 2 精研：《Clockwork》确定性服务基线</a></li><li class="toc-h3"><a href="#1-问题背景为什么传统推理系统尾延迟不可预测">1. 问题背景：为什么传统推理系统尾延迟不可预测？</a></li><li class="toc-h3"><a href="#2-核心设计哲学自底向上的确定性bottom-up-determinism">2. 核心设计哲学：自底向上的确定性（Bottom-Up Determinism）</a></li><li class="toc-h3"><a href="#3-clockwork-对现代-llm-推理系统的启示与边界">3. Clockwork 对现代 LLM 推理系统的启示与边界</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

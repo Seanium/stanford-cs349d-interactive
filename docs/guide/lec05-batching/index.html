@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lecture 05：批处理演进——Clipper 自适应批与 Orca 迭代级调度 · 交互精学版 · Stanford CS349D</title>
+  <meta name="description" content="从面向延迟界的多框架预测服务到 Selective &amp; Iteration-Level Batching" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../lec05-batching/" class="">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link active" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Lec 05 · 交互精学版 · Stanford CS349D</div>
+        <h1 class="chapter-title">Lecture 05：批处理演进——Clipper 自适应批与 Orca 迭代级调度</h1>
+        <p class="chapter-subtitle">从面向延迟界的多框架预测服务到 Selective &amp; Iteration-Level Batching</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../../lec05-batching/">切换至完整精译版 →</a>
+        </div>
+      </header>
+      <article class="prose"><div class="guide-hero-grid"><div class="guide-card accent-blue"><div class="guide-card-title">1. 硬件第一性原理</div>
+<p>Decode 阶段线性层算术强度 $I_{\text{linear}}(B) \approx B$，在 GPU Roofline 拐点 $B^* \approx 280\text{–}300$ 之前，增加批大小 $B$ 几乎不增加权重读取耗时，使吞吐近似线性扩展。</p>
+</div>
+<div class="guide-card accent-amber"><div class="guide-card-title">2. Clipper 控制论 (NSDI '17)</div>
+<p>面向无状态预测模型的 <strong>AIMD 自适应批上限</strong>、<strong>Delayed Batching</strong> 时间窗、LRU 预测缓存、<strong>Anytime Prediction</strong> 慢节点截断与多臂老虎机模型选择。</p>
+</div>
+<div class="guide-card accent-green"><div class="guide-card-title">3. Orca 架构革命 (OSDI '22)</div>
+<p>将调度下沉至单步迭代（<strong>Iteration-Level Scheduling</strong>），配合 <strong>Selective Batching</strong>（展平 $[\sum L_i, d]$ 共享 GEMM + <code>Split/Merge</code> 隔离 Attention），实现最高 <strong>36.9×</strong> 吞吐跃升。</p>
+</div>
+<div class="guide-card accent-red"><div class="guide-card-title">4. Milestone 1 实战落地</div>
+<p>直接驱动 <code>CS349D-MiniEngine</code> Milestone 1：在 <code>engine.py</code> 实现 <code>batched_decode</code> 右填充掩码，在 <code>scheduler.py</code> 改写 <code>_step_batched()</code> 实现连续批处理。</p>
+</div></div>
+<hr>
+<h2 id="step-1-context-amp-learning-mapl05-在全栈系统中的核心位置"><span class="step-badge">Step 1</span> Context &amp; Learning Map：L05 在全栈系统中的核心位置</h2>
+<p>在 Stanford CS349D 的 <strong>模块 I（L01–L06）</strong> 演进主线中，Lecture 02 解决了“单请求多卡如何切分（TP / PP / SP）”，Lecture 03 解决了“变长 KV Cache 物理显存如何零碎片管理（PagedAttention / RadixAttention）”，而 <strong>Lecture 05（Batching）</strong> 回答的是推理引擎最核心的<strong>时间维度调度问题</strong>：</p>
+<blockquote>
+<p><strong>在GPU算力与HBM带宽极度失衡、用户请求到达时间与输出长度高度随机的条件下，运行时调度器应当如何组织计算批次，才能同时最大化硬件吞吐并死守延迟 SLO？</strong></p>
+</blockquote>
+<p>本讲的两篇必读论文构成了一条严密的因果演进链：</p>
+<ul>
+<li><strong>Clipper（NSDI 2017）</strong> 确立了“<strong>SLO 约束下的闭环自适应批处理</strong>”范式，但它的控制律建立在“单步无状态前向传播”前提上；</li>
+<li><strong>Orca（OSDI 2022）</strong> 揭示了该前提在自回归 Transformer 上的彻底崩塌，通过“<strong>迭代级调度 + 选择性批处理</strong>”奠定了现代一切 LLM 引擎（vLLM、SGLang、TensorRT-LLM、MiniEngine）的调度骨架；</li>
+<li><strong>向后衔接</strong>：Orca 遗留的“混合完整 Prefill 造成 Decode 停顿”问题直接引出 <strong>Lecture 06（Sarathi-Serve Chunked Prefill 与 DistServe / Dynamo PD 物理分离）</strong>，而它的工程最小闭环就是你将亲手实现的 <strong>Milestone 1（<code>milestone1-batching/</code>）</strong>。</li>
+</ul>
+<hr>
+<h2 id="step-2-硬件级数学推导roofline-拐点-b-approx-280text300-与静态批处理气泡"><span class="step-badge">Step 2</span> 硬件级数学推导：Roofline 拐点 $B^* \approx 280\text{–}300$ 与静态批处理气泡</h2>
+<h3 id="21-为什么-decoder-only-linear-层在-b-approx-280text300-前近似线性扩展">2.1 为什么 Decoder-Only Linear 层在 $B^* \approx 280\text{–}300$ 前近似线性扩展？</h3>
+<p>以 <strong>NVIDIA H100 SXM</strong>（BF16 Tensor Core 峰值算力 $F_{\text{peak}} = 989\text{ TFLOPS}$，HBM3 带宽 $B_{\text{HBM}} = 3.35\text{ TB/s}$）运行一个参数量为 $P$、采用 BF16（$b_w = 2\text{ Bytes/param}$）存储权重的稠密 Decoder-Only Transformer（如 Llama / Qwen3 系列）为例。</p>
+<p>在 <strong>Decode 阶段</strong>，每条活跃请求每步仅输入 $1$ 个新生成的 token，当批大小为 $B$ 时，该步送入所有线性层（<code>QKV</code> 投影、<code>O</code> 投影以及 <code>MLP</code> 的 <code>gate/up/down</code> 投影）的输入矩阵形状等效为 $[B,\; d_{\text{model}}]$：</p>
+<ol>
+<li>
+<p><strong>线性层总浮点计算量（FLOPs）</strong>：
+每个权重矩阵 $W \in \mathbb{R}^{d_{\text{in}} \times d_{\text{out}}}$ 对 $B$ 个 token 执行一次矩阵乘 $X W$，产生 $2 \cdot B \cdot d_{\text{in}} d_{\text{out}}$ 次浮点运算（乘加各算 1 FLOP）。对全模型线性参数量 $P_{\text{lin}} \approx P$ 求和：</p>
+<p>\[\text{FLOPs}_{\text{linear}}(B) \approx 2 \cdot P \cdot B\]</p>
+</li>
+<li>
+<p><strong>线性层总 HBM 访存量（Bytes）</strong>：
+无论批大小 $B$ 是 $1$ 还是 $256$，只要批内激活矩阵远小于权重矩阵，权重只需从 HBM <strong>读取一次</strong>即可在片上 SRAM/寄存器中与整个 $B$ 行输入复用，访存量几乎恒定为：</p>
+<p>\[\text{Bytes}_{\text{weight}} = 2 \cdot P\text{ Bytes}\]</p>
+<p>（激活读写量 $O(B \cdot n_{\text{layers}} \cdot d_{\text{model}})$ 相对权重 $O(P)$ 低 2–3 个数量级，通常可忽略。）</p>
+</li>
+<li>
+<p><strong>线性层算术强度与步时 Roofline 公式</strong>：
+将两者相除，线性层的算术强度（Arithmetic Intensity）恰好等于批大小 $B$：</p>
+<p>\[I_{\text{linear}}(B) = \frac{\text{FLOPs}_{\text{linear}}(B)}{\text{Bytes}_{\text{weight}}} \approx \frac{2 P B}{2 P} = B\text{ FLOPs/Byte}\]</p>
+<p>对照 H100 SXM 的硬件屋顶线拐点（Ridge Point）：</p>
+<p>\[B^* = I_{\text{ridge}}^{\text{H100}} = \frac{F_{\text{peak}}}{B_{\text{HBM}}} = \frac{989 \times 10^{12}\text{ FLOPs/s}}{3.35 \times 10^{12}\text{ Bytes/s}} \approx \mathbf{295.2}\text{ FLOPs/Byte} \in [280, 300]\]</p>
+<p>根据 Roofline 模型，线性层的单步执行时间满足：</p>
+<p>\[T_{\text{linear}}(B) \approx \max\!\left(\frac{2P}{B_{\text{HBM}}},\; \frac{2PB}{F_{\text{peak}}}\right)\]</p>
+<ul>
+<li><strong>当 $1 \le B < B^*$（访存带宽受限区）</strong>：分母 $\frac{2P}{B_{\text{HBM}}}$ 为<strong>与 $B$ 无关的常数</strong>！将 $B$ 从 $1$ 扩大到 $128$ 时，线性层耗时几乎不变，而每步产出的 token 数扩大了 $128\times$，因此系统解码吞吐 $\Theta(B) = \frac{B}{T_{\text{linear}}(B)}$ <strong>随着 $B$ 近似线性增长</strong>；</li>
+<li><strong>当 $B \ge B^* \approx 295$（计算受限区）</strong>：$T_{\text{linear}}(B)$ 转为随 $B$ 线性增长，吞吐 $\Theta(B) \to \frac{F_{\text{peak}}}{2P}$ 彻底饱和，继续盲目扩大 $B$ 只会拉长单步延迟 TPOT 而不再带来算力收益。</li>
+</ul>
+</li>
+</ol>
+<div class="formula-card"><div class="box-label">高阶修正 · 长上下文下 Attention KV Cache 访存如何拉低实际拐点</div>
+<p>上述推导仅针对线性层；若计入 Attention 阶段每条请求需从 HBM 读取平均长度为 $\bar{L}$ 的历史 KV Cache（单 token 全层 KV 字节数为 $s_{\text{kv}} = 2 \cdot n_{\text{layers}} \cdot n_{\text{kv\_heads}} \cdot d_{\text{head}} \cdot b_{\text{elem}}$），则整步前向的联合算术强度变为：</p>
+<p>\[I_{\text{step}}(B, \bar{L}) \approx \frac{2 P B + 4 n_{\text{layers}} H_q d_h B \bar{L}}{2 P + B \cdot \bar{L} \cdot s_{\text{kv}}}\]</p>
+<p>由于不同请求的 KV Cache <strong>互不共享</strong>，KV 读取量 $B \cdot \bar{L} \cdot s_{\text{kv}}$ 随 $B$ 线性膨胀（而 Attention 算术强度在 GQA 分组数 $g = H_q / H_{kv}$ 下有硬上限 $\approx 2 g\text{ FLOPs/Byte} \ll 295$）。当上下文长度与并发大到 $B \cdot \bar{L} \cdot s_{\text{kv}} \gtrsim 2P$ 时，GPU 带宽重新被 Attention KV 访存主导，线性层不再是唯一瓶颈。这正是为什么 <strong>Orca 必须将线性层（可跨请求共享权重复用）与 Attention（跨请求不可复用）解耦拆开执行</strong> 的硬件根源！</p>
+</div>
+<h3 id="22-静态请求批处理naive-request-batching的气泡浪费率推导">2.2 静态请求批处理（Naive Request Batching）的气泡浪费率推导</h3>
+<p>在传统请求级静态批处理中，调度器一次接纳 $B$ 条请求并锁定槽位直到<strong>整批全部结束</strong>。设第 $i$ 条请求的输出序列长度为 $L_i$，则该批必须持续运行 $L_{\max} = \max_{1 \le i \le B} L_i$ 步，消耗的总槽位-步数为 $B \cdot L_{\max}$，而实际产出的有效 token 总量为 $\sum_{i=1}^{B} L_i$，因此单批气泡浪费率为：</p>
+<p>\[\text{Waste}_{\text{static}}(B) = 1 - \frac{\sum_{i=1}^{B} L_i}{B \cdot \max_{1 \le i \le B} L_i}, \qquad \mathbb{E}\!\left[\text{Waste}_{\text{static}}(B)\right] \approx 1 - \frac{\mathbb{E}[L]}{\mathbb{E}[\max_{1 \le i \le B} L_i]}\]</p>
+<p>我们可以定量考察两种典型分布下的严重程度：</p>
+<ol>
+<li>
+<p><strong>均匀分布 $L_i \stackrel{\text{i.i.d.}}{\sim} \text{Uniform}[1, L_{\text{cap}}]$</strong>：
+此时 $\mathbb{E}[L] = \frac{L_{\text{cap}} + 1}{2} \approx \frac{1}{2}L_{\text{cap}}$，而最大顺序统计量的期望为 $\mathbb{E}[\max_i L_i] \approx \frac{B}{B+1} L_{\text{cap}}$，代入得：</p>
+<p>\[\mathbb{E}\!\left[\text{Waste}_{\text{static}}(B)\right] \approx 1 - \frac{B + 1}{2B} \xrightarrow{B \to \infty} \mathbf{50\%}\]</p>
+<p>即使在没有任何极端长尾的最均匀场景下，大并发静态批处理也天然白白浪费掉 <strong>接近一半</strong> 的显存带宽与计算槽位。</p>
+</li>
+<li>
+<p><strong>生产真实重尾 / 双峰分布</strong>：
+线上对话与代码生成往往混杂大量 30–80 token 的简短问答与少量 1024+ token 的长篇生成。只要一个 $B=16$ 或 $B=32$ 的批次中混入 <strong>1 条</strong> 长输出请求，整批的 $\max_i L_i$ 就会被瞬间拉高到长尾端，导致 $\mathbb{E}[L] / \mathbb{E}[\max L_i]$ 跌破 $0.15\text{–}0.25$，即 <strong>75%–85% 的计算槽位在执行无效填充空转</strong>！</p>
+</li>
+</ol>
+<hr>
+<h2 id="step-3-图解对比static-request-batching-vs-orca-iteration-level-selective-batching"><span class="step-badge">Step 3</span> 图解对比：Static Request Batching vs Orca Iteration-Level Selective Batching</h2>
+<p>下面的时间线与算子数据流图直观对比了静态请求批处理与 Orca 的迭代级选择性批处理。假设系统最大并发槽位为 $3$，初始队列有 $R_1$（需生成 2 tokens）、$R_2$（需生成 5 tokens）、$R_3$（需生成 3 tokens），且在 $t=2$ 时刻有新请求 $R_4$（Prompt 含 4 tokens，需生成 2 tokens）到达。</p>
+<pre><code class="hljs language-text">================================================================================
+(A) Static Request-Level Batching (如 Triton + FasterTransformer)
+================================================================================
+Slot \ Iter │  t=1   │  t=2   │  t=3   │  t=4   │  t=5   │  t=6   │  t=7   │
+────────────┼────────┼────────┼────────┼────────┼────────┼────────┼────────┤
+Slot 0      │  R1_1  │ R1_EOS │ [BUBBLE│ [BUBBLE│ [BUBBLE│ R4_P.. │  R4_1  │
+Slot 1      │  R2_1  │  R2_2  │  R2_3  │  R2_4  │ R2_EOS │  idle  │  idle  │
+Slot 2      │  R3_1  │  R3_2  │ R3_EOS │ [BUBBLE│ [BUBBLE│  idle  │  idle  │
+────────────┴────────┴────────┴────────┴────────┴────────┴────────┴────────┘
+  痛点 1 (Early-Finish Bubble): R1(t=2)、R3(t=3) 结束后槽位被 [BUBBLE] 锁死到 t=5
+  痛点 2 (Late-Join HoL Blocking): R4 在 t=2 到达，被迫干等至 t=6 才开始 Prefill!
+
+================================================================================
+(B) Orca Iteration-Level + Selective Batching
+================================================================================
+Slot \ Iter │  t=1   │  t=2   │  t=3 (R4 立即插入!) │  t=4   │  t=5   │
+────────────┼────────┼────────┼──────────────────────┼────────┼────────┤
+Slot 0      │  R1_1  │ R1_EOS │ R4_P(4tok) -&gt; R4_1   │ R4_EOS │  ...   │
+Slot 1      │  R2_1  │  R2_2  │        R2_3          │  R2_4  │ R2_EOS │
+Slot 2      │  R3_1  │  R3_2  │       R3_EOS         │  [新请求立即补位] │
+────────────┴────────┴────────┴──────────────────────┴────────┴────────┘
+
+  [放大看 t=3 单次迭代内部的 Selective Batching 张量流]:
+    输入拼接 (Flatten/Pack, 无任何 Padding!):
+      R4 (Prefill, 4 tokens) ──┐
+      R2 (Decode,  1 token)  ──┼──▶ X_flat: [4+1+1, d] = [6, d]
+      R3 (Decode,  1 token)  ──┘
+                                       │
+                                       ▼  (1) Token-Wise 共享大 GEMM
+                         [ LayerNorm + QKV Linear ] ──▶ Q,K,V: [6, d]
+                                       │
+                                       ▼  (2) Split 边界 (按 [4, 1, 1] 切分)
+               ┌───────────────────────┼───────────────────────┐
+               ▼                       ▼                       ▼
+       Attn(R4: 4×4 Causal)    Attn(R2: 1×L2 KV)       Attn(R3: 1×L3 KV)
+       写入 R4 4-tok KV        追加并读取 R2 KV         追加并读取 R3 KV
+               │                       │                       │
+               └───────────────────────┼───────────────────────┘
+                                       ▼  (3) Merge 边界
+                               [6, d] 紧凑输出张量
+                                       │
+                                       ▼  (4) Token-Wise 共享大 GEMM
+                     [ Out Linear + LayerNorm + MLP ] ──▶ [6, d]
+</code></pre>
+<div class="callout"><p><strong>工程洞察 · Selective Batching 如何兼顾 Tensor Parallelism 与现代融合内核的演进</strong></p>
+<p>在 Orca 的分布式扩展中，展平张量 $[N_{\text{tok}}, d_{\text{model}}]$ 的维度结构天然兼容 Megatron-LM 式<strong>张量并行（TP）</strong>：所有 Rank 对展平后的 token 维 $N_{\text{tok}}$ 同步执行相同的列切分与 <code>AllReduce</code>，仅在 <code>Split</code> 后的 Attention 阶段各自按已切分的注意力头处理所属请求的 KV Cache。需要指出的是，Orca 原论文中 <code>Split</code> 与 <code>Merge</code> 隐含着物理切片拷贝与逐请求启动 Attention kernel 的开销；在并发 $B = 256$ 时会产生明显的 CPU kernel launch 瓶颈。现代引擎（如 <code>FlashAttention varlen</code> 与 <code>FlashInfer</code>，见 Lecture 10）通过传入累积偏移数组 <code>cu_seqlens</code> 与分页表 <code>block_table</code>，直接在单一融合 CUDA kernel 内部完成变长注意力计算，彻底消除了物理 <code>Split</code> / <code>Merge</code> 张量拷贝。</p>
+</div>
+<hr>
+<h2 id="step-4-clipper-aimd-控制动力学-vs-llm-排队稳定性"><span class="step-badge">Step 4</span> Clipper AIMD 控制动力学 vs LLM 排队稳定性</h2>
+<h3 id="41-clipper-aimd-锯齿收敛与-delayed-batching">4.1 Clipper AIMD 锯齿收敛与 Delayed Batching</h3>
+<p>Clipper 在面对固定输入形状的前馈网络（CNN / MLP / 集成树）时，执行耗时满足极稳定的仿射线性模型：$T_{\text{exec}}(b) \approx \alpha b + \beta$。在给定 SLO 预算 $T_{\text{SLO}}$ 与安全裕量 $T_{\text{margin}}$ 后，理论最优安全批上限为：</p>
+<p>\[b^* = \left\lfloor \frac{T_{\text{SLO}} - T_{\text{margin}} - \beta}{\alpha} \right\rfloor\]</p>
+<p>AIMD 控制器无需事先知道硬件参数 $(\alpha, \beta)$，其状态轨迹呈经典<strong>锯齿形稳态振荡（Sawtooth Limit Cycle）</strong>：</p>
+<ol>
+<li>当 $b_{\max} < b^*$ 时，每次迭代平稳加 1（$b_{\max} \leftarrow b_{\max} + 1$），以线性斜率攀升逼近 $b^*$；</li>
+<li>当越过 $b^*$ 或遭遇瞬时 OS/GC 延迟抖动使测量延迟超过 $T_{\text{SLO}} - T_{\text{margin}}$ 时，立即乘性减（如 $b_{\max} \leftarrow \lfloor 0.9 \, b_{\max} \rfloor$），在一个控制周期内把队列拉回低延迟安全域；</li>
+<li>当到达率不足以立刻填满 $b_{\max}$ 时，<strong>Delayed Batching</strong> 根据最老请求的到达时间计算剩余松弛窗口 $T_{\text{slack}} = T_{\text{SLO}} - T_{\text{exec}}(b) - \Delta_{\text{net}}$，仅在该极短窗口内等待后续请求汇聚，从而在低负载下防止凑批饥饿超时。</li>
+</ol>
+<h3 id="42-为什么-llm-推理排队稳定性会击垮-clipper-aimd">4.2 为什么 LLM 推理排队稳定性会击垮 Clipper AIMD？</h3>
+<p>将系统建模为排队系统（到达率 $\lambda$ req/s，集群总有效服务率 $\mu$ req/s），任何在线推理系统维持稳态的必要条件是：</p>
+<p>\[\rho = \frac{\lambda}{\mu} < 1, \qquad N_{\text{active}} = \lambda \cdot \mathbb{E}[T_{\text{req}}] \quad (\text{Little's Law})\]</p>
+<p>进一步考察 $M/G/1$ 队列的 <strong>Pollaczek-Khinchine 期望排队等待时间公式</strong>：</p>
+<p>\[\mathbb{E}[W_q] = \frac{\lambda \cdot \mathbb{E}[S^2]}{2(1 - \rho)} = \frac{\rho}{1 - \rho} \cdot \frac{1 + C_S^2}{2} \cdot \mathbb{E}[S], \qquad C_S^2 = \frac{\text{Var}(S)}{(\mathbb{E}[S])^2}\]</p>
+<p>其中 $S$ 为单次服务/批次调度占用时间，$C_S^2$ 为服务时间的平方变异系数。这一公式揭示了在 LLM 推理中直接套用 Clipper 式的静态/AIMD 请求级批处理的两大崩溃机理：</p>
+<ol>
+<li>
+<p><strong>非平稳执行耗时引发 AIMD 振荡坍塌</strong>：
+在有状态 LLM 中，单步耗时不再只取决于批大小 $b$，而是取决于批内所有请求的历史 KV 总长度与是否包含 Prefill：</p>
+<p>\[T_{\text{iter}}\!\left(b, \{L_i\}, \mathcal{P}\right) \approx \beta + \alpha_{\text{lin}} \sum_{i \in \mathcal{P}} L_{\text{in},i} + \alpha_{\text{kv}} \sum_{i=1}^{b} L_{\text{ctx},i}\]</p>
+<p>即使在固定的批大小 $b$ 下，随着 Decode 推进，$\sum L_{\text{ctx},i}$ 不断攀升，或者某一步新插进来一条长 Prefill（$\sum L_{\text{in},i}$ 骤增），都会使 $T_{\text{iter}}$ 突然超时，触发 AIMD 误判硬件过载并大幅乘性削减 $b_{\max}$；而削减 $b_{\max}$ 又立刻导致 GPU 跌回访存受限低吞吐区，造成服务率 $\mu$ 暴跌。</p>
+</li>
+<li>
+<p><strong>重尾方差 $C_S^2 \gg 1$ 放大 $M/G/1$ 排队雪崩</strong>：
+在请求级批处理下，整批服务时间 $S \propto \max_{1 \le i \le b} L_i$ 不仅均值被拉大（降低了有效服务率 $\mu$，把 $\rho = \lambda / \mu$ 推向 $1$），而且极端长序列制造了巨大的服务时间方差 $C_S^2$。当到达率 $\lambda$ 稍有波动逼近系统极限时，Pollaczek-Khinchine 分母 $(1 - \rho) \to 0$ 与分子 $(1 + C_S^2)$ 叠加，导致 TTFT 排队延迟呈指数级爆炸。而 <strong>Orca 迭代级连续批处理</strong>通过消除无效占位显著提升了真实 $\mu$（压低 $\rho$），并把单次调度粒度解耦为均匀的 token 步，大幅压低了长短请求间的队头阻塞。</p>
+</li>
+</ol>
+<hr>
+<h2 id="step-5-课程实战衔接cs349d-miniengine-milestone-1-源码剖析"><span class="step-badge">Step 5</span> 课程实战衔接：<code>CS349D-MiniEngine</code> Milestone 1 源码剖析</h2>
+<p>在 <code>upstream/miniengine/</code> 中，<strong>Milestone 1 (<code>milestone1-batching/</code>)</strong> 直接要求你将极简串行调度器改造成 Orca 风格连续批处理引擎，修改集中在三个核心文件：</p>
+<h3 id="51-part-aenginepy-与-modelpy-的-right-padded-batcheddecode">5.1 Part A：<code>engine.py</code> 与 <code>model.py</code> 的 Right-Padded <code>batched_decode</code></h3>
+<p>Milestone 1 暂未引入 <code>KVMemoryPool</code>（Milestone 2 才加入），各请求仍持有 PyTorch 默认分配器管理的独立连续 <code>kv_cache</code>（形状为 <code>(1, num_kv_heads, cache_len, head_dim)</code>）。当一批请求（如 <code>cache_lens = [100, 200, 150]</code>）同时执行一步 Decode 时，<code>engine.py</code> 的 <code>batched_decode(requests)</code> 采用如下精确张量对齐协议：</p>
+<pre><code class="hljs language-text">请求 0 (cl=100): [  Valid KV (0..99)  ][   PAD (100..199)   ][New Tok @ 200]
+请求 1 (cl=200): [           Valid KV (0..199)              ][New Tok @ 200]
+请求 2 (cl=150): [     Valid KV (0..149)    ][ PAD (150..199)][New Tok @ 200]
+                    ▲                            ▲                  ▲
+         合法历史 [0, cl)             mask = -inf [cl, 200)     新 Token @ 200
+</code></pre>
+<ol>
+<li><strong>输入与真实 RoPE 位置编码</strong>：
+<ul>
+<li>将各请求最新生成的 token 堆叠为 <code>input_ids</code>：<code>(B, 1)</code>；</li>
+<li>将各请求<strong>真实历史长度</strong>构造为 <code>position_ids = [[cl] for cl in cache_lens]</code>（如 <code>[[100], [200], [150]]</code>），<strong>绝不能填 <code>max_cache_len</code></strong>，因为旧缓存的 K 早已带上了正确位置编码，新 token 必须严格编码在自己的真实序号 <code>cl</code> 上。</li>
+</ul>
+</li>
+<li><strong>右填充与缝隙注意力掩码（Gap Attention Mask）</strong>：
+<ul>
+<li>用 <code>F.pad(k, (0, 0, 0, max_cache_len - cl))</code> 将每层 K/V 补齐到 <code>max_cache_len = 200</code> 并拼接成 <code>(B, num_kv_heads, 200, head_dim)</code>；</li>
+<li>注意进入 <code>Attention.forward</code> 后，新 token 的 K/V 会被 <code>torch.cat</code> 到末尾（总长变为 <code>max_cache_len + 1 = 201</code>），从而把无效填充区夹在中间 <code>[cl, max_cache_len)</code>！因此构造形状 <code>(B, 1, 1, max_cache_len + 1)</code> 的全零浮点掩码，并对每条请求将中间区间赋值：<pre><code class="hljs language-python">attention_mask[i, <span class="hljs-number">0</span>, <span class="hljs-number">0</span>, cl:max_cache_len] = <span class="hljs-built_in">float</span>(<span class="hljs-string">&quot;-inf&quot;</span>)
+</code></pre>
+</li>
+<li>在 <code>miniengine/model.py</code> 中将 <code>attention_mask</code> 从 <code>CausalLM</code> 一路透传至 <code>Attention.forward</code>，当 <code>attention_mask is not None</code> 时调用 <code>F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)</code>（取代原来的 <code>is_causal=True</code>）。</li>
+</ul>
+</li>
+<li><strong>剔除中间填充还原 KV</strong>：
+<ul>
+<li>前向返回的 <code>new_kv_caches</code> 中间仍夹着无效填充区，必须对每条请求提取有效前缀与末尾新 token 重新拼接：<pre><code class="hljs language-python">k_new = torch.cat([k_full[:, :, :cl, :], k_full[:, :, -<span class="hljs-number">1</span>:, :]], dim=<span class="hljs-number">2</span>)
+v_new = torch.cat([v_full[:, :, :cl, :], v_full[:, :, -<span class="hljs-number">1</span>:, :]], dim=<span class="hljs-number">2</span>)
+</code></pre>
+</li>
+</ul>
+</li>
+</ol>
+<h3 id="52-part-bschedulerpy-的-stepbatched-迭代级调度闭环">5.2 Part B：<code>scheduler.py</code> 的 <code>_step_batched()</code> 迭代级调度闭环</h3>
+<p>重写 <code>Scheduler._step_batched()</code> 实现真正的 Orca 式连续批处理：</p>
+<ul>
+<li><strong>Phase 1（准入与逐条 Prefill）</strong>：只要 <code>len(self.running) + len(to_prefill) &lt; self.max_running</code>，立刻从 <code>waiting</code> 队列头部取出新请求，逐条执行 <code>self.engine.prefill(req)</code> 产出第 1 个 token；若首 token 尚未触发结束条件，<strong>在同一步内立刻追加到 <code>self.running</code></strong>；</li>
+<li><strong>Phase 2（联合 Batched Decode 与即时回收）</strong>：对全部 <code>self.running</code>（含 Phase 1 刚完成 Prefill 的新请求）统一调用一次 <code>self.engine.batched_decode(self.running)</code>，每条请求生成 1 个新 token；紧接着在遍历结束后立即将已完成请求移出 <code>self.running</code>，释放的槽位在下一轮 <code>step()</code> 即可立刻接纳新请求。</li>
+</ul>
+<details class="problem-details"><summary>Milestone 1 常见工程 Bug 排错清单（5 大高频陷阱）</summary><div class="details-body"><ol>
+<li><strong><code>position_ids</code> 误传 <code>max_cache_len</code></strong>：若所有请求共用 <code>max_cache_len</code> 作为位置 ID，短序列新生成的 token 会拿到跳跃的 RoPE 旋转角度（例如实际第 100 位却按第 200 位旋转），导致语义立刻崩坏、<code>bench_accuracy.py</code>（MMLU/GSM8K）大幅掉点。</li>
+<li><strong><code>attention_mask</code> 长度或切片越界</strong>：拼接新 token 后的总 KV 长度为 <code>max_cache_len + 1</code>。若忘记 <code>+ 1</code>，<code>scaled_dot_product_attention</code> 会报错维度不匹配；若误把 <code>cl:</code> 全段（包含下标 <code>max_cache_len</code> 的新 token 自己）都置为 <code>-inf</code>，或者全行全为 <code>-inf</code>，Softmax 会产生 <code>NaN</code>。</li>
+<li><strong>前向后未剔除中间 Padding</strong>：若直接把 <code>k_full</code> 存回 <code>req.kv_cache</code>，下一次迭代该请求的 <code>cache_lens[i]</code> 会虚增为 <code>max_cache_len + 1</code>，导致每步位置错乱且垃圾数据永久混入后续历史。</li>
+<li><strong>首 token 即停止符的边界漏判</strong>：在 Phase 1 刚做完 <code>prefill(req)</code> 后，如果生成的第一个 token 就是停止符或 <code>max_new_tokens == 1</code>，必须当场调用 <code>_finish_request()</code> 而<strong>不能</strong>塞入 Phase 2 的 <code>self.running</code> 再多解码 1 步。</li>
+<li><strong>与完整 Orca 的差异认知</strong>：Milestone 1 的 <code>batched_decode</code> 在 <code>Qwen/Qwen3-4B-Instruct-2507</code> 上并发 16 时即可取得 <strong>5–7×</strong> 吞吐提升，但仍存在两个刻意保留的局限——（a）每步 <code>F.pad</code> + <code>torch.cat</code> 产生大量显存复制与碎片，将在 <strong>Milestone 2</strong> 用 <code>KVMemoryPool</code> 消除；（b）Phase 1 的 <code>prefill</code> 仍是逐条同步执行，当长 Prompt 进入时仍会阻塞 Phase 2 的 Decode 批次，将在 <strong>Milestone 3</strong> 用 <code>Chunked Prefill</code> 解决。</li>
+</ol>
+</div></details>
+<div class="callout"><p><strong>系统演进全景对照 · 从 Clipper 到 Orca 再到现代推理栈</strong></p>
+<ul>
+<li><strong>Clipper</strong> 教会系统界：<strong>不要静态硬编码 batch size</strong>，应当围绕延迟 SLO 构造反馈控制环路（AIMD + Delayed Batching），并用缓存与 Anytime 截断保护长尾；</li>
+<li><strong>Orca</strong> 教会 LLM 引擎界：<strong>不要把自回归请求绑死在请求级生命周期里</strong>，应当把调度粒度拆到单步迭代（Continuous Batching），并顺应算子依赖做 Selective Batching；</li>
+<li>当你在 Milestone 1 观察到 <code>Phase 1</code> 长 Prefill 阻塞 <code>Phase 2</code> Decode 的现象时，就已经站在了 <strong>Lecture 06（Sarathi-Serve 与 DistServe/Dynamo PD 分离）</strong> 的大门口。</li>
+</ul>
+</div>
+<hr>
+<h2 id="step-6-深度定量与系统设计自测题"><span class="step-badge">Step 6</span> 深度定量与系统设计自测题</h2>
+<details class="problem-details"><summary>自测题 1：H100 上 Decode Linear 层 Ridge Point 推导与 KV Cache 退化临界点分析</summary><div class="details-body"><p><strong>题目</strong>：在 <strong>NVIDIA H100 SXM</strong>（BF16 峰值算力 $F_{\text{peak}} = 989\text{ TFLOPS}$，HBM3 带宽 $B_{\text{HBM}} = 3.35\text{ TB/s}$）上部署 <strong>Llama-3 70B</strong>（总参数 $P = 70 \times 10^9$，层数 $n_{\text{layers}} = 80$，GQA KV 头数 $n_{\text{kv\_heads}} = 8$，查询头数 $H_q = 64$，头维度 $d_{\text{head}} = 128$，BF16 存储 $b_{\text{elem}} = 2\text{ B}$）。忽略卡间通信开销，试求：</p>
+<ol>
+<li>纯看线性层权重访存与计算时，算术强度达到硬件拐点所需的临界批大小 $B^*$ 是多少？若某步批大小从 $B = 1$ 增至 $B = 128$，仅考虑线性层时的理论吞吐提升倍率是多少？</li>
+<li>计算该模型单 token 的全层 KV Cache 体积 $s_{\text{kv}}$；若所有请求处于平均历史长度 $\bar{L} = 4096$ 的 Decode 阶段，在批大小 $B = 256$ 时，每步迭代中<strong>KV Cache 读取总量</strong>与<strong>模型权重读取总量</strong>之比是多少？此时系统是受限于权重读取、KV 读取还是 Tensor Core 算力？</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li>
+<p><strong>线性层 Ridge Point 与吞吐倍率</strong>：
+H100 的硬件算术强度拐点为：</p>
+<p>\[B^* = I_{\text{ridge}} = \frac{989 \times 10^{12}}{3.35 \times 10^{12}} \approx \mathbf{295.2}\]</p>
+<p>因为 $B = 128 < B^* \approx 295.2$，在 $B \in [1, 128]$ 区间内线性层完全处于 HBM 带宽受限平直区，权重访存时间 $T_{\text{linear}} \approx \frac{2P}{B_{\text{HBM}}} = \frac{140\text{ GB}}{3.35\text{ TB/s}} \approx 41.8\text{ ms}$ 几乎保持不变，因此仅考虑线性层时理论吞吐提升倍率为 <strong>$128\times$</strong>（实际引擎会略低，因存在内核启动、激活读写与 Attention 耗时）。</p>
+</li>
+<li>
+<p><strong>长上下文 KV Cache 访存对比</strong>：
+单 token 的 KV 字节数为：</p>
+<p>\[s_{\text{kv}} = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680\text{ Bytes} = 320\text{ KiB/token}\]</p>
+<p>当 $B = 256$、$\bar{L} = 4096$ 时：</p>
+<ul>
+<li>权重读取量：$\text{Bytes}_{\text{weight}} = 2 \times 70 \times 10^9 = \mathbf{140\text{ GB}}$；</li>
+<li>KV Cache 读取量：$\text{Bytes}_{\text{KV}} = 256 \times 4096 \times 327{,}680\text{ B} \approx \mathbf{343.6\text{ GB}}$。</li>
+</ul>
+<p>两者之比为 $\frac{343.6}{140} \approx \mathbf{2.45 : 1}$！此时 KV Cache 带宽需求已是权重读取量的 <strong>2.45 倍</strong>。总步时中光显存读写就需 $(140 + 343.6) / 3350 \approx 144.4\text{ ms}$，而全步计算量仅 $2 \cdot 70\times 10^9 \cdot 256 + 4 \cdot 80 \cdot 64 \cdot 128 \cdot 256 \cdot 4096 \approx 38.6\text{ TFLOPs}$（在 989 TFLOPS 下仅需 $\approx 39.0\text{ ms}$）。因此，长上下文高并发下整步其实<strong>由 Attention KV Cache 显存带宽主导受限</strong>，而非算力受限！</p>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>自测题 2：静态批处理气泡浪费率与 $M/G/1$ 排队崩溃定量对比</summary><div class="details-body"><p><strong>题目</strong>：某在线对话服务以静态批大小 $B = 32$ 打包处理请求，已知用户输出长度 $L_i$ 独立同分布：90% 为短问答（$L = 50$ tokens），10% 为长代码生成（$L = 1000$ tokens）。假设每轮全批 Decode 步耗时恒定为 $T_{\text{step}} = 25\text{ ms}$，忽略 Prefill 耗时与批间切换间隙。试求：</p>
+<ol>
+<li>静态批处理下，单个批次的期望执行步数 $\mathbb{E}[\max_{1 \le i \le 32} L_i]$、期望槽位利用率 $\eta_{\text{static}}$ 与有效解码吞吐率 $\mu_{\text{static}}$（单位：tokens/s 及 requests/s）；</li>
+<li>若切换为 Orca 迭代级连续批处理（维持并发槽位数 $B = 32$ 且队满饱和），有效解码吞吐率 $\mu_{\text{orca}}$（tokens/s 及 requests/s）及其相对静态批处理的加速比是多少？</li>
+<li>若外部请求以泊松到达率 $\lambda = 3.0\text{ req/s}$ 涌入，分别检验静态批处理与 Orca 连续批处理的稳定性条件（$\rho = \lambda / \mu < 1$）会呈现何种截然不同的排队命运？</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li>
+<p><strong>静态批处理期望步数、利用率与吞吐</strong>：
+32 条请求全部为短问答的概率为 $p_{\text{all-short}} = 0.9^{32} \approx 0.03434$（约 3.43%），因此至少有 1 条长请求的概率为 $1 - 0.9^{32} \approx 0.96566$。
+单批期望执行步数：</p>
+<p>\[\mathbb{E}[\max L_i] = 50 \times 0.03434 + 1000 \times 0.96566 \approx 1.72 + 965.66 = \mathbf{967.38\text{ steps}}\]</p>
+<p>单条请求期望有效输出长度：</p>
+<p>\[\mathbb{E}[L] = 0.9 \times 50 + 0.1 \times 1000 = 45 + 100 = \mathbf{145\text{ tokens}}\]</p>
+<p>有效槽位利用率：</p>
+<p>\[\eta_{\text{static}} = \frac{145}{967.38} \approx \mathbf{14.99\%} \quad (\text{浪费率高达 } \mathbf{85.01\%}!)\]</p>
+<p>单批耗时为 $967.38 \times 0.025\text{ s} \approx 24.18\text{ s}$，产出 $32 \times 145 = 4640$ 个有效 token、完成 $32$ 条请求，故：</p>
+<p>\[\mu_{\text{static}}^{\text{tok}} = \frac{4640}{24.18} \approx \mathbf{191.9\text{ tok/s}}, \qquad \mu_{\text{static}}^{\text{req}} = \frac{32}{24.18} \approx \mathbf{1.323\text{ req/s}}\]</p>
+</li>
+<li>
+<p><strong>Orca 连续批处理吞吐与加速比</strong>：
+每轮 25 ms 推进 32 个<strong>全部有效</strong>的 token 槽位，因此：</p>
+<p>\[\mu_{\text{orca}}^{\text{tok}} = \frac{32}{0.025\text{ s}} = \mathbf{1280\text{ tok/s}}, \qquad \mu_{\text{orca}}^{\text{req}} = \frac{1280}{145} \approx \mathbf{8.828\text{ req/s}}\]</p>
+<p>加速比为 $\frac{1280}{191.9} = \frac{967.38}{145} \approx \mathbf{6.67\times}$！</p>
+</li>
+<li>
+<p><strong>稳定性条件检验（$\lambda = 3.0\text{ req/s}$）</strong>：</p>
+<ul>
+<li><strong>静态批处理</strong>：负载率 $\rho_{\text{static}} = \frac{3.0}{1.323} \approx \mathbf{2.27 > 1}$，严重违反稳态条件 $\lambda < \mu$！等待队列会无限增长直至系统超时崩盘（OOM 或全量 SLO 违约）。</li>
+<li><strong>Orca 连续批处理</strong>：负载率 $\rho_{\text{orca}} = \frac{3.0}{8.828} \approx \mathbf{0.340 < 1}$，队列保持在极低稳态深度，同时消除了晚到达队头阻塞，新请求在下一个 25 ms 步即可立即接纳开始运行。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>自测题 3：Orca Selective Batching 张量布局、Clipper AIMD 轨迹与 Milestone 1 开销测算</summary><div class="details-body"><p><strong>题目</strong>：某次迭代中，Orca 引擎同时运行 4 条请求：$R_1$ 为刚准入的 Prefill 请求（Prompt 长度 $L_{\text{in},1} = 512$），$R_2, R_3, R_4$ 为正在 Decode 的请求，当前各自历史 KV 长度分别为 $100, 200, 150$。模型隐藏维 $d_{\text{model}} = 3584$（对应 Qwen3-4B/8B 量级），KV 头数 $H_{kv} = 8$，头维 $d_h = 128$，共 $L = 36$ 层，BF16 精度。试回答：</p>
+<ol>
+<li>在 <strong>Orca Selective Batching</strong> 下，进入该轮 <code>QKV</code> 线性投影与 <code>MLP</code> 时的二维展平输入张量 $X_{\text{flat}}$ 形状是多少？<code>Split</code> 后四条请求分别执行 Attention 时的 $Q_i$ 与全历史 $K_i$ 形状（忽略层数和头维折叠细节，写出 <code>[seq_q, seq_kv]</code> 逻辑维度）各是多少？</li>
+<li>若仅考虑其中的 3 条 Decode 请求 $[R_2, R_3, R_4]$ 在 <strong>MiniEngine Milestone 1 (<code>batched_decode</code>)</strong> 中运行：构造的 <code>position_ids</code> 具体数值是什么？<code>attention_mask</code> 的张量形状与每行被置为 <code>-inf</code> 的索引区间分别是什么？由于右填充到最大长度 $200$，本次 Decode 相比无填充浪费了多少个历史 token 槽位的 KV 填充与注意力读取（按占比估算）？</li>
+<li>假定把 Clipper 的 AIMD 控制器（$\delta = 1,\; \gamma = 0.5,\; T_{\text{SLO}} - T_{\text{margin}} = 35\text{ ms}$）强行套用到某个单层线性耗时模型 $T(b) = 15 + 0.5 b\text{ ms}$ 上，当前处于稳定态。当突发 1 条 Prefill 导致单步骤增至 $120\text{ ms}$ 时，AIMD 会把 $b_{\max}$ 瞬间削减多少？这说明了什么控制论缺陷？</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li><strong>Orca Selective Batching 张量维度</strong>：
+<ul>
+<li>展平总 token 数为 $N_{\text{tok}} = 512 + 1 + 1 + 1 = \mathbf{515}$，因此进入共享 <code>QKV</code> / <code>MLP</code> 的展平张量形状为 <strong><code>[515, 3584]</code></strong>；</li>
+<li>经 <code>Split</code> 切分后，各请求独立执行 Attention 的逻辑形状为：
+<ul>
+<li>$R_1$（Prefill）：$Q_1$ 为 <code>[512]</code>，$K_1$ 为 <code>[512]</code>（512×512 因果自注意力）；</li>
+<li>$R_2$（Decode）：$Q_2$ 为 <code>[1]</code>，$K_2$ 为 <code>[101]</code>（含新追加的第 101 个 token）；</li>
+<li>$R_3$（Decode）：$Q_3$ 为 <code>[1]</code>，$K_3$ 为 <code>[201]</code>；</li>
+<li>$R_4$（Decode）：$Q_4$ 为 <code>[1]</code>，$K_4$ 为 <code>[151]</code>。</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>MiniEngine Milestone 1 (<code>batched_decode</code>) 精确状态</strong>：
+<ul>
+<li><code>position_ids</code> 必须为每条请求的真实当前历史长度：<strong><code>[[100], [200], [150]]</code></strong>；</li>
+<li><code>attention_mask</code> 形状为 <strong><code>(3, 1, 1, 201)</code></strong>；
+<ul>
+<li>第 0 行（$R_2$）：索引 <code>[100:200]</code> 置为 <code>float(&quot;-inf&quot;)</code>，保留 <code>[0..99]</code> 与 <code>200</code>；</li>
+<li>第 1 行（$R_3$）：全 <code>0.0</code>（无填充区间 <code>[200:200]</code> 为空）；</li>
+<li>第 2 行（$R_4$）：索引 <code>[150:200]</code> 置为 <code>float(&quot;-inf&quot;)</code>，保留 <code>[0..149]</code> 与 <code>200</code>。</li>
+</ul>
+</li>
+<li>填充开销估算：实际有效历史长度为 $100 + 200 + 150 = 450$ tokens，填充后张量覆盖 $3 \times 200 = 600$ 个槽位，额外产生 $150$ 个无效填充槽位（占填充后 KV 读取与 <code>F.pad</code> 拷贝量的 <strong>$150 / 600 = 25\%$</strong>）。</li>
+</ul>
+</li>
+<li><strong>Clipper AIMD 遇混批 Prefill 的控制坍塌</strong>：
+在无 Prefill 扰动时，稳态最大批上限为 $b^* = (35 - 15)/0.5 = 40$。当某轮插入 1 条 Prefill 导致该轮实测耗时达到 $120\text{ ms} > 35\text{ ms}$ 时，AIMD 触发乘性减（$\gamma = 0.5$），瞬间将 $b_{\max}$ 从 $40$ 暴砍至 <strong>$20$</strong>（若连续两轮出现 Prefill 则暴跌至 $10 \to 5$），需要整整 $20$ 轮（加性增每次 $+1$）才能缓慢爬回。这定量印证了：面对包含异步 Prefill 与动态长度异质性的非平稳工作负载，基于单轮总延时的黑盒 AIMD 反馈环必然产生剧烈锯齿崩溃，必须由引擎内部的<strong>迭代级 Token 预算与阶段拆分（Chunked Prefill / PD Disaggregation）</strong>来治理。</li>
+</ol>
+</div></details>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../lec03-serving-engines/"><span class="pager-dir">← 上一章 (Lec 03)</span><span class="pager-title">L03 PagedAttention 与引擎</span></a>
+        <a class="pager-card next" href="../lec06-disaggregation/"><span class="pager-dir">下一章 (Lec 06) →</span><span class="pager-title">L06 PD 分离：DistServe/Dynamo</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#step-1-context-amp-learning-mapl05-在全栈系统中的核心位置">Step 1 Context &amp;amp; Learning Map：L05 在全栈系统中的核心位置</a></li><li class="toc-h2"><a href="#step-2-硬件级数学推导roofline-拐点-b-approx-280text300-与静态批处理气泡">Step 2 硬件级数学推导：Roofline 拐点 $B^* \approx 280\text{–}300$ 与静态批处理气泡</a></li><li class="toc-h3"><a href="#21-为什么-decoder-only-linear-层在-b-approx-280text300-前近似线性扩展">2.1 为什么 Decoder-Only Linear 层在 $B^* \approx 280\text{–}300$ 前近似线性扩展？</a></li><li class="toc-h3"><a href="#22-静态请求批处理naive-request-batching的气泡浪费率推导">2.2 静态请求批处理（Naive Request Batching）的气泡浪费率推导</a></li><li class="toc-h2"><a href="#step-3-图解对比static-request-batching-vs-orca-iteration-level-selective-batching">Step 3 图解对比：Static Request Batching vs Orca Iteration-Level Selective Batching</a></li><li class="toc-h2"><a href="#step-4-clipper-aimd-控制动力学-vs-llm-排队稳定性">Step 4 Clipper AIMD 控制动力学 vs LLM 排队稳定性</a></li><li class="toc-h3"><a href="#41-clipper-aimd-锯齿收敛与-delayed-batching">4.1 Clipper AIMD 锯齿收敛与 Delayed Batching</a></li><li class="toc-h3"><a href="#42-为什么-llm-推理排队稳定性会击垮-clipper-aimd">4.2 为什么 LLM 推理排队稳定性会击垮 Clipper AIMD？</a></li><li class="toc-h2"><a href="#step-5-课程实战衔接cs349d-miniengine-milestone-1-源码剖析">Step 5 课程实战衔接：CS349D-MiniEngine Milestone 1 源码剖析</a></li><li class="toc-h3"><a href="#51-part-aenginepy-与-modelpy-的-right-padded-batcheddecode">5.1 Part A：engine.py 与 model.py 的 Right-Padded batched_decode</a></li><li class="toc-h3"><a href="#52-part-bschedulerpy-的-stepbatched-迭代级调度闭环">5.2 Part B：scheduler.py 的 _step_batched() 迭代级调度闭环</a></li><li class="toc-h2"><a href="#step-6-深度定量与系统设计自测题">Step 6 深度定量与系统设计自测题</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

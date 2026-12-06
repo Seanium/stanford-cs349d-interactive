@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lecture 06：Prefill-Decode 分离——DistServe、Splitwise 与 Dynamo · 交互精学版 · Stanford CS349D</title>
+  <meta name="description" content="TTFT/TPOT 解耦、Sarathi Chunked Prefill 对照与 NVIDIA NIXL 跨节点传输" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../lec06-disaggregation/" class="">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link active" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Lec 06 · 交互精学版 · Stanford CS349D</div>
+        <h1 class="chapter-title">Lecture 06：Prefill-Decode 分离——DistServe、Splitwise 与 Dynamo</h1>
+        <p class="chapter-subtitle">TTFT/TPOT 解耦、Sarathi Chunked Prefill 对照与 NVIDIA NIXL 跨节点传输</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../../lec06-disaggregation/">切换至完整精译版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>本精学版带你从硬件 Roofline 第一性原理出发，彻底打通 Lecture 6 最核心的工程辩论：<strong>同置分块混合批处理（Colocated Chunked Prefill：Sarathi-Serve / vLLM V1）</strong> 与 <strong>物理分离架构（PD Disaggregation：DistServe / Splitwise / NVIDIA Dynamo）</strong> 究竟谁更快、什么时候交叉、如何用数学不等式精准界定架构拐点。</p>
+<div class="guide-hero-grid"><div class="guide-card accent-blue"><div class="guide-card-title">L5 → L6 系统栈承接</div>
+<p>Lecture 5 用 <strong>Orca 迭代级连续批处理</strong> 消除了静态批的尾部空洞，却把 Compute-Bound 的 Prefill 与 Memory-Bound 的 Decode 关进了同一个调度循环。Lecture 6 正是解决这一“阶段冲突”的分水岭。</p>
+</div>
+<div class="guide-card accent-amber"><div class="guide-card-title">同置改良 · Sarathi-Serve</div>
+<p>用 <strong>Chunked Prefill + Token Budget ($\tau$)</strong> 让 Decode“搭便车”共用一次权重 HBM 读取并封顶单步延迟，代价是产生 $\frac{K-1}{2}\times$ 历史 KV 重读与统一并行拓扑耦合。</p>
+</div>
+<div class="guide-card accent-green"><div class="guide-card-title">分离破局 · DistServe & Splitwise</div>
+<p>物理拆分 P 池与 D 池：彻底消除跨阶段干扰、允许独立 <code>(TP, PP)</code> 与 <strong>H100/A100 异构池化</strong>，并借助<strong>逐层流水线传输</strong>把跨机 KV 搬运隐藏在计算之中。</p>
+</div>
+<div class="guide-card accent-red"><div class="guide-card-title">生产落地 · NVIDIA Dynamo & NIXL</div>
+<p>面对动态 $L_{\text{in}}/L_{\text{out}}$ 漂移与千卡故障域，以 <strong>SLA Planner + KV-Aware Router + NIXL 零拷贝单边 RDMA/NVLink 传输</strong> 替代静态配比与阻塞式 NCCL。</p>
+</div></div>
+<hr>
+<h2 id="step-1-硬件-roofline-根因与双阶段冲突全景"><span class="step-badge">Step 1</span> 硬件 Roofline 根因与双阶段冲突全景</h2>
+<p>要看透 Lecture 6 四篇论文的所有设计决策，必须先抓住一条硬件级定量主线——<strong>算力-带宽剪刀差（Roofline Ridge Point）</strong>。</p>
+<p>以 <strong>NVIDIA H100 SXM</strong>（BF16 Tensor Core 峰值算力 $F_{\text{peak}} = 989\text{ TFLOPS}$，HBM3 带宽 $B_{\text{HBM}} = 3.35\text{ TB/s}$）为例，其硬件算术强度拐点为：</p>
+<p>\[I_{\text{ridge}} = \frac{F_{\text{peak}}}{B_{\text{HBM}}} = \frac{989 \times 10^{12}\text{ FLOP/s}}{3.35 \times 10^{12}\text{ Bytes/s}} \approx 295\text{ FLOPs/Byte}\]</p>
+<p>对于参数量为 $P$、BF16（$2\text{ Bytes/param}$）存储权重的稠密 Transformer，一次前向迭代处理 $N_{\text{tok}}$ 个活跃 token 时，线性层总计算量约 $2 P N_{\text{tok}}$ FLOPs，权重访存量约 $2 P$ Bytes。忽略 KV Cache 访存时，线性层的算术强度恰好等于活跃 token 数：</p>
+<p>\[I_{\text{linear}} \approx \frac{2 P N_{\text{tok}}}{2 P} = N_{\text{tok}}\text{ FLOPs/Byte}\]</p>
+<pre><code class="hljs language-text">计算吞吐 (TFLOPS)
+  989 ┼───────────────────────────────●───────────  Compute-Bound 饱和平台
+      │                             ╱ │ (Prefill: N_tok &gt;= 512)
+      │                           ╱   │
+      │                         ╱     │
+      │                       ╱       │  斜率 = B_HBM = 3.35 TB/s
+      │                     ╱         │
+      │     ● B_d=32      ╱           │  Memory-Bandwidth-Bound 爬坡区
+      │   ● B_d=1       ╱             │  (Decode: I_linear ≈ B_d &lt;&lt; 295)
+    0 └───┴───────────┴───────────────┴──────────► 算术强度 I (FLOPs/Byte)
+          1          32             295 (I_ridge)
+</code></pre>
+<p>这直接解释了为什么同一份模型权重在推理周期的两个阶段拥有完全对立的系统诉求：</p>
+<ul>
+<li><strong>Prefill（追求低 TTFT）</strong>：单条长度 $L_{\text{in}} \ge 512$ 的 Prompt 即可跨过 $I_{\text{ridge}} = 295$，算力打满。此时应选取<strong>刚好满足 TTFT SLO 的最小张量并行度 $\text{TP}_P$</strong>，把其余卡留给 <strong>DP/PP</strong> 扩大吞吐。</li>
+<li><strong>Decode（追求低 TPOT 与高并发）</strong>：单步每条请求仅贡献 $1$ 个 token，即使并发 $B_d = 32$ 也远低于拐点。因此 Decode 需要<strong>大批量 $B_d$ + 充裕 KV 显存容量</strong>来摊薄权重读取；若 TPOT 极严苛则需较大 $\text{TP}_D$ 聚合多卡 HBM 带宽，若 TPOT 宽松则偏好高 $\text{DP}_D/\text{PP}_D$ 规避跨卡 AllReduce 同步损耗。</li>
+</ul>
+<hr>
+<h2 id="step-2-交互实验室distserve-dynamo-节点配比与-kv-迁移测算"><span class="step-badge">Step 2</span> 交互实验室：DistServe / Dynamo 节点配比与 KV 迁移测算</h2>
+<p>在物理分离架构中，系统架构师面临的首要直觉问题是：<strong>给定目标业务的平均输入长度 $L_{\text{in}}$、输出长度 $L_{\text{out}}$ 与集群互联带宽 $B_{\text{link}}$，8 节点集群应该划分成几台 P 节点、几台 D 节点？跨池搬运一次 KV Cache 到底有多贵？</strong></p>
+<p>调整下方滑块，实时观察 <strong>Llama-3 70B（GQA 压缩后 $s_{\text{kv}} = 320\text{ KiB/token}$）</strong> 的单请求 KV 体积、非流水线传输耗时以及静态 P:D 节点配比的漂移规律：</p>
+<div data-widget="cs349d-pd-goodput"></div>
+<div class="callout"><p><strong>从交互实验得出的两条核心工程直觉</strong>：</p>
+<ol>
+<li><strong>输出越长（如 DeepSeek-R1 / CoT 推理，$L_{\text{out}} = 4096$），D 池占比越重，且迁移成本越易摊销</strong>：此时单请求生成上千步，一次性搬运 KV 的开销被分摊到数千个解码 token 上微乎其微，而独立大 batch D 池带来的带宽利用率红利极大。</li>
+<li><strong>带宽决定传输是否“必须流水线化”</strong>：在 $450\text{ GB/s}$ NVLink 下搬运 $4096$ tokens 的 70B KV 仅需约 $2.8\text{ ms}$；但在 $50\text{ GB/s}$ 单口 IB 下则需要 $25\text{ ms}$ 以上——若不做 <strong>Splitwise / NIXL 逐层异步流水线掩盖</strong>，这部分延迟将直接裸露叠加在 TTFT 上。</li>
+</ol>
+</div>
+<hr>
+<h2 id="step-3-核心架构辩论chunked-prefill同置vs-pd-分离"><span class="step-badge">Step 3</span> 核心架构辩论：Chunked Prefill（同置）vs PD 分离</h2>
+<p>这是 CS349D Lecture 6 研讨课最具含金量的系统级辩论：<strong>既然 Sarathi-Serve / vLLM V1 的 Chunked Prefill 已经在单引擎内靠“搭便车”消除了长 Prefill 引发的生成停顿，且不需要跨机搬运任何 KV Cache，我们为什么还要费尽周折引入 DistServe / Dynamo 的物理分离？</strong></p>
+<p>下面我们用<strong>硬件时序对比图</strong>与<strong>精确交叉边界数学推导</strong>来给出毫不含糊的定量回答。</p>
+<h3 id="31-硬件时序可视化三种范式的真实时间轴">3.1 硬件时序可视化：三种范式的真实时间轴</h3>
+<pre><code class="hljs language-text">(1) 传统同置连续批处理 (Orca / 早期 vLLM):
+    GPU 0..7: [ Decode B_d ][====== 完整长 Prefill (300ms) ======][ Decode B_d ]
+                            |&lt;------- TPOT 严重停顿违约! -------&gt;|
+
+(2) 同置 Chunked Prefill (Sarathi-Serve, Token Budget = τ):
+    GPU 0..7: [D + Chunk1][D + Chunk2][D + Chunk3][D + Chunk4] ...
+               └─ 每步严格 &lt;= T_iter(τ), 但每次重读前 k-1 块 KV, 且共用同一 (TP,PP)
+
+(3) 物理 PD 分离 + 逐层异步流水线 (DistServe / Splitwise / Dynamo NIXL):
+    P-Pool (TP=2, H100):  [ L1 ][ L2 ][ L3 ] ... [ L_n ]  (无任何 Decode 干扰)
+                            │     │     │           │
+        NIXL 异步推送 KV ───┴──►──┴──►──┴──► ... ───┴──► (前 n-1 层与计算 100% 重叠!)
+                            ▼     ▼     ▼           ▼
+    D-Pool (TP=4, 大Batch): [============= 高并发持续 Decode 循环 =============]
+</code></pre>
+<h3 id="32-定量边界推导一chunked-prefill-的坍塌阈值token-budget-与-kv-重读">3.2 定量边界推导一：Chunked Prefill 的坍塌阈值（Token Budget 与 KV 重读）</h3>
+<p>在 Sarathi-Serve 中，为保证在途 Decode 请求满足单步延迟上限 $S_{\text{TPOT}}$，每次混合迭代所能容纳的总 token 预算 $\tau$ 受限于计算能力与 $S_{\text{TPOT}}$。若当前已有 $B_d$ 条活跃 Decode 请求，留给 Prefill Chunk 的最大尺寸为：</p>
+<p>\[C_{\max} \approx \left\lfloor \frac{\big(S_{\text{TPOT}} - t_{\text{decode}}(B_d)\big) \cdot T \cdot F_{\text{gpu}}}{2 P} \right\rfloor\]</p>
+<p>当用户要求极严苛的 TPOT（例如 $S_{\text{TPOT}} = 15\text{ ms}$）且在线并发 $B_d$ 较高时，$C_{\max}$ 会被剧烈压缩到 $C_{\max} < I_{\text{ridge}}$（例如 $< 256$ tokens）。此时同置方案同时触发<strong>双重劣化</strong>：</p>
+<ol>
+<li><strong>算子退回带宽受限</strong>：每个微小的 Prefill Chunk 自身都无法打满 Tensor Core，Prefill 算力效率断崖下跌；</li>
+<li><strong>历史 KV 呈平方级重读膨胀</strong>：长度为 $L_{\text{in}}$ 的 Prompt 被拆为 $K = \lceil L_{\text{in}} / C_{\max} \rceil$ 块后，第 $k$ 块计算 Attention 时必须从 HBM 重新读取前 $k-1$ 块的全部历史 KV。整个 Prefill 额外消耗的 HBM 访存量为：</li>
+</ol>
+<p>\[V_{\text{KV}}^{\text{extra}} = \sum_{k=1}^{K} (k - 1) C_{\max} \cdot s_{\text{kv}} = \frac{K(K - 1)}{2} C_{\max} \cdot s_{\text{kv}} \approx \frac{K - 1}{2} \cdot L_{\text{in}} \cdot s_{\text{kv}}\]</p>
+<p>其中 $s_{\text{kv}} = 2 \cdot n_{\text{layers}} \cdot n_{\text{kv\_heads}} \cdot d_{\text{head}} \cdot b_{\text{elem}}$。当 $K = 16$ 时，HBM 读取量等价于把整条 Prompt 的 KV Cache 额外反复读取 <strong>7.5 遍</strong>，直接拖慢 TTFT！</p>
+<h3 id="33-定量边界推导二逐层流水线-kv-传输的带宽隐藏条件">3.3 定量边界推导二：逐层流水线 KV 传输的带宽隐藏条件</h3>
+<p>再来看 PD 分离的致命担忧——跨节点搬运 KV Cache 会不会拖垮 TTFT？设模型总层数为 $n_{\text{layers}}$、隐藏维度 $d_{\text{model}}$、Prefill 采用 $T$ 卡张量并行（单卡有效算力 $F_{\text{gpu}}$、单卡有效对外互联带宽 $B_{\text{nic}}$）。</p>
+<p>首先看<strong>整体迁移时间必须小于整体预填充计算时间</strong>的粗粒度条件（Splitwise / DistServe 的基本前提）：</p>
+<p>\[\frac{L_{\text{in}} \cdot s_{\text{kv}}}{T \cdot B_{\text{nic}}} < T_{\text{prefill}} \approx \frac{2 P L_{\text{in}} + 4 n_{\text{layers}} d_{\text{model}} L_{\text{in}}^2}{T \cdot F_{\text{gpu}}}\]</p>
+<p>更进一步，在 <strong>Splitwise / NIXL 逐层异步流水线</strong>下，第 $l$ 层的 KV 传输与第 $l+1$ 层的计算完全重叠。第 $l$ 层的计算耗时与传输耗时分别为：</p>
+<p>\[t_{\text{layer}}^{\text{prefill}} \approx \frac{2(P / n_{\text{layers}}) L_{\text{in}} + 4 d_{\text{model}} L_{\text{in}}^2}{T \cdot F_{\text{gpu}}}, \qquad t_{\text{layer}}^{\text{xfer}} = \frac{(s_{\text{kv}} / n_{\text{layers}}) L_{\text{in}}}{T \cdot B_{\text{nic}}}\]</p>
+<p>要求 $t_{\text{layer}}^{\text{xfer}} \le t_{\text{layer}}^{\text{prefill}}$，两边消去 $T$ 与 $L_{\text{in}}$，即得<strong>逐层无停顿隐藏 KV 传输的精确单卡带宽阈值 $B_{\text{nic}}^*$</strong>：</p>
+<p>\[B_{\text{nic}} \ge B_{\text{nic}}^* = \frac{s_{\text{kv}} \cdot F_{\text{gpu}}}{2 P + 4 n_{\text{layers}} d_{\text{model}} L_{\text{in}}}\]</p>
+<p>且关键路径上实际暴露的额外通信延迟为：</p>
+<p>\[T_{\text{exposed}} = \max\!\left(0,\; (n_{\text{layers}} - 1)\!\left(t_{\text{layer}}^{\text{xfer}} - t_{\text{layer}}^{\text{prefill}}\right)\right) + t_{\text{layer}}^{\text{xfer}}\]</p>
+<p>当满足 $B_{\text{nic}} \ge B_{\text{nic}}^*$ 时，前 $n_{\text{layers}} - 1$ 层的跨机 KV 搬运被 <strong>100% 隐藏</strong>，TTFT 仅多付出最后一层极微小的传输时间 $t_{\text{layer}}^{\text{xfer}}$（通常 $< 0.5\text{ ms}$）！</p>
+<h3 id="34-最终交叉判决pd-分离-vs-同置-chunked-prefill">3.4 最终交叉判决：PD 分离 vs 同置 Chunked Prefill</h3>
+<p>综合上述两项代价，PD 分离在端到端每卡 Goodput 上严格击败同置 Chunked Prefill 的充分条件可写为：</p>
+<p>\[T_{\text{exposed}}\!\left(L_{\text{in}}, B_{\text{nic}}\right) + \Delta T_{\text{strand}}(N_P, N_D) \;<\; \frac{K - 1}{2} \cdot \frac{L_{\text{in}} s_{\text{kv}}}{T \cdot B_{\text{HBM}}} + \Delta T_{\text{couple}}\!\left(S_{\text{TTFT}}, S_{\text{TPOT}}\right)\]</p>
+<p>其中 $\Delta T_{\text{strand}}$ 为离散池化配比失衡带来的资源搁浅损耗（由 Dynamo SLA Planner 动态缓解），$\Delta T_{\text{couple}}$ 为同置强制共享 <code>(TP, PP)</code> 拓扑与干扰带来的有效容量折损。</p>
+<h3 id="35-ttft-tpot-goodput-sla-可行域图谱与决策矩阵">3.5 TTFT-TPOT Goodput SLA 可行域图谱与决策矩阵</h3>
+<p>下面这张 <strong>Goodput SLA 可行域（Feasibility Region）图</strong> 直观展示了 DistServe（OSDI '24）的核心实证结论：同置系统（含 Chunked Prefill）在追求极低 TTFT 与极低 TPOT 的左下角严格区间内存在不可逾越的帕累托边界坍塌，而 PD 分离显著向外扩张了可行服务区域：</p>
+<pre><code class="hljs language-text">TPOT 约束 (ms/token, 越向下越严苛)
+  ▲
+  │   [宽松区间] 双方均可轻松达标
+  │   (Colocated Chunked Prefill 性价比极高，省去 RDMA 与配比复杂度)
+  │  ┌──────────────────────────────────────────────────────────
+  │  │  Colocated (vLLM / Sarathi-Serve) 可行边界
+  │  │  (受限于并行耦合 + C_max 缩水导致的 KV 重读膨胀)
+  │  ▼
+100ms├────────────────────┐
+  │                       │╲
+  │   【PD 分离专属优势区】│  ╲  DistServe / Dynamo 扩张后的可行域
+  │   (双严苛 SLO 区间：  │    ╲ (P/D 解耦独立并行 + 零干扰 + NIXL 流水)
+  │    7.4× 更高吞吐 /    │      ╲
+  │    12.6× 更紧 SLO)    │        ╲
+ 20ms├────────────────────┴─────────┴───────────────────────────►
+     0                  200ms        1000ms            TTFT 约束 (ms)
+</code></pre>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">业务与硬件场景特征</th>
+<th style="text-align:left">推荐架构路线</th>
+<th style="text-align:left">核心工程依据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>中小集群（1–8 卡单机）</strong>、无高速跨节点 RDMA / 低速 10GbE 网络</td>
+<td style="text-align:left"><strong>同置 Chunked Prefill</strong>（Sarathi-Serve / vLLM V1）</td>
+<td style="text-align:left">跨机搬运带宽 $B_{\text{nic}} < B_{\text{nic}}^*$，拆池通信反噬 TTFT；同置零传输且无配比搁浅</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>极短输出型任务</strong>（$L_{\text{out}} \ll L_{\text{in}}$，如分类、单词抽取）</td>
+<td style="text-align:left"><strong>同置 Chunked Prefill</strong></td>
+<td style="text-align:left">搬运海量 KV 仅换取极少 Decode 步，无法摊销传输与控制平面开销</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>大集群（多节点 H100 / GB200 NVL72）+ 严格双 SLO（低 TTFT + 低 TPOT）</strong></td>
+<td style="text-align:left"><strong>物理 PD 分离</strong>（DistServe / NVIDIA Dynamo）</td>
+<td style="text-align:left">彻底消除干扰，独立优化 P/D 并行度；$B_{\text{nic}} \gg B_{\text{nic}}^*$ 时逐层流水零暴露延迟</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>长思维链 CoT 推理 / 多轮共享前缀 Agent 集群</strong></td>
+<td style="text-align:left"><strong>NVIDIA Dynamo（KV-Aware Router + NIXL + Planner）</strong></td>
+<td style="text-align:left">输出长（$L_{\text{out}}$ 大）完美摊销迁移成本；Radix 路由保前缀复用；Planner 动态平滑昼夜漂移</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>极度追求数据中心 TCO 成本与机柜功耗上限</strong></td>
+<td style="text-align:left"><strong>Splitwise 异构池化</strong>（H100 P-Pool + A100 D-Pool + Mixed）</td>
+<td style="text-align:left">避免用昂贵 H100 算力跑访存受限 Decode，在同成本同功耗下吞吐提升达 $2.35\times$</td>
+</tr>
+</tbody>
+</table></div>
+<div class="callout"><p><strong>一线架构师的“三问选型法”</strong>：在决定是否从单引擎 Chunked Prefill 迁移到 PD 分离之前，先核查三个定量问题——（1）你的跨节点网卡带宽是否大于 $B_{\text{nic}}^*$（对于现代 GQA 70B 模型通常只需 $\sim 1\text{ GB/s/卡}$）？（2）你的 TPOT SLO 是否紧到把 Chunk Size 压穿 $I_{\text{ridge}}$？（3）你的平均 $L_{\text{out}}$ 是否足够长以摊销控制面与迁移成本？只有同时满足至少两项，PD 分离才能稳定跑赢调优良好的 vLLM V1。</p>
+</div>
+<hr>
+<h2 id="step-4-深度定量推导与思考题含完整解析"><span class="step-badge">Step 4</span> 深度定量推导与思考题（含完整解析）</h2>
+<details class="problem-details"><summary>思考题 1：Chunked Prefill 的 Token Budget 上限与 KV 历史重读代价（衔接 MiniEngine M3）</summary><div class="details-body"><p><strong>题目</strong>：在 <code>CS349D-MiniEngine</code> Milestone 3 指定的硬件配置——NVIDIA L4 GPU（显存带宽 $B_{\text{HBM}} = 300\text{ GB/s}$，有效 BF16 算力约 $F_{\text{gpu}} = 120\text{ TFLOPS}$）运行 <code>Qwen/Qwen3-8B</code>（$P = 8\text{B},\; n_{\text{layers}} = 36,\; n_{\text{kv\_heads}} = 8,\; d_{\text{head}} = 128$，BF16 存储）。现有长度为 $L_{\text{in}} = 8192$ 的 Prompt 到达：</p>
+<ol>
+<li>计算单 token KV Cache 体积 $s_{\text{kv}}$ 及完整 Prompt 对应的 KV 总大小；</li>
+<li>若当前已有 $B_d = 16$ 条 Decode 请求在途（纯 Decode 步耗时约 $t_{\text{decode}} = 22\text{ ms}$），而业务要求 $S_{\text{TPOT}} \le 50\text{ ms}$，估算单步允许塞入的最大 Prefill Chunk 尺寸 $C_{\max}$；</li>
+<li>分别计算设定 <code>--prefill-chunk-size</code> 为 $C = 512$（$K = 16$ 块）与 $C = 2048$（$K = 4$ 块）时，额外产生的 KV 历史重读总量与纯访存耗时增量，并说明为什么不能将 $C$ 设得极小（如 <code>64</code>）或极大（如 <code>8192</code>）。</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li>
+<p><strong>单 token KV 与总体积</strong>：</p>
+<p>\[s_{\text{kv}} = 2 \times 36 \times 8 \times 128 \times 2\text{ Bytes} = 147{,}456\text{ Bytes} = 144\text{ KiB/token}\]</p>
+<p>长度为 $8192$ 时完整 KV 体积为：</p>
+<p>\[V_{\text{KV}}(8192) = 8192 \times 144\text{ KiB} = 1.125\text{ GiB} \approx 1.208\text{ GB}\]</p>
+</li>
+<li>
+<p><strong>TPOT 约束下的最大分块尺寸 $C_{\max}$</strong>：
+剩余可用于 Prefill Chunk 线性计算的时间预算为 $\Delta t = 50 - 22 = 28\text{ ms}$。代入公式：</p>
+<p>\[C_{\max} \approx \left\lfloor \frac{\Delta t \cdot F_{\text{gpu}}}{2 P} \right\rfloor = \left\lfloor \frac{0.028\text{ s} \times 1.2 \times 10^{14}\text{ FLOP/s}}{2 \times 8 \times 10^9\text{ FLOPs/tok}} \right\rfloor = \left\lfloor \frac{3.36 \times 10^{12}}{1.6 \times 10^{10}} \right\rfloor = \mathbf{210\text{ tokens}}\]</p>
+<p>可见在 L4 上若硬性要求 $S_{\text{TPOT}} \le 50\text{ ms}$，只能容忍 $C \approx 200$ 左右的小分块，已落入 L4 的 Roofline 拐点（$120\text{ TFLOPS} / 300\text{ GB/s} = 400\text{ FLOPs/Byte}$）以下！</p>
+</li>
+<li>
+<p><strong>KV 历史重读增量对比与工程边界</strong>：
+代入 $V_{\text{KV}}^{\text{extra}} = \frac{K - 1}{2} V_{\text{KV}}(L_{\text{in}})$：</p>
+<ul>
+<li>当 $C = 512$（$K = 16$）时：$V_{\text{KV}}^{\text{extra}} = 7.5 \times 1.208\text{ GB} = \mathbf{9.06\text{ GB}}$，纯 HBM 额外耗时 $\frac{9.06}{300} \approx \mathbf{30.2\text{ ms}}$；</li>
+<li>当 $C = 2048$（$K = 4$）时：$V_{\text{KV}}^{\text{extra}} = 1.5 \times 1.208\text{ GB} = \mathbf{1.81\text{ GB}}$，纯 HBM 额外耗时 $\frac{1.81}{300} \approx \mathbf{6.0\text{ ms}}$。</li>
+<li><strong>极小 vs 极大边界</strong>：若 $C = 64$（$K = 128$），历史 KV 重读高达 $63.5 \times 1.208 \approx 76.7\text{ GB}$（纯读取超 $255\text{ ms}$）且伴随 $128\times$ 的内核启动开销；若 $C = 8192$（不分块），L4 仅 $24\text{ GB}$ 显存在预留静态 KV 池后极易因 $O(L_{\text{in}})$ 激活缓冲区暴涨而触发 CUDA OOM，同时引发严重生成停顿。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>思考题 2：逐层流水线 KV 传输带宽阈值 $B_{\text{nic}}^*$ 与网络降级反噬推导</summary><div class="details-body"><p><strong>题目</strong>：部署 <strong>Llama-3 70B</strong>（$P = 70\text{B},\; n_{\text{layers}} = 80,\; n_{\text{kv\_heads}} = 8,\; d_{\text{head}} = 128,\; d_{\text{model}} = 8192$，BF16 下 $s_{\text{kv}} = 320\text{ KiB/tok} = 327{,}680\text{ B/tok}$）。Prefill 实例采用 $T = 4$ 张 H100 张量并行（单卡有效算力 $F_{\text{gpu}} = 500\text{ TFLOPS}$），处理 $L_{\text{in}} = 16{,}384$ 的长 Prompt 并将 KV 迁往独立的 4 卡 Decode 实例：</p>
+<ol>
+<li>若采用<strong>非流水线阻塞传输</strong>（80 层算完统一发送），分别计算单卡 $50\text{ GB/s}$ InfiniBand（4 卡聚合 $200\text{ GB/s}$）与 $450\text{ GB/s}$ NVLink 下的迁移耗时；</li>
+<li>若启用 <strong>Splitwise / NIXL 逐层异步流水线</strong>，求前 79 层被计算 100% 隐藏所需的<strong>最小单卡有效带宽阈值 $B_{\text{nic}}^*$</strong>，以及 $50\text{ GB/s}$ IB 下实际暴露的关键路径延迟；</li>
+<li>若集群退化为整机 4 卡共享一条 $10\text{ GbE}$ 以太网（有效总带宽 $1.0\text{ GB/s}$，单卡 $0.25\text{ GB/s}$），逐层流水线后仍会暴露多少通信延迟？</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li>
+<p><strong>非流水线阻塞传输耗时</strong>：
+总 KV 体积为 $V_{\text{KV}} = 16{,}384 \times 327{,}680\text{ B} \approx \mathbf{5.37\text{ GB}}$（$5.0\text{ GiB}$）。4 卡切分后每卡负责发送 $1.342\text{ GB}$：</p>
+<ul>
+<li>$50\text{ GB/s}$ IB：$T_{\text{xfer}}^{\text{IB}} = \frac{1.342\text{ GB}}{50\text{ GB/s}} \approx \mathbf{26.8\text{ ms}}$；</li>
+<li>$450\text{ GB/s}$ NVLink：$T_{\text{xfer}}^{\text{NVL}} = \frac{1.342\text{ GB}}{450\text{ GB/s}} \approx \mathbf{3.0\text{ ms}}$。</li>
+</ul>
+</li>
+<li>
+<p><strong>逐层流水线带宽下界与 IB 暴露延迟</strong>：
+计算注意力二次项 $4 n_{\text{layers}} d_{\text{model}} L_{\text{in}} = 4 \times 80 \times 8192 \times 16384 \approx 4.295 \times 10^{10}$，线性项 $2P = 1.4 \times 10^{11}$，代入阈值公式：</p>
+<p>\[B_{\text{nic}}^* = \frac{s_{\text{kv}} \cdot F_{\text{gpu}}}{2 P + 4 n_{\text{layers}} d_{\text{model}} L_{\text{in}}} = \frac{3.2768 \times 10^5 \times 5 \times 10^{14}}{1.4 \times 10^{11} + 4.295 \times 10^{10}} = \frac{1.6384 \times 10^{20}}{1.8295 \times 10^{11}} \approx \mathbf{0.90\text{ GB/s}}\]</p>
+<p>由于 $50\text{ GB/s} \gg 0.90\text{ GB/s}$，前 79 层传输耗时被完全掩盖，仅暴露第 80 层的单层传输时间：</p>
+<p>\[T_{\text{exposed}}^{\text{IB}} = \frac{26.8\text{ ms}}{80} \approx \mathbf{0.34\text{ ms}}\]</p>
+</li>
+<li>
+<p><strong>低速 10 GbE 退化场景</strong>：
+单卡带宽 $0.25\text{ GB/s} < 0.90\text{ GB/s}$，通信彻底成为瓶颈。总 Prefill 计算时间约 $T_{\text{prefill}} = \frac{1.8295 \times 10^{11} \times 16384}{4 \times 5 \times 10^{14}} \approx 1.50\text{ s}$（单层 $18.75\text{ ms}$），而单卡总传输耗时高达 $T_{\text{xfer}} = \frac{1.342}{0.25} \approx 5.37\text{ s}$（单层 $67.1\text{ ms}$）。代入暴露公式：</p>
+<p>\[T_{\text{exposed}}^{\text{10GbE}} = 79 \times (67.1 - 18.75) + 67.1 \approx \mathbf{3.89\text{ s}}\]</p>
+<p>总 TTFT 从同置的约 $1.50\text{ s}$ 暴跌至 $1.50 + 3.89 = 5.39\text{ s}$（劣化 <strong>$3.6\times$</strong>），定量证明了低速互联下必须坚持同置 Chunked Prefill。</p>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>思考题 3：DistServe 流守恒配比与 NVIDIA Dynamo 动态 Re-role 工程陷阱</summary><div class="details-body"><p><strong>题目</strong>：某集群共有 $32$ 个 GPU 节点（使用同构并行粒度，即单 P 实例与单 D 实例各占 $1$ 个节点），部署 NVIDIA Dynamo 服务 Llama-3 70B。白天负载为企业 RAG（$L_{\text{in}} = 8192,\; L_{\text{out}} = 128$），此时单 P 节点 SLO 达标吞吐率 $\mu_P = 12\text{ req/s}$，单 D 节点达标吞吐率 $\mu_D = 40\text{ req/s}$；晚间负载切换为长链 CoT 推理（$L_{\text{in}} = 1024,\; L_{\text{out}} = 4096$），此时 $\mu_P' = 60\text{ req/s}$，$\mu_D' = 4\text{ req/s}$。</p>
+<ol>
+<li>根据 DistServe 稳态流守恒约束 $N_P \mu_P \ge \lambda,\; N_D \mu_D \ge \lambda$ 与 $N_P + N_D = 32$，分别求解白天与晚间的整数最优节点配比 $(N_P, N_D)$ 及集群最大 Goodput（req/s）；若白天配置不经调整直接硬扛晚间流量，Goodput 会暴跌多少？</li>
+<li>结合 NVIDIA Dynamo 架构，说明将部分 P 节点在线 Re-role 为 D 节点时，<strong>NIXL</strong> 为何优于 NCCL，以及控制面必须规避哪三大工程陷阱？</li>
+</ol>
+<p><strong>参考解答</strong>：</p>
+<ol>
+<li><strong>稳态最优配比与资源搁浅定量损失</strong>：
+<ul>
+<li><strong>白天 RAG 负载</strong>：令 $N_P \cdot 12 \approx (32 - N_P) \cdot 40 \implies 52 N_P \approx 1280 \implies N_P \approx 24.6$。
+测试整数邻域：$N_P = 24, N_D = 8 \implies \min(24 \times 12, 8 \times 40) = \min(288, 320) = \mathbf{288\text{ req/s}}$；$N_P = 25, N_D = 7 \implies \min(300, 280) = 280\text{ req/s}$。故白天最优配比为 <strong>24P : 8D</strong>，最大 Goodput 为 <strong>288 req/s</strong>。</li>
+<li><strong>晚间 CoT 负载</strong>：令 $N_P \cdot 60 \approx (32 - N_P) \cdot 4 \implies 64 N_P \approx 128 \implies N_P = 2$。
+配比 <strong>2P : 30D</strong> 时，最大 Goodput 为 $\min(2 \times 60, 30 \times 4) = \mathbf{120\text{ req/s}}$。</li>
+<li><strong>静态配比硬扛损失</strong>：若保持白天 <strong>24P : 8D</strong> 不变，晚间 D 池仅能承载 $8 \times 4 = \mathbf{32\text{ req/s}}$（P 池能力高达 $1440\text{ req/s}$ 却被迫大量空转），有效吞吐相比 Dynamo 动态重平衡（$120\text{ req/s}$）暴跌 <strong>73.3%</strong>（损失接近 $3.75\times$）！</li>
+</ul>
+</li>
+<li><strong>NIXL 优势与动态 Re-role 三大工程陷阱</strong>：
+<ul>
+<li><strong>NIXL 优势</strong>：采用无状态点对点内存注册与单边 RDMA / CUDA IPC，扩缩容或单节点变更不触发 NCCL 全局 Communicator 重建与阻塞；支持非对称 TP/PP 分片下的 Scatter-Gather 散聚拷贝以及 HBM/DRAM/NVMe 统一数据面。</li>
+<li><strong>三大工程陷阱</strong>：
+<ol>
+<li><em>权重重切分冷启动</em>：若 P/D 并行度不同（如 TP=2 切至 TP=8），Re-role 需重新加载或跨卡 Reshard 数百 GB 权重，需靠热备权重切片或高速本地拉取缩短切换空窗；</li>
+<li><em>在途请求排空与缓存雪崩</em>：待切换节点须先进入 Drain 状态并通知 KV-Aware Router 停止分发且吊销 KVBM 索引，同时防止热前缀一次性失效引发剩余 P 池重算雪崩；</li>
+<li><em>控制环路震荡（Thrashing）</em>：Planner 需配合滑动窗口预测与滞回阈值（Hysteresis），避免瞬时毛刺触发频繁 Re-role 震荡。</li>
+</ol>
+</li>
+</ul>
+</li>
+</ol>
+</div></details>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../lec05-batching/"><span class="pager-dir">← 上一章 (Lec 05)</span><span class="pager-title">L05 连续批处理：Orca/Clipper</span></a>
+        <a class="pager-card next" href="../lec07-speculative-decoding/"><span class="pager-dir">下一章 (Lec 07) →</span><span class="pager-title">L07 投机解码与树并行验证</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#step-1-硬件-roofline-根因与双阶段冲突全景">Step 1 硬件 Roofline 根因与双阶段冲突全景</a></li><li class="toc-h2"><a href="#step-2-交互实验室distserve-dynamo-节点配比与-kv-迁移测算">Step 2 交互实验室：DistServe / Dynamo 节点配比与 KV 迁移测算</a></li><li class="toc-h2"><a href="#step-3-核心架构辩论chunked-prefill同置vs-pd-分离">Step 3 核心架构辩论：Chunked Prefill（同置）vs PD 分离</a></li><li class="toc-h3"><a href="#31-硬件时序可视化三种范式的真实时间轴">3.1 硬件时序可视化：三种范式的真实时间轴</a></li><li class="toc-h3"><a href="#32-定量边界推导一chunked-prefill-的坍塌阈值token-budget-与-kv-重读">3.2 定量边界推导一：Chunked Prefill 的坍塌阈值（Token Budget 与 KV 重读）</a></li><li class="toc-h3"><a href="#33-定量边界推导二逐层流水线-kv-传输的带宽隐藏条件">3.3 定量边界推导二：逐层流水线 KV 传输的带宽隐藏条件</a></li><li class="toc-h3"><a href="#34-最终交叉判决pd-分离-vs-同置-chunked-prefill">3.4 最终交叉判决：PD 分离 vs 同置 Chunked Prefill</a></li><li class="toc-h3"><a href="#35-ttft-tpot-goodput-sla-可行域图谱与决策矩阵">3.5 TTFT-TPOT Goodput SLA 可行域图谱与决策矩阵</a></li><li class="toc-h2"><a href="#step-4-深度定量推导与思考题含完整解析">Step 4 深度定量推导与思考题（含完整解析）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

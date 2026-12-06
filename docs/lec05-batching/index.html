@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lecture 05：批处理演进——Clipper 自适应批与 Orca 迭代级调度 · 完整精译版 · Stanford CS349D</title>
+  <meta name="description" content="从面向延迟界的多框架预测服务到 Selective &amp; Iteration-Level Batching" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>完整精译版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/lec05-batching/" class="">交互精学版</a>
+        <a href="./" class="active">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link active" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Lec 05 · 完整精译版 · Stanford CS349D</div>
+        <h1 class="chapter-title">Lecture 05：批处理演进——Clipper 自适应批与 Orca 迭代级调度</h1>
+        <p class="chapter-subtitle">从面向延迟界的多框架预测服务到 Selective &amp; Iteration-Level Batching</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../guide/lec05-batching/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p><strong>Lecture 05（Batching，Mon Apr 13）</strong> 系统探讨机器学习与大语言模型推理服务中最核心的运行时调度原语——<strong>批处理（Batching）</strong>。在现代 GPU 架构上，将多条并发请求打包执行是从“显存带宽受限（Memory-Bandwidth-Bound）”跨向“计算受限（Compute-Bound）”的唯一通用手段；但批大小的扩张天然伴随排队凑批延迟与单批执行耗时的上升，从而与线上服务的延迟 SLO（Service Level Objective）产生直接冲突。本讲精研两篇奠基性 USENIX 系统论文：<strong>Clipper</strong>（NSDI 2017，面向通用无状态 ML 模型的 SLO 感知自适应批处理服务层）与 <strong>Orca</strong>（OSDI 2022，面向自回归生成式 Transformer 的迭代级调度与选择性批处理引擎），并建立它们与课程实战 <strong>CS349D-MiniEngine Milestone 1（<code>milestone1-batching/</code>）</strong> 的直接代码映射。</p>
+<hr>
+<h2 id="1-硬件背景算力-带宽剪刀差与批处理的吞吐-延迟权衡">1. 硬件背景：算力-带宽剪刀差与批处理的吞吐-延迟权衡</h2>
+<p>现代 AI 加速器的算力增速远高于片外高带宽显存（HBM / GDDR）的带宽增速，形成了日益扩大的“算力-带宽剪刀差”。以课程基准涉及的两款代表性 GPU 为例：</p>
+<ul>
+<li><strong>NVIDIA H100 SXM</strong>：BF16 Tensor Core 峰值算力 $F_{\text{peak}} = 989\text{ TFLOPS}$，HBM3 显存带宽 $B_{\text{HBM}} = 3.35\text{ TB/s}$，硬件算术强度拐点（Ridge Point）为：</li>
+</ul>
+<p>\[I_{\text{ridge}}^{\text{H100}} = \frac{989 \times 10^{12}}{3.35 \times 10^{12}} \approx 295\text{ FLOPs/Byte}\]</p>
+<ul>
+<li><strong>NVIDIA L4（MiniEngine 实验平台）</strong>：BF16 峰值算力 $F_{\text{peak}} \approx 121\text{ TFLOPS}$，GDDR6 显存带宽 $B_{\text{HBM}} = 300\text{ GB/s}$，硬件拐点高达：</li>
+</ul>
+<p>\[I_{\text{ridge}}^{\text{L4}} = \frac{121 \times 10^{12}}{300 \times 10^{9}} \approx 403\text{ FLOPs/Byte}\]</p>
+<p>对于参数量为 $P$、采用 BF16（2 字节/参数）存储权重的稠密神经网络：</p>
+<ol>
+<li><strong>单样本推理（$B = 1$）</strong>：前向传播读取 $2P$ 字节权重仅执行 $2P$ 次浮点乘加（线性层退化为矩阵-向量乘 GEMV），算术强度约为 $I \approx 1\text{ FLOP/Byte} \ll I_{\text{ridge}}$。此时 GPU 超过 99% 的时间在等待显存搬运权重，Tensor Core 几乎完全空转。</li>
+<li><strong>批处理推理（$B > 1$）</strong>：若将 $B$ 条输入打包为矩阵-矩阵乘（GEMM），权重仍只需从显存读取一次（$2P$ 字节），而计算量线性扩大为 $2PB$ 次 FLOPs，线性层算术强度直接跃升至 $I \approx B\text{ FLOPs/Byte}$。</li>
+</ol>
+<p>然而，在生产级在线推理服务中，<strong>批处理并非“批越大越好”</strong>，而是受制于三重矛盾：</p>
+<ul>
+<li><strong>排队凑批延迟（Batching / Queueing Delay）</strong>：在低负载时段强行等待凑齐大 batch，会让早到达的请求干等，直接击穿端到端延迟上限；</li>
+<li><strong>批执行延迟膨胀（Execution Latency Inflation）</strong>：当 $B$ 逼近或越过硬件拐点后，单步前向时间随 $B$ 线性上升，单次调用本身就可能超出紧迫的延迟 SLO；</li>
+<li><strong>自回归长度异质性（Autoregressive Length Heterogeneity）</strong>：传统前馈神经网络（如 ResNet 图像分类）单次推理耗时几乎确定，而生成式 LLM 的每个请求包含变长输入（Prefill）与未知步数的多轮自回归输出（Decode），使得传统静态批处理发生严重的空洞浪费与队头阻塞。</li>
+</ul>
+<hr>
+<h2 id="2-必读论文-iclippernsdi-2017通用低延迟在线预测服务系统">2. 必读论文 I：Clipper（NSDI 2017）——通用低延迟在线预测服务系统</h2>
+<blockquote>
+<p><strong>论文信息</strong>：Daniel Crankshaw, Xin Wang, Giulio Zhou, Michael J. Franklin, Joseph E. Gonzalez, Ion Stoica. <em>Clipper: A Low-Latency Online Prediction Serving System</em>. USENIX NSDI 2017.</p>
+</blockquote>
+<h3 id="21-核心动机与设计目标">2.1 核心动机与设计目标</h3>
+<p>在 Clipper 提出之前，机器学习系统研究高度集中在<strong>离线训练吞吐</strong>（如 Spark、TensorFlow、Caffe），而将训练好的模型部署到生产环境面临四大工程痛点：</p>
+<ol>
+<li><strong>框架异构与隔离需求</strong>：不同业务团队使用 TensorFlow、Caffe、Scikit-Learn、Spark MLlib 或原生 C++/Python 代码构建模型，难以强行统一运行时；同时多模型需要强隔离以防依赖冲突或单模型崩溃波及全站。</li>
+<li><strong>吞吐与低延迟 SLO 的冲突</strong>：在线应用（如广告排序、欺诈检测、语音/视觉识别）要求 10–50 ms 级别的严格端到端延迟 SLO，同时还需利用向量化与 GPU SIMD 批处理能力降低服务成本。</li>
+<li><strong>尾部慢节点（Stragglers）</strong>：硬件噪声、JVM GC、OS 调度或后台干扰导致单个后端副本偶发慢响应，拖垮 P99 尾延迟。</li>
+<li><strong>模型选择与反馈闭环</strong>：生产系统往往同时维护多个候选模型或集成模型（Ensembles），需要根据实时准确率和延迟反馈动态路由或加权组合。</li>
+</ol>
+<h3 id="22-分层系统架构model-abstraction-layer-与-model-selection-layer">2.2 分层系统架构：Model Abstraction Layer 与 Model Selection Layer</h3>
+<p>Clipper 采用清晰的两层解耦架构，将复杂的线上服务系统共性问题（批处理、缓存、容错、路由）下沉到与具体机器学习框架无关的代理层中：</p>
+<ol>
+<li><strong>模型抽象层（Model Abstraction Layer）</strong>：
+<ul>
+<li>负责统一封装所有异构模型，每个模型及其副本运行在独立的 <strong>Docker 容器</strong>中，通过轻量级 RPC 与共享内存环形缓冲区（Shared-Memory Ring Buffer）和 Clipper 调度核心通信。</li>
+<li>对上层而言，每个模型容器只暴露统一的批预测接口 <code>predict(batch_inputs) -&gt; batch_outputs</code>，彻底屏蔽底层是 TensorFlow Session、Spark RDD 还是 Caffe Net。</li>
+<li><strong>预测缓存（Prediction Caching）</strong>与<strong>自适应批处理队列（Adaptive Batching Queue）</strong>均位于这一层。</li>
+</ul>
+</li>
+<li><strong>模型选择层（Model Selection Layer）</strong>：
+<ul>
+<li>位于模型抽象层之上，直接对接客户端查询与在线真实标签反馈（Feedback）。</li>
+<li>负责在多个候选模型或集成模型之间做路由决策、输出融合，并通过<strong>随时预测（Anytime Prediction）</strong>机制对抗慢节点，保障延迟 SLO。</li>
+</ul>
+</li>
+</ol>
+<h3 id="23-预测结果缓存prediction-caching">2.3 预测结果缓存（Prediction Caching）</h3>
+<p>现实生产流量的输入往往呈现高度偏斜分布（例如热门商品图像、高频查询特征或重复推荐上下文）。Clipper 在请求进入模型批处理队列之前，维护了一个基于 <code>(model_id, model_version, input_hash)</code> 的内存 <strong>LRU 预测缓存</strong>：</p>
+<ul>
+<li>请求到达时首先计算输入特征哈希并查询缓存；</li>
+<li>命中则直接以 $O(1)$ 内存读取耗时短路返回结果，完全省去序列化、跨容器通信以及模型前向计算；</li>
+<li>未命中才将请求投入对应模型的批处理队列，待后端返回结果后异步回填缓存。</li>
+</ul>
+<h3 id="24-自适应批处理aimd与延迟批处理delayed-batching">2.4 自适应批处理（AIMD）与延迟批处理（Delayed Batching）</h3>
+<p>对于绝大多数向量化/GPU 推理容器，随着批大小 $b$ 增加，执行固定规模矩阵算子的总耗时近似服从仿射线性关系：</p>
+<p>\[T_{\text{exec}}(b) \approx \alpha \cdot b + \beta\]</p>
+<p>其中 $\beta$ 表示单次批调用的固定开销（IPC/RPC 通信、输入序列化、CUDA kernel launch 与权重读取），$\alpha$ 表示每增加一个样本带来的增量计算耗时。由于固定开销 $\beta$ 的存在，适当增大批大小 $b$ 能显著摊薄单位请求成本、提高吞吐；但如果 $b$ 过大，$T_{\text{exec}}(b)$ 以及凑批等待时间将击穿延迟 SLO（$T_{\text{SLO}}$）。</p>
+<h4>(1) AIMD 自适应批大小控制器</h4>
+<p>由于不同硬件（CPU/GPU 型号）、不同模型复杂度与实时混部负载下的 $(\alpha, \beta)$ 难以通过离线一次标定固定下来，Clipper 借鉴 TCP 拥塞控制的<strong>加性增、乘性减（Additive-Increase, Multiplicative-Decrease, AIMD）</strong>机制，在线动态探索当前环境下的<strong>最大安全批大小上限 $b_{\max}$</strong>：</p>
+<p>\[b_{\max}^{(t+1)} = \begin{cases} b_{\max}^{(t)} + \delta, & \text{if } T_{\text{exec}}\!\left(b_{\max}^{(t)}\right) \le T_{\text{SLO}} - T_{\text{margin}} \\ \max\!\left(1,\; \left\lfloor \gamma \cdot b_{\max}^{(t)} \right\rfloor\right), & \text{otherwise} \end{cases}\]</p>
+<p>其中：</p>
+<ul>
+<li><strong>加性增（Additive Increase, $+\delta$，通常 $\delta = 1$）</strong>：只要最近一个批次的执行（含通信）延迟仍安全低于目标预算 $T_{\text{SLO}} - T_{\text{margin}}$，控制器就温和地将批上限加 1，持续向右试探更高的硬件吞吐；</li>
+<li><strong>乘性减（Multiplicative Decrease, $\times \gamma$，通常 $\gamma \in [0.5, 0.9]$）</strong>：一旦观测到某批次耗时逼近或超过延迟阈值（例如后台进程争抢导致容器变慢），控制器立刻成比例大幅削减 $b_{\max}$，迅速退出过载区间并守住 SLO。</li>
+</ul>
+<h4>(2) 延迟批处理（Delayed Batching）</h4>
+<p>仅有上限 $b_{\max}$ 还不够。若当前模型容器空闲、队列中有 $k < b_{\max}$ 个待处理请求，调度器面临两难：立刻发射小批会损失吞吐，死等凑满 $b_{\max}$ 则可能在低流量时段让首条请求超时。</p>
+<p>为此，Clipper 引入<strong>延迟批处理（Delayed Batching）</strong>：</p>
+<ul>
+<li>为队列中每个请求记录其剩余截止时间预算（Deadline Slack $= t_{\text{arrival}} + T_{\text{SLO}} - T_{\text{now}}$）；</li>
+<li>当容器就绪但队列尚未凑满 $b_{\max}$ 时，调度器仅在<strong>确保队列最老请求不违约</strong>的极短冗余时间窗（Slack Window，如估计的 $T_{\text{exec}}(b_{\max})$ 之外剩余的几毫秒）内延迟派发以吸收并发请求；</li>
+<li>一旦达到 $b_{\max}$ 或最老请求触及剩余时间预算下限，立即打包发往模型容器执行。</li>
+</ul>
+<h3 id="25-慢节点缓解straggler-mitigation与-anytime-prediction">2.5 慢节点缓解（Straggler Mitigation）与 Anytime Prediction</h3>
+<p>在分布式多副本或集成学习场景下，单次用户请求往往需要聚合多个底层模型的预测结果。传统同步等待屏障（Barrier）会被最慢的一个容器副本（Straggler）拖垮 P99 延迟。</p>
+<p>Clipper 提出<strong>随时预测（Anytime Prediction）</strong>机制：</p>
+<ul>
+<li>调度器为整次查询分配全局延迟截止时间 $t_{\text{deadline}}$；</li>
+<li>向各模型容器并行派发任务后，选择层持续收集已返回的预测结果；</li>
+<li>若在 $t_{\text{deadline}}$ 到期时仍有少数慢节点未返回，Clipper <strong>不再继续阻塞等待</strong>，而是立即基于已按时抵达的模型结果子集完成聚合（例如对分类概率取均值或加权投票），截断慢响应，将原本的“高尾延迟尖峰”转化为可接受的微小精度降级。</li>
+</ul>
+<h3 id="26-多模型集成与多臂老虎机选择bandit-based-model-selection">2.6 多模型集成与多臂老虎机选择（Bandit-Based Model Selection）</h3>
+<p>当多个不同架构或不同版本的模型共同服务同一预测任务时，Clipper 在模型选择层引入<strong>在线多臂老虎机（Multi-Armed Bandit）策略</strong>（如 Exp3、UCB 以及基于在线错误率反馈的权重更新算法）：</p>
+<ul>
+<li><strong>Single-Model Selection（单模型动态路由）</strong>：在探索（Exploration）与利用（Exploitation）之间自动平衡，逐步将更多流量路由至在线反馈准确率最高且满足延迟预算的模型，并能迅速感知概念漂移（Concept Drift）切换模型；</li>
+<li><strong>Ensemble Combination（多模型集成融合）</strong>：为集成中的各个基模型维护动态置信权重，通过在线反馈持续更新线性组合权重；结合 Anytime Prediction，即使丢弃超时的慢模型分支，其余快速分支的加权输出依然具备高准确率；</li>
+<li><strong>精度-吞吐微调</strong>：Clipper 还探讨了针对特定模型家族的轻量级降载（如决策树剪枝、模型量化或集成子集裁剪），用于在极端过载下保住延迟 SLO。</li>
+</ul>
+<h3 id="27-clipper-实测收益与面向-llm-的结构性失效">2.7 Clipper 实测收益与面向 LLM 的结构性失效</h3>
+<p>在 NSDI 2017 的实验中，Clipper 在 20 ms 级严格延迟 SLO 下，相比无批处理或固定静态配置实现了 <strong>一个数量级以上（&gt;10×）的吞吐提升</strong>，同时显著压低了 P99 尾延迟，且跨 TensorFlow、Spark、Caffe 与 Scikit-Learn 引入的代理层额外延迟极低（亚毫秒级）。</p>
+<p><strong>然而，将 Clipper 的抽象直接套用到大语言模型（LLM）服务时会彻底失效</strong>，原因在于 Clipper 依赖三个在自回归生成模型中完全不成立的前提：</p>
+<ol>
+<li><strong>无状态单步执行假设</strong>：Clipper 假定每个请求只需执行一次前向传播即可结束，请求之间完全无状态；而 LLM 单个请求由“1 次变长 Prefill + 几十至数千次迭代 Decode”组成，且每步必须读写跨步持久化的 <strong>KV Cache</strong>。</li>
+<li><strong>静态输入尺寸与线性耗时假设</strong>：对于固定尺寸图像分类模型，$T_{\text{exec}}(b) \approx \alpha b + \beta$ 高度稳定；而 LLM 批次内每条请求的历史 KV 长度不同且每轮都在增长，单步延迟随上下文长度剧烈变化，AIMD 控制器将因非平稳延迟观测而发生剧烈振荡。</li>
+<li><strong>请求级批量凑齐导致巨大气泡</strong>：在请求级批处理下，把多条长度差异巨大的生成请求绑定在同一批次中，早结束的请求无法释放资源，直接催生了第二篇必读论文 <strong>Orca</strong>。</li>
+</ol>
+<hr>
+<h2 id="3-必读论文-iiorcaosdi-2022生成式-transformer-的迭代级与选择性批处理">3. 必读论文 II：Orca（OSDI 2022）——生成式 Transformer 的迭代级与选择性批处理</h2>
+<blockquote>
+<p><strong>论文信息</strong>：Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, Byung-Gon Chun. <em>Orca: A Distributed Serving System for Transformer-Based Generative Models</em>. USENIX OSDI 2022.</p>
+</blockquote>
+<h3 id="31-为什么请求级静态批处理在生成式-transformer-上彻底失效">3.1 为什么请求级静态批处理在生成式 Transformer 上彻底失效？</h3>
+<p>在 Orca 之前，主流分布式推理框架（如 NVIDIA Triton Inference Server 搭配 FasterTransformer）直接沿用了传统 DNN 的<strong>请求级批处理（Request-Level / Static Batching）</strong>范式：调度器从等待队列凑齐 $B$ 条请求组成一个批次，交给推理引擎执行完整的自回归生成循环，直到<strong>该批次全部 $B$ 条请求都生成完毕</strong>，才返回结果并接纳下一批请求。</p>
+<p>这种设计在生成式 LLM 负载下暴露出三大致命缺陷：</p>
+<ol>
+<li>
+<p><strong>早结束空洞（Early-Finish Bubble / Trailing Slot Waste）</strong>：
+不同请求的实际生成长度 $L_1, L_2, \dots, L_B$（直至输出 <code>&lt;EOS&gt;</code> 为止）相差悬殊。假如批内 7 条请求仅生成 20 个 token 即结束，第 8 条请求生成 500 个 token，前 7 条请求对应的显存槽位和计算槽位在后续 480 步中<strong>无法释放</strong>，必须继续填充空 token 陪跑计算直至第 500 步整批结束。
+设静态批内请求的输出长度为 $L_1, \dots, L_B$，系统总计消耗了 $B \cdot \max_{1 \le i \le B} L_i$ 个槽位-步（slot-iterations），而有效产出仅 $\sum_{i=1}^{B} L_i$ 个 token，槽位浪费率为：</p>
+<p>\[\text{Waste}_{\text{static}}(B) = 1 - \frac{\sum_{i=1}^{B} L_i}{B \cdot \max_{1 \le i \le B} L_i}\]</p>
+<p>即使在最温和的均匀分布 $L_i \sim \text{Uniform}[1, L_{\text{cap}}]$ 下，当 $B$ 增大时浪费率也渐近趋近 <strong>50%</strong>；在包含短问答与长代码/长推理的真实重尾生产分布下，槽位浪费率常超过 <strong>70%–85%</strong>。</p>
+</li>
+<li>
+<p><strong>晚到达队头阻塞（Late-Join / Head-of-Line Blocking）</strong>：
+当新请求到达时，即使当前批次已有多个槽位因提前结束而空转、GPU 算力与显存尚有充足余量，新请求也<strong>不能中途加入</strong>正在运行的批次，必须一直排队等到旧批次最长的那条请求彻底结束后才能开始 Prefill，严重推高排队延迟与首字时间（TTFT）。</p>
+</li>
+<li>
+<p><strong>张量形状异质性阻碍直接合批</strong>：
+假设我们想在每步动态替换已完成请求，立即遇到张量维度冲突：刚加入的新请求需要一次性处理完整输入提示词（Prefill，输入长度 $L_{\text{in},i} > 1$，历史 KV 长度为 $0$），而原本就在批内的请求每步只输入 $1$ 个新生成的 token（Decode），且各条 Decode 请求各自积累了互不相同的历史 KV 长度（如 $45, 128, 310$）。传统推理内核要求批量输入张量具有规则的 <code>[batch_size, seq_len, d_model]</code> 形状，完全无法直接把 Prefill 和不同进度的 Decode 塞进同一个 3D 张量。</p>
+</li>
+</ol>
+<h3 id="32-核心创新一迭代级调度iteration-level-scheduling">3.2 核心创新一：迭代级调度（Iteration-Level Scheduling）</h3>
+<p>Orca 的第一项突破是将引擎与调度器之间的执行契约从<strong>“按请求调度（Request-Level）”重构为“按单次迭代调度（Iteration-Level）”</strong>：</p>
+<ul>
+<li><strong>控制流反转（<code>schedule()</code> $\to$ <code>execute()</code> 循环）</strong>：
+引擎不再持有整条请求从头跑到尾的 <code>while</code> 循环，而是暴露一个仅执行<strong>单次前向迭代（Single Transformer Iteration）</strong>的接口。调度器在每个迭代周期执行三步闭环：
+<ol>
+<li><strong><code>schedule()</code> 准入与组批</strong>：检查当前在途活跃请求集合。若存在空闲槽位且等待队列非空，立即从队列头部取出新请求填入空位（赋予其执行本轮 Prefill 所需的元数据），与尚未结束的在途请求共同组成当前迭代的运行批次；</li>
+<li><strong><code>execute()</code> 单步前向</strong>：向分布式推理引擎下发当前批次（包含刚准入的 Prefill 请求以及正在 Decode 的请求），引擎执行<strong>恰好 1 轮</strong>全层前向计算与采样，为每条请求产出 1 个新 token 并流式推送给客户端；</li>
+<li><strong>即时回收（Early Retirement）</strong>：本轮执行结束后控制权立刻交还调度器。调度器检查各请求是否生成 <code>&lt;EOS&gt;</code> 或达到 <code>max_tokens</code>；一旦满足终止条件，<strong>立刻释放该请求的槽位与 KV Cache</strong>，使空位在<strong>紧接着的下一次迭代</strong>马上可以被新请求接管。</li>
+</ol>
+</li>
+</ul>
+<p>迭代级调度（如今业界更常称之为 <strong>Continuous Batching，连续批处理</strong>）从根本上消除了早结束空洞与晚到达队头阻塞：只要系统内存在待处理工作量，所有计算槽位持续保持满载。</p>
+<h3 id="33-核心创新二选择性批处理selective-batching">3.3 核心创新二：选择性批处理（Selective Batching）</h3>
+<p>为了在同一个迭代内既能把 Prefill 请求和 Decode 请求、以及不同历史长度的 Decode 请求打包在一起，又不需要低效的零填充（Padding），Orca 深入解剖了 Decoder-Only Transformer 每一层的计算图，提出了<strong>选择性批处理（Selective Batching）</strong>：</p>
+<h4>算子维度的本质二分法</h4>
+<p>在标准 Transformer 层中，算子按跨 token 数据依赖可分为两类：</p>
+<ol>
+<li><strong>Token-Wise（逐 token 独立）算子</strong>：
+包括 <code>QKV Linear Projection</code>、<code>Attention Output Linear Projection</code>、<code>MLP / FFN</code>（含第一层升维、GeLU/SiLU 激活与第二层降维）、<code>LayerNorm / RMSNorm</code> 以及残差相加（<code>Residual Add</code>）。这些算子只对单个 token 的隐向量 $h \in \mathbb{R}^{d_{\text{model}}}$ 做独立变换，<strong>完全不依赖同序列中的其他 token，也不依赖历史 KV Cache</strong>。</li>
+<li><strong>Sequence-Wise（序列内交互）算子</strong>：
+即 <strong><code>Self-Attention</code> 算子</strong>。每条请求 $i$ 的查询向量 $Q_i$ 只能与请求 $i$ 自己的历史键/值缓存（$K_i, V_i$）做点积、因果掩码（Causal Mask）与 Softmax 归一化。不同请求的注意力矩阵形状互异（Prefill 为 $[L_{\text{in},i},\; L_{\text{in},i}]$，Decode 为 $[1,\; L_{\text{ctx},i}]$），在物理内存与语义上完全隔离。</li>
+</ol>
+<h4>展平张量流与 <code>Split</code> / <code>Merge</code> 边界</h4>
+<p>基于上述洞察，Orca 不再把整个 Transformer 层强行捆绑在统一批维度上，而是<strong>仅对 Token-Wise 算子做批处理，对 Attention 算子则拆分为逐请求独立执行</strong>：</p>
+<ol>
+<li>
+<p><strong>展平拼接（Pack / Flatten）</strong>：
+设本轮迭代共有 $B$ 条活跃请求，第 $i$ 条请求本轮待处理的 token 数为 $n_i$（若处于 Prefill 阶段则 $n_i = L_{\text{in},i}$，若处于 Decode 阶段则 $n_i = 1$）。Orca 在不填充任何零元素的前提下，将所有请求的输入隐向量直接沿行方向拼接为一个紧凑的<strong>二维展平张量</strong>：</p>
+<p>\[X_{\text{flat}} \in \mathbb{R}^{N_{\text{tok}} \times d_{\text{model}}}, \qquad N_{\text{tok}} = \sum_{i=1}^{B} n_i\]</p>
+</li>
+<li>
+<p><strong>批量执行非注意力线性层（Batched Linear / Norm / GeLU）</strong>：
+<code>LayerNorm</code>、<code>QKV 投影</code> 直接在 $[N_{\text{tok}}, d_{\text{model}}]$ 的二维大张量上执行单次高效 GEMM。这意味着即使批次中只有 1 条长 Prefill 和 15 条单步 Decode，全部 15 条 Decode token 也与 Prefill token 共享同一次权重读取，直接将线性层推进高算术强度区间。</p>
+</li>
+<li>
+<p><strong><code>Split</code> $\to$ 逐请求 Attention $\to$ <code>Merge</code></strong>：</p>
+<ul>
+<li><strong><code>Split</code> 操作</strong>：在进入 Self-Attention 前，引擎依据各请求的边界偏移 $[n_1, n_2, \dots, n_B]$ 将投影得到的 $Q_{\text{flat}}, K_{\text{flat}}, V_{\text{flat}}$ 拆分为 $B$ 份独立请求片段；</li>
+<li><strong>独立 Attention 计算</strong>：对每条请求 $i$ 单独调用 Attention 内核（Prefill 请求执行因果自注意力并写入初始 KV Cache；Decode 请求将新算出的 1 个 $K_i, V_i$ 追加到自身历史 KV Cache 后执行单步注意力查询），彼此无需任何长度对齐或 Padding；</li>
+<li><strong><code>Merge</code> 操作</strong>：Attention 计算完成后，再把 $B$ 份输出张量沿行方向重新拼接回 $[N_{\text{tok}}, d_{\text{model}}]$ 的二维紧凑张量，继续以单次大 GEMM 批量执行后续 <code>Output Projection</code>、<code>LayerNorm</code> 与两层 <code>MLP</code>。</li>
+</ul>
+</li>
+</ol>
+<h3 id="34-分布式并行扩展层内张量并行与层间流水线并行">3.4 分布式并行扩展：层内张量并行与层间流水线并行</h3>
+<p>对于无法放入单卡显存的千亿级模型（如 GPT-3 175B），Orca 将迭代级选择性批处理无缝结合到<strong>二维混合并行架构（Intra-Layer Tensor Parallelism + Inter-Layer Pipeline Parallelism）</strong>中：</p>
+<ol>
+<li><strong>层内张量并行（Tensor Parallelism, TP）</strong>：
+<ul>
+<li>采用 Megatron-LM 切分方案：每层 QKV 投影与 MLP 升维矩阵按列切分（Column-Parallel），Output 投影与 MLP 降维矩阵按行切分（Row-Parallel）并在各步之后执行一次 <code>AllReduce</code>；</li>
+<li>Attention 阶段按注意力头维度（$H_q, H_{kv}$）均匀切分到各个 TP Rank，每个 Rank 本地维护所属注意力头的 KV Cache 并独立执行 <code>Split</code> 后的逐请求 Attention，无需额外通信；</li>
+<li><strong>关键兼容性</strong>：由于展平矩阵 $X_{\text{flat}} \in \mathbb{R}^{N_{\text{tok}} \times d_{\text{model}}}$ 在所有 TP Rank 上的形状完全一致，<code>AllReduce</code> 规约操作对混合了 Prefill 与 Decode 的任意批次完全透明。</li>
+</ul>
+</li>
+<li><strong>层间流水线并行（Pipeline Parallelism, PP）</strong>：
+<ul>
+<li>将模型的 $n_{\text{layers}}$ 层均匀切分到 $P$ 个流水线节点组（Workers），前向激活值沿 Stage $1 \to 2 \to \dots \to P$ 流水传递；</li>
+<li>在传统请求级批处理中，当一个包含多个微批的静态批次接近尾声时，部分请求提前结束会导致后期流水线阶段严重空泡；</li>
+<li>在 Orca 中，控制平面以迭代为单位向流水线持续注入多个并发的<strong>迭代微批（Iteration Micro-batches）</strong>。由于每个微批内的空余槽位都会在下一轮立即被新请求补齐，各个流水线 Stage 的计算负载长期保持均衡与紧凑，近乎消除了流水线尾部气泡。同时，Orca 通过分离轻量级控制消息与数据张量传输（仅传输 $[N_{\text{tok}}, d_{\text{model}}]$ 激活张量而不跨机传递全量调度元数据结构），将调度控制开销压到极低。</li>
+</ul>
+</li>
+</ol>
+<h3 id="35-osdi-2022-评测结果与遗留系统边界">3.5 OSDI 2022 评测结果与遗留系统边界</h3>
+<p>在 USENIX OSDI 2022 的实验评测中（覆盖 GPT-3 345M、13B 与 175B 模型及真实变长生产追踪负载）：</p>
+<ul>
+<li><strong>极致的吞吐-延迟帕累托突破</strong>：在保持同等平均延迟或严格 P99 尾延迟约束下，Orca 相比基于请求级批处理的 SOTA 基线 FasterTransformer 实现了高达 <strong>36.9× 的有效吞吐提升</strong>（GPT-3 175B 负载）；在同等吞吐压力下，端到端延迟降低了一个数量级以上。</li>
+<li><strong>机制消融验证</strong>：实验证明“迭代级调度”与“选择性批处理”必须协同生效——若只做迭代级换入换出而不拆分 Attention（强行 Padding），变长开销会抵消批处理收益；反之若不做迭代级替换，静态长尾空洞依然会摧毁有效利用率。</li>
+</ul>
+<p><strong>Orca 遗留的三大系统演进方向（直接引出后续课程）</strong>：</p>
+<ol>
+<li><strong>连续 KV Cache 预分配导致的显存碎片</strong>：Orca 为每条请求预分配连续的最大序列长度缓冲区（Contiguous Pre-allocation），造成大量内部与外部显存浪费，严重限制了最大可并发批大小 $B$。该问题在一年后由 <strong>vLLM（PagedAttention，Lecture 3）</strong> 通过虚拟分页 KV Cache 彻底解决。</li>
+<li><strong>长 Prefill 混入带来的生成停顿（Generation Stalls）</strong>：虽然 Selective Batching 允许把一条包含数千 token 的新 Prompt 与正在生成的 Decode 拼在同一迭代里，但这次包含几千行矩阵乘法的迭代耗时可能从 ~20 ms 骤增至数百毫秒，导致同批所有正在生成的 Decode 请求在同一轮被迫全部卡顿（TPOT 尖峰）。这一矛盾直接催生了 <strong>Sarathi-Serve 的 Chunked Prefills</strong> 与 <strong>DistServe / NVIDIA Dynamo 的 Prefill-Decode 物理分离（Lecture 6）</strong>。</li>
+<li><strong><code>Split/Merge</code> 显式内存拷贝与碎裂 Kernel Launch</strong>：在极高并发（如 $B = 256$）且包含大量短请求时，逐请求串行或分流发射 Attention 内核会引入不可忽视的 CPU launch 延迟与张量切片/合并开销。现代推理引擎借助 <strong>FlashAttention <code>varlen</code> 接口</strong> 与 <strong>FlashInfer（Lecture 10）</strong> 的 ragged/paged 融合内核，已经完全消除了显式的 <code>Split/Merge</code> 内存重组。</li>
+</ol>
+<hr>
+<h2 id="4-横向对比与课程实验衔接cs349d-miniengine-milestone-1">4. 横向对比与课程实验衔接（CS349D-MiniEngine Milestone 1）</h2>
+<h3 id="41-clipper-vs-orca-系统特性对照">4.1 Clipper vs Orca 系统特性对照</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">系统维度</th>
+<th style="text-align:left">Clipper（NSDI 2017）</th>
+<th style="text-align:left">Orca（OSDI 2022）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>目标工作负载</strong></td>
+<td style="text-align:left">通用无状态 ML 预测（图像分类、推荐、特征打分）</td>
+<td style="text-align:left">自回归生成式 Transformer（GPT 系列 / 现代 LLM）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>执行形态假设</strong></td>
+<td style="text-align:left">单次前向调用即完成，样本间无跨步持久状态</td>
+<td style="text-align:left">变长 Prefill + 未知步数迭代 Decode，强依赖 KV Cache</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>批处理调度粒度</strong></td>
+<td style="text-align:left"><strong>请求级（Request-Level）</strong>：按队列凑批一次执行完</td>
+<td style="text-align:left"><strong>迭代级（Iteration-Level）</strong>：单步前向后立即回收与补位</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>核心批处理算法</strong></td>
+<td style="text-align:left"><strong>AIMD 自适应批上限</strong> + <strong>Delayed Batching</strong> 时间窗凑批</td>
+<td style="text-align:left"><strong>Continuous Batching</strong> + <strong>Selective Batching（展平 + Split/Merge）</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>变长序列处理</strong></td>
+<td style="text-align:left">同模型假定固定输入形状或独立请求执行</td>
+<td style="text-align:left">非 Attention 展平为 $[\sum L_i, d]$，Attention 逐请求独立计算</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>容错与尾部优化</strong></td>
+<td style="text-align:left">LRU 预测缓存 + Anytime Prediction 丢弃慢副本 + Bandit 路由</td>
+<td style="text-align:left">消除早结束气泡与队头阻塞 + 2D 并行（TP + PP）微批流水</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>遗留关键瓶颈</strong></td>
+<td style="text-align:left">无法处理多轮自回归状态与动态变长 KV Cache</td>
+<td style="text-align:left">连续 KV 预分配内存碎片（$\to$ PagedAttention）；混批 Prefill 停顿（$\to$ Chunked / PD 分离）</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="42-直接衔接cs349d-miniengine-milestone-1milestone1-batching">4.2 直接衔接：CS349D-MiniEngine Milestone 1（<code>milestone1-batching/</code>）</h3>
+<p>课程官方实战作业 <strong>Milestone 1: Batching &amp; Continuous Batching</strong> 正是对 Lecture 5 核心理论的最小化端到端工程复现。在起始代码（Baseline）中，<code>miniengine/scheduler.py</code> 的 <code>_step_baseline()</code> 每次仅从 <code>waiting</code> 队列取出 1 条请求，完成 <code>prefill</code> 后在 <code>while</code> 循环里逐个 token 调用 <code>decode_step</code> 直到结束，导致 GPU Decode 阶段长期以 $B = 1$ 的 GEMV 模式空转。</p>
+<p>Milestone 1 分两个递进阶段将单请求引擎改造为 Orca 风格连续批处理引擎（详细源码拆解见 <a href="../milestone1-batching/">Milestone 1 实战指南</a>）：</p>
+<ol>
+<li>
+<p><strong>Part A — 批量解码前向通道（Batched Forward Pass）</strong>：</p>
+<ul>
+<li>在 <code>miniengine/engine.py</code> 中新增 <code>batched_decode(requests)</code> 方法：将每条在途请求最新生成的 token 堆叠为 <code>(batch, 1)</code>，将异构长度的历史 KV Cache（如 <code>[100, 200, 150]</code>）在序列维右填充至批次最大值 <code>max_cache_len = 200</code>；</li>
+<li>在 <code>miniengine/model.py</code> 中将 <code>attention_mask</code> 参数贯通至 <code>Attention → TransformerBlock → TransformerModel → CausalLM</code>，构造 <code>(batch, 1, 1, max_cache_len + 1)</code> 浮点掩码屏蔽中间无效填充区间 <code>[cl, max_cache_len)</code>，并严格传入每条请求的<strong>真实长度 <code>position_ids</code></strong> 保证 RoPE 旋转位置编码正确；</li>
+<li>前向结束后再切片剔除填充区间，仅保留 <code>[:, :, :cl, :]</code> 与 <code>[:, :, -1:, :]</code> 拼接。在 <code>Qwen/Qwen3-4B-Instruct-2507</code> 模型、并发度 16 下，仅把线性层从 GEMV 转为 GEMM 即可取得 <strong>5–7×</strong> 的解码吞吐提升。</li>
+</ul>
+</li>
+<li>
+<p><strong>Part B — 迭代级连续批处理（Iteration-Level Continuous Batching）</strong>：</p>
+<ul>
+<li>重写 <code>miniengine/scheduler.py</code> 中的 <code>_step_batched()</code>，把原有的“单请求跑到底”拆分为单步调度契约：
+<ul>
+<li><strong>Phase 1（准入与逐条 Prefill）</strong>：只要 <code>len(self.running) + len(to_prefill) &lt; self.max_running</code>，立刻从 <code>waiting</code> 队列准入新请求并逐条执行 <code>engine.prefill(req)</code>，产出首 token 后立即加入 <code>self.running</code>；</li>
+<li><strong>Phase 2（联合 Batched Decode 与即时回收）</strong>：在同一 <code>step()</code> 内对全部 <code>self.running</code>（含刚完成 Prefill 的新请求）执行一次 <code>engine.batched_decode(self.running)</code>，并在循环末尾立刻移除已生成停止符或达到长度上限的请求，空出槽位在下一迭代直接承接新请求。</li>
+</ul>
+</li>
+<li><strong>向后继里程碑的演进伏笔</strong>：Milestone 1 通过真实运行 <code>bench_serving.py</code> 验证了 Orca 消除静默空洞与降低排队 TTFT 的巨大收益，同时也让开发者亲眼观察到两个现象——每步 <code>F.pad</code> + <code>torch.cat</code> 引起的分配器碎片与内存上限缺失（Milestone 2 <strong>PagedAttention</strong> 解决），以及 Phase 1 同步逐条 Prefill 导致 Phase 2 Decode 整体卡顿（Milestone 3 <strong>Chunked Prefill</strong> 解决）。</li>
+</ul>
+</li>
+</ol>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../lec03-serving-engines/"><span class="pager-dir">← 上一章 (Lec 03)</span><span class="pager-title">L03 PagedAttention 与引擎</span></a>
+        <a class="pager-card next" href="../lec06-disaggregation/"><span class="pager-dir">下一章 (Lec 06) →</span><span class="pager-title">L06 PD 分离：DistServe/Dynamo</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-硬件背景算力-带宽剪刀差与批处理的吞吐-延迟权衡">1. 硬件背景：算力-带宽剪刀差与批处理的吞吐-延迟权衡</a></li><li class="toc-h2"><a href="#2-必读论文-iclippernsdi-2017通用低延迟在线预测服务系统">2. 必读论文 I：Clipper（NSDI 2017）——通用低延迟在线预测服务系统</a></li><li class="toc-h3"><a href="#21-核心动机与设计目标">2.1 核心动机与设计目标</a></li><li class="toc-h3"><a href="#22-分层系统架构model-abstraction-layer-与-model-selection-layer">2.2 分层系统架构：Model Abstraction Layer 与 Model Selection Layer</a></li><li class="toc-h3"><a href="#23-预测结果缓存prediction-caching">2.3 预测结果缓存（Prediction Caching）</a></li><li class="toc-h3"><a href="#24-自适应批处理aimd与延迟批处理delayed-batching">2.4 自适应批处理（AIMD）与延迟批处理（Delayed Batching）</a></li><li class="toc-h3"><a href="#25-慢节点缓解straggler-mitigation与-anytime-prediction">2.5 慢节点缓解（Straggler Mitigation）与 Anytime Prediction</a></li><li class="toc-h3"><a href="#26-多模型集成与多臂老虎机选择bandit-based-model-selection">2.6 多模型集成与多臂老虎机选择（Bandit-Based Model Selection）</a></li><li class="toc-h3"><a href="#27-clipper-实测收益与面向-llm-的结构性失效">2.7 Clipper 实测收益与面向 LLM 的结构性失效</a></li><li class="toc-h2"><a href="#3-必读论文-iiorcaosdi-2022生成式-transformer-的迭代级与选择性批处理">3. 必读论文 II：Orca（OSDI 2022）——生成式 Transformer 的迭代级与选择性批处理</a></li><li class="toc-h3"><a href="#31-为什么请求级静态批处理在生成式-transformer-上彻底失效">3.1 为什么请求级静态批处理在生成式 Transformer 上彻底失效？</a></li><li class="toc-h3"><a href="#32-核心创新一迭代级调度iteration-level-scheduling">3.2 核心创新一：迭代级调度（Iteration-Level Scheduling）</a></li><li class="toc-h3"><a href="#33-核心创新二选择性批处理selective-batching">3.3 核心创新二：选择性批处理（Selective Batching）</a></li><li class="toc-h3"><a href="#34-分布式并行扩展层内张量并行与层间流水线并行">3.4 分布式并行扩展：层内张量并行与层间流水线并行</a></li><li class="toc-h3"><a href="#35-osdi-2022-评测结果与遗留系统边界">3.5 OSDI 2022 评测结果与遗留系统边界</a></li><li class="toc-h2"><a href="#4-横向对比与课程实验衔接cs349d-miniengine-milestone-1">4. 横向对比与课程实验衔接（CS349D-MiniEngine Milestone 1）</a></li><li class="toc-h3"><a href="#41-clipper-vs-orca-系统特性对照">4.1 Clipper vs Orca 系统特性对照</a></li><li class="toc-h3"><a href="#42-直接衔接cs349d-miniengine-milestone-1milestone1-batching">4.2 直接衔接：CS349D-MiniEngine Milestone 1（milestone1-batching/）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

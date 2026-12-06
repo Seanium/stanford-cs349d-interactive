@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MiniEngine Milestone 3（含 L13 PA 课）：分块预填充、Radix 缓存与 Retraction · 完整精译版 · Stanford CS349D</title>
+  <meta name="description" content="`--prefill-chunk-size` 激活峰控、`radix_cache.py` 前缀复用及 Decode OOM 抢占恢复" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>完整精译版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/milestone3-chunked-radix/" class="">交互精学版</a>
+        <a href="./" class="active">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link active" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">M3 · L13 · 完整精译版 · Stanford CS349D</div>
+        <h1 class="chapter-title">MiniEngine Milestone 3（含 L13 PA 课）：分块预填充、Radix 缓存与 Retraction</h1>
+        <p class="chapter-subtitle">`--prefill-chunk-size` 激活峰控、`radix_cache.py` 前缀复用及 Decode OOM 抢占恢复</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../guide/milestone3-chunked-radix/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>本页对应 Stanford CS349D <strong>Lecture 13（Programming Assignment Meeting 2）</strong> 与 <strong>MiniEngine Milestone 3</strong> 官方实验规范，完整涵盖 <code>milestones/milestone3.md</code> 的全部技术要求、核心骨架 <code>miniengine/radix_cache.py</code> 的完整原始定义与不变量约束，以及基准脚本 <code>benchmark/bench_cache.py</code> 与观测接口 <code>/cache_stats</code> 的工作负载规范。</p>
+<h2 id="实验目标objective">实验目标（Objective）</h2>
+<p>在 Milestone 2 分页引擎之上叠加两项正交优化：</p>
+<ol>
+<li><strong>分块预填充（Chunked Prefill）</strong>：限制单步 Prefill 前向传播的激活显存（activation memory）峰值占用，使长提示词（long prompts）与高并发（high concurrency）请求不会击穿注意力分数、MLP 中间张量等激活缓冲区而发生 OOM。</li>
+<li><strong>Radix 前缀缓存（Radix Prefix Cache）</strong>：消除共享 Token 前缀请求之间的冗余 Prefill 计算——适用于带检索上下文的 RAG、重发对话历史的多轮对话（multi-turn chat）、复用相同示例块的 Few-shot 评测等场景。</li>
+</ol>
+<p>两项优化均构建于 Milestone 2 的分页 KV 显存池（paged KV pool）之上。<strong>实施顺序：先实现 Part A（Chunked Prefill），再在其之上构建 Part B（Radix Prefix Cache）。</strong></p>
+<hr>
+<h2 id="part-a分块预填充chunked-prefill">Part A：分块预填充（Chunked Prefill）</h2>
+<p>Milestone 2 的 Prefill 阶段会在一次打包变长（packed varlen）前向传播中处理所有已准入请求的完整提示词——单步的 Query Token 总数（per-step q-token total）可能飙升至数万个，由此生成的激活张量（activation tensors）体积会超出 GPU 剩余可用显存，直接引发 <strong>CUDA OOM</strong>。分块预填充通过一个可配置的预算上限对单步 q-token 数量封顶，从而使激活显存占用仅随<strong>分块大小（chunk size）</strong>扩展，而不再随<strong>提示词总长度（prompt length）</strong>扩展。</p>
+<p>除了规避 OOM 之外，分块预填充还为你构建 Part B 所需的<strong>显存压力兜底机制（memory-pressure backstop）</strong>奠定基础：当并发长提示词无法以完整长度同时装入 KV 池时，调度器可以每次仅准入一个分块（one chunk at a time），并依靠缓存驱逐或已有请求完成来逐步回收物理页。</p>
+<h3 id="必选命令行参数required-cli">必选命令行参数（Required CLI）</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数标志</th>
+<th style="text-align:left">说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>--prefill-chunk-size N</code></td>
+<td style="text-align:left">单步 Prefill 的最大 Token 预算。设为 <code>0</code> 表示禁用分块（回退至 Milestone 2 单次全量路径）。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="验收目标target">验收目标（Target）</h3>
+<ul>
+<li><strong>OOM 规避（OOM avoidance）</strong>：构造一组在你的 GPU 上使用 <code>--prefill-chunk-size 0</code> 会发生 OOM、而开启合理分块大小后可成功完赛的 <code>bench_serving</code> 测试配置（增大 <code>--input-len</code>、提高 <code>--concurrencies</code>，或两者兼有）。展示未分块运行时的故障现象（服务端日志出现 CUDA OOM，客户端返回 HTTP 5xx 或流式断连错误），以及启用分块后的成功结果。</li>
+<li><strong>无性能与精度回归（No regression）</strong>：选择一组能<strong>真正触发分块执行</strong>的 chunk size 与 input length——例如 <code>--prefill-chunk-size 512</code> 搭配 <code>--input-len 4096</code>（每个请求约切分为 8 个 chunk）——确认分块路径与未分块基线在吞吐量（throughput）、TTFT p50/p99、TPOT（在并发度 <code>1 / 4 / 16</code> 下运行 <code>bench_serving</code>）以及模型精度（<code>bench_accuracy</code> MMLU）上均在噪声误差范围内持平。所选输入长度必须足够长以触发多块切分，但又必须足够短以确保未分块基线仍能装入显存（与一个直接 OOM 的基线对比毫无意义）。<strong>在实验报告中，必须明确阐述你选择特定 <code>chunk_size</code> 与 <code>input_len</code> 的工程推理</strong>：<code>chunk_size</code> 过小会为每个分块付出额外的 kernel 启动开销；<code>chunk_size</code> 过大则会丧失规避激活 OOM 的作用；<code>chunk_size</code>、<code>input_len</code>、<code>concurrency</code> 与 GPU 空闲激活显存之间的定量关系正是本实验要求刻画的核心，务必将这些权衡显式写清。</li>
+</ul>
+<hr>
+<h2 id="part-bradix-前缀缓存radix-prefix-cache">Part B：Radix 前缀缓存（Radix Prefix Cache）</h2>
+<p>增加一个「Token 前缀 → KV 物理页」缓存，使提示词存在重叠前缀的请求可以直接复用已经算好的 KV 状态。包含核心数据结构不变量与方法存根的骨架代码位于 <code>miniengine/radix_cache.py</code>，你需要补全全部实现并将其接入 <code>engine.py</code>、<code>scheduler.py</code> 与 <code>kv_memory_pool.py</code>。</p>
+<p>缓存实现必须满足以下四项硬性约束：</p>
+<ol>
+<li><strong>按页粒度匹配（page granularity）</strong>：受限于当前注意力内核的元数据格式，绝不允许共享半满的页（partial-page sharing）。</li>
+<li><strong>同时匹配提示词与生成输出（prompt + generation）</strong>：将请求生成的输出 Token 一并纳入缓存，从而使多轮对话能够直接命中上一轮模型生成的回复。</li>
+<li><strong>与显存池空闲链表共存（coexist with the pool's free list）</strong>：被缓存树持有的物理页<strong>不属于</strong>空闲页；当空闲页不足时，<code>KVMemoryPool.allocate</code> 应在抛出 OOM 之前先向前缀缓存请求驱逐 LRU 页面。</li>
+<li><strong>锁定在途借用页（pin in-flight matches）</strong>：对正在运行中的请求所借用的缓存页加引用计数锁，确保它们不会在请求执行期间被底层驱逐。</li>
+</ol>
+<h3 id="仓库已提供的脚手架provided-scaffolding">仓库已提供的脚手架（Provided Scaffolding）</h3>
+<p>代码库已内置以下基础设施与观测挂钩：</p>
+<ul>
+<li><strong><code>/cache_stats</code> HTTP 端点</strong>：暴露全局缓存命中率、查找次数、插入与驱逐页数等计数器（定义于 <code>miniengine/server.py</code>）。</li>
+<li><strong><code>usage.cache_hit_tokens</code> 字段</strong>：在每次 <code>/v1/chat/completions</code> 响应（流式末帧及非流式响应体）的 <code>usage</code> 字典中返回当前请求的页对齐前缀命中 Token 数。</li>
+<li><strong><code>benchmark/bench_cache.py</code> 基准脚本</strong>：提供 <code>shared</code> 与 <code>multiturn</code> 两种共享前缀评测工作负载。</li>
+<li><strong><code>Request.cache_hit_tokens</code> 字段</strong>：位于 <code>miniengine/core.py</code>，用于记录单请求的缓存命中 Token 统计。</li>
+</ul>
+<p>你需要自行补全的部分包括：CLI 参数 <code>--disable-radix-cache</code>、<code>miniengine/radix_cache.py</code> 中的全部方法体，以及 Engine / Scheduler / KVMemoryPool 三层之间的完整打通。</p>
+<h3 id="必选命令行参数required-cli-2">必选命令行参数（Required CLI）</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数标志</th>
+<th style="text-align:left">说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>--disable-radix-cache</code></td>
+<td style="text-align:left">禁用前缀缓存（默认情况下前缀缓存处于开启状态）。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="cachestats-接口响应字段来自-miniengineserverpy"><code>/cache_stats</code> 接口响应字段（来自 <code>miniengine/server.py</code>）</h3>
+<p>当 <code>engine.radix_cache</code> 尚未接入时，GET <code>/cache_stats</code> 返回 <code>{&quot;enabled&quot;: False}</code>；接入后返回完整实时快照：</p>
+<pre><code class="hljs language-json"><span class="hljs-punctuation">{</span>
+  <span class="hljs-attr">&quot;enabled&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-literal"><span class="hljs-keyword">true</span></span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;hit_rate&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0.0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;total_lookups&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;total_query_tokens&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;total_hit_tokens&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;total_inserted_pages&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;total_evicted_pages&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;num_cached_pages&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;pool_num_free&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;pool_num_evictable&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">0</span>
+<span class="hljs-punctuation">}</span>
+</code></pre>
+<h3 id="骨架源码与不变量miniengineradixcachepy">骨架源码与不变量：<code>miniengine/radix_cache.py</code></h3>
+<p>以下为官方仓库提供的 <code>miniengine/radix_cache.py</code> 完整原始骨架，请严格遵循其中的数据结构不变量、<code>CacheMetrics</code> 埋点要求与 SGLang 风格的锁命名规范：</p>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;Radix-tree prefix cache — Milestone 3, Part B.
+
+Stores already-computed KV pages keyed by token prefix so a new request whose
+prompt starts with a cached prefix can reuse those pages instead of
+recomputing them.  This file is the **skeleton** — fill in the methods marked
+``TODO``.
+
+The data structure is a radix tree whose nodes own KV pages from the
+``KVMemoryPool``.  Pages held by the cache are *not* in the pool&#x27;s free list;
+they return there only when the cache evicts them (LRU) or when an in-flight
+insert chooses to free a redundant duplicate.
+
+Performance counters in ``CacheMetrics`` are read by the ``/cache_stats``
+endpoint and by the scheduler&#x27;s per-prefill-batch INFO log line.  Update them
+inside your implementation so those observability hooks light up.
+&quot;&quot;&quot;</span>
+
+<span class="hljs-keyword">from</span> __future__ <span class="hljs-keyword">import</span> annotations
+
+<span class="hljs-keyword">import</span> logging
+<span class="hljs-keyword">import</span> time
+<span class="hljs-keyword">from</span> dataclasses <span class="hljs-keyword">import</span> dataclass, field
+<span class="hljs-keyword">from</span> typing <span class="hljs-keyword">import</span> TYPE_CHECKING
+
+<span class="hljs-keyword">if</span> TYPE_CHECKING:
+    <span class="hljs-keyword">from</span> miniengine.kv_memory_pool <span class="hljs-keyword">import</span> KVMemoryPool
+
+logger = logging.getLogger(__name__)
+
+
+<span class="hljs-meta">@dataclass</span>
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">CacheMetrics</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Aggregate cache statistics — surfaced via ``/cache_stats``.&quot;&quot;&quot;</span>
+
+    total_lookups: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+    total_query_tokens: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+    total_hit_tokens: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+    total_inserted_pages: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+    total_evicted_pages: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+
+<span class="hljs-meta">    @property</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">hit_rate</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">float</span>:
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.total_query_tokens == <span class="hljs-number">0</span>:
+            <span class="hljs-keyword">return</span> <span class="hljs-number">0.0</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>.total_hit_tokens / <span class="hljs-variable language_">self</span>.total_query_tokens
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">RadixNode</span>:
+    <span class="hljs-string">&quot;&quot;&quot;A radix-tree node.  Design hints — adjust to fit your implementation:
+
+    * ``parent`` / ``children`` form the tree.
+    * ``key`` carries the tokens on the edge from the parent.
+    * ``pages`` are the KV pages corresponding to those tokens; for safety
+      against partial-page sharing, keep ``len(key)`` a multiple of
+      ``page_size`` and ``len(pages) == len(key) // page_size``.
+    * ``ref_count`` should reflect &quot;number of locked leaves in this
+      subtree&quot; so eviction can check a single field.  Manipulated by
+      ``inc_lock_ref`` / ``dec_lock_ref``.
+    * ``last_access`` drives LRU.
+    &quot;&quot;&quot;</span>
+
+    __slots__ = (<span class="hljs-string">&quot;parent&quot;</span>, <span class="hljs-string">&quot;children&quot;</span>, <span class="hljs-string">&quot;key&quot;</span>, <span class="hljs-string">&quot;pages&quot;</span>, <span class="hljs-string">&quot;ref_count&quot;</span>, <span class="hljs-string">&quot;last_access&quot;</span>)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-variable language_">self</span>.parent: RadixNode | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>
+        <span class="hljs-variable language_">self</span>.children: <span class="hljs-built_in">dict</span> = {}
+        <span class="hljs-variable language_">self</span>.key: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = []
+        <span class="hljs-variable language_">self</span>.pages: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = []
+        <span class="hljs-variable language_">self</span>.ref_count: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+        <span class="hljs-variable language_">self</span>.last_access: <span class="hljs-built_in">float</span> = time.monotonic()
+
+
+<span class="hljs-meta">@dataclass</span>
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">MatchResult</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Result of a prefix lookup.
+
+    ``matched_tokens`` is page-aligned (multiple of ``page_size``);
+    ``matched_pages`` carries the KV pages for those tokens.
+    ``last_node`` is the deepest node the walk reached — callers lock it
+    (``inc_lock_ref``) for the lifetime of the borrowing request.
+    &quot;&quot;&quot;</span>
+
+    matched_pages: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = field(default_factory=<span class="hljs-built_in">list</span>)
+    matched_tokens: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+    last_node: RadixNode | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">RadixCache</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Token-prefix → KV-pages cache backed by a radix tree.
+
+    Required behaviours (see milestone 3 doc):
+      * page-aligned matching — never return a partial-page result
+      * LRU eviction of unlocked subtrees
+      * eviction-on-allocate: ``KVMemoryPool.allocate`` should call
+        ``cache.evict(n)`` when the free list is short
+      * ``inc_lock_ref`` / ``dec_lock_ref`` protect in-flight requests
+        (same names as sglang&#x27;s radix cache).
+    &quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, pool: <span class="hljs-string">&quot;KVMemoryPool&quot;</span></span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-variable language_">self</span>.pool = pool
+        <span class="hljs-variable language_">self</span>.page_size = pool.page_size
+        <span class="hljs-variable language_">self</span>.root = RadixNode()
+        <span class="hljs-variable language_">self</span>.metrics = CacheMetrics()
+
+<span class="hljs-meta">    @property</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">num_cached_pages</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Total pages currently held by the tree.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: track and report&quot;</span>)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">num_evictable_pages</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Pages that an LRU sweep could free right now.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: walk the tree, count unlocked pages&quot;</span>)
+
+    <span class="hljs-comment"># ── Lookup ─────────────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">match_prefix</span>(<span class="hljs-params">self, tokens: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>) -&gt; MatchResult:
+        <span class="hljs-string">&quot;&quot;&quot;Find the longest page-aligned prefix of ``tokens`` in the tree.
+
+        Update ``metrics.total_lookups`` / ``total_query_tokens`` /
+        ``total_hit_tokens`` so the perf counters are accurate.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: walk the tree page by page&quot;</span>)
+
+    <span class="hljs-comment"># ── Lock ref counting (sglang-style) ───────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">inc_lock_ref</span>(<span class="hljs-params">self, node: RadixNode | <span class="hljs-literal">None</span></span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Lock ``node`` (and the path to root) against eviction.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: increment ref_count along the path&quot;</span>)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">dec_lock_ref</span>(<span class="hljs-params">self, node: RadixNode | <span class="hljs-literal">None</span></span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Release a lock.  Refresh ``last_access`` while walking.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: decrement ref_count along the path&quot;</span>)
+
+    <span class="hljs-comment"># ── Insertion ──────────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">insert_and_return</span>(<span class="hljs-params">
+        self, tokens: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>], pages: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]
+    </span>) -&gt; <span class="hljs-built_in">tuple</span>[RadixNode, <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]]:
+        <span class="hljs-string">&quot;&quot;&quot;Insert (tokens, pages) into the tree.
+
+        Returns ``(leaf_node, redundant_pages)``: ``redundant_pages`` are
+        pages the caller handed in that were duplicates of pages already
+        cached at the same prefix — the caller should return them to the
+        pool.  Update ``metrics.total_inserted_pages`` to reflect what
+        actually got added.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: walk down, split at page boundaries&quot;</span>)
+
+    <span class="hljs-comment"># ── Eviction ───────────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">evict</span>(<span class="hljs-params">self, n_pages_needed: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;LRU-evict at least ``n_pages_needed`` pages (best effort).
+
+        Return the number actually freed.  Bump
+        ``metrics.total_evicted_pages``.  Never touch a locked node.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: walk leaves, free oldest until N freed&quot;</span>)
+
+    <span class="hljs-comment"># ── Maintenance ────────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">reset</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Drop the whole tree, return every page to the pool.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">raise</span> NotImplementedError(<span class="hljs-string">&quot;TODO: walk + return_pages(...) + reset root&quot;</span>)
+</code></pre>
+<h3 id="缓存基准脚本benchmarkbenchcachepy-负载摘要">缓存基准脚本：<code>benchmark/bench_cache.py</code> 负载摘要</h3>
+<p><code>benchmark/bench_cache.py</code> 通过向服务发送流式 <code>POST /v1/chat/completions</code> 请求并解析返回末帧里的 <code>usage.cache_hit_tokens</code> 来度量端到端缓存加速效果，内建两种工作负载：</p>
+<ol>
+<li><strong><code>shared</code> 工作负载</strong>：构造 $K$ 个相互独立的问题组，每组共享一条合成长前缀（首部编码 <code>Group {group_id} context:</code> 确保跨组首页 Token 完全不同、避免跨组污染，后接重复填充句直至达到 <code>--shared-prefix-len</code>），组内包含 $N$ 个带有全局唯一 <code>Question {q_id}:</code> 前缀的问题尾部（长度由 <code>--question-len</code> 控制，<code>0</code> 表示仅使用约 5–10 Token 的短问句）。支持调参：<code>--num-groups</code>（默认 10）、<code>--questions-per-group</code>（默认 10）、<code>--shared-prefix-len</code>（默认 500）、<code>--question-len</code>（默认 0）、<code>--concurrency</code>（默认 8）、<code>--max-tokens</code>（默认 64）。请求按组顺序放入队列，输出总墙钟时间、请求吞吐、生成 tok/s、TTFT p50/p99、整句延迟 p50/p99、命中率及逐组明细（Per-group breakdown）。</li>
+<li><strong><code>multiturn</code> 工作负载</strong>：模拟 $N$ 个并发会话（<code>--num-sessions</code>，默认 16），每个会话串行推进 $M$ 轮对话（<code>--turns-per-session</code>，默认 5）。每条会话使用编码了 <code>session_id</code> 的独立系统提示词（约 80–110 Token，防止跨会话串扰），第 $k$ 轮的 <code>messages</code> 列表会将前 $k-1$ 轮的用户消息与<strong>模型真实生成的 <code>assistant</code> 回复文本</strong>全部拼接进去，使累积前缀逐轮增长。脚本会在汇总统计后额外打印 <strong>Per-turn breakdown</strong>（第 0 轮至第 $M-1$ 轮的 <code>prompt_tok</code>、<code>hit_tok</code>、<code>hit_rate</code> 与 <code>TTFT_p50</code>）。</li>
+</ol>
+<h3 id="验收目标target-2">验收目标（Target）</h3>
+<p>使用 <code>bench_cache.py</code> 针对以下两类工作负载对比「开启缓存（默认）」与「关闭缓存（<code>--disable-radix-cache</code>）」的性能差异：</p>
+<ul>
+<li><strong><code>shared</code> 工作负载</strong>：$K$ 组 × $N$ 题，可调节 <code>--shared-prefix-len</code> 与 <code>--question-len</code>。<strong>目标：在缓存应明显奏效的前缀长度下（如 <code>--shared-prefix-len 2000</code>），实现至少 2× 吞吐量提升以及至少 2× TTFT 降低。</strong> 同时需对前缀长度进行扫描（sweep），证明加速比随前缀长度增加而增长。</li>
+<li><strong><code>multiturn</code> 工作负载</strong>：$N$ 个会话 × $M$ 轮。逐轮命中率应随轮次递增；<code>bench_cache</code> 输出的逐轮明细（per-turn breakdown）应体现出第 0 轮（turn 0）为 0%，随后轮次稳步上升。<strong>目标：跨轮次聚合实现至少 50% 吞吐量提升以及至少 50% TTFT 降低。</strong> 由于缓存前缀只能短路 Prefill 阶段的计算，因此多轮对话的整体吞吐收益受限于每个请求中「Prefill Token」相对于「新生成 Token」的占比——请合理选取 <code>--turns-per-session</code>（以及每轮生成长度 <code>--max-tokens</code>），使累积缓存前缀占比足够占优。</li>
+<li><strong>无性能回归（No regression）</strong>：在 <code>bench_serving</code> 默认负载（WildChat 风格，前缀共享极低）下，开启缓存与 <code>--disable-radix-cache</code> 在 <code>conc = 1 / 4 / 16</code> 下的吞吐、TTFT 与 TPOT 表现均应在噪声范围内一致。</li>
+</ul>
+<hr>
+<h2 id="加分项解码期抢占回退bonus-retraction高阶">加分项：解码期抢占回退（Bonus: Retraction，高阶）</h2>
+<p>即便同时启用了 Chunked Prefill 与 Radix 前缀缓存，推理引擎在 <strong>Decode（解码）阶段</strong>依然可能发生 OOM。原因在于解码阶段的页面增长是增量且不可预测的——你无法预先知道一个请求最终会生成多少个 Token，而准入控制也不可能按最坏生成长度提前预留页面（否则会彻底摧毁并发度）。如果正在运行的请求持续生成且没有足够多的请求及时结束，KV 池最终会被耗尽；下一次解码步尝试分配新页时失败，请求随即崩溃。</p>
+<p><strong>抢占回退（Retraction）</strong>是解决这一问题的标准机制。当 KV 池无法满足下一解码步的页面分配需求时，调度器从当前活跃集合（active set）中挑选一名「牺牲者（victim）」，将其占用的全部 KV 物理页释放回显存池，并将该请求重新压回等待队列（waiting queue）。其余在途请求得以继续推进；被回退的请求将在显存容量恢复后被重新准入并重新执行 Prefill。选择<strong>最晚到达（youngest）</strong>或<strong>剩余待完成工作量最大（largest-remaining-work）</strong>的请求作为牺牲者，是一个合理的起始启发式策略。</p>
+<p>要获取该项加分，需完成以下三项内容：</p>
+<ol>
+<li>构造一个在未实现 Retraction 时能够稳定触发引擎解码期 OOM 的测试工作负载。</li>
+<li>实现 Retraction 机制，并证明同一工作负载能够顺利全部完成。</li>
+<li>在报告中说明你的牺牲者选择策略（victim-selection policy）以及对各类边界情况的处理方式（例如：正处于半途中的 Chunked Prefill 请求、被借用并加锁的缓存前缀页等）。</li>
+</ol>
+<p>报告中需附上<strong>未实现前的失败基线</strong>与<strong>实现 Retraction 后的成功运行</strong>两张终端截图。</p>
+<hr>
+<h2 id="运行命令running">运行命令（Running）</h2>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># Milestone-2 基线（用于性能对比）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged --mem-fraction-static 0.85 --page-size 32
+
+<span class="hljs-comment"># Milestone-3（Part A + Part B；Part B 默认开启）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512
+</code></pre>
+<hr>
+<h2 id="交付物清单deliverables">交付物清单（Deliverables）</h2>
+<h3 id="必选服务端-cli-参数">必选服务端 CLI 参数</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数标志</th>
+<th style="text-align:left">说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>--prefill-chunk-size N</code></td>
+<td style="text-align:left">单步 Prefill 的 Token 预算上限（<code>0</code> 表示禁用分块）。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--disable-radix-cache</code></td>
+<td style="text-align:left">禁用前缀缓存（默认开启）。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="实验报告提交-pdf-至-gradescope">实验报告（提交 PDF 至 Gradescope）</h3>
+<p>所有基准测试均需在 <strong>NVIDIA L4 GPU</strong> 上使用 <strong><code>Qwen/Qwen3-8B</code></strong> 运行，以确保不同提交之间的测量结果具有可比性。请为下列第 1–9 项附上终端截图并整理数据对比表格：</p>
+<p><strong>Part A — 分块预填充（Chunked Prefill）</strong></p>
+<ol>
+<li>展示一组在 <code>--prefill-chunk-size 0</code> 下发生 OOM、而在分块配置下成功完成的 <code>bench_serving</code> 运行对比，同时呈现服务端错误日志与客户端最终状态。</li>
+<li>对比 <code>--prefill-chunk-size 0</code> 与分块配置下的 <code>bench_accuracy</code> MMLU 精度，确认准确率处于噪声波动范围内。</li>
+<li>在 <code>conc = 1 / 4 / 16</code> 并发下运行 <code>bench_serving</code> 默认负载，对比 <code>--prefill-chunk-size 0</code> 与分块配置下的 TTFT p50/p99、TPOT p50/p99 与生成吞吐量，确认无性能回归。</li>
+</ol>
+<p><strong>Part B — Radix 前缀缓存（Radix Prefix Cache）</strong></p>
+<ol start="4">
+<li>在固定配置下运行 <code>bench_cache.py --workload shared</code>（例如 10 组 × 10 题、<code>--shared-prefix-len 2000</code>、<code>--concurrency 4</code>），对比开启缓存与 <code>--disable-radix-cache</code>。汇报墙钟时间、吞吐量、TTFT p50/p99 与命中率。<strong>必须达成至少 2× 吞吐提升与至少 2× TTFT 降低。</strong></li>
+<li>在开启缓存条件下，对 <code>bench_cache.py --workload shared</code> 扫描 <code>--shared-prefix-len</code> ∈ {200, 500, 2000, 4000}，展示加速比随前缀长度增大的扩展趋势。</li>
+<li>运行 <code>bench_cache.py --workload multiturn</code> 对比开启与关闭缓存，包含逐轮明细（per-turn breakdown）。<strong>在足够长的多轮对话配置下，跨轮次聚合达成至少 50% 吞吐提升与至少 50% TTFT 降低。</strong></li>
+<li>在 <code>conc = 1 / 4 / 16</code> 并发下运行 <code>bench_serving</code> 默认负载，对比 <code>--disable-radix-cache</code> 与默认开启状态，确认结果在噪声范围内持平。</li>
+</ol>
+<p><strong>Bonus — 解码期抢占回退（Retraction，选做）</strong></p>
+<ol start="8">
+<li>默认设置（无 Retraction）下触发解码期 OOM 的工作负载运行截图。</li>
+<li>实现 Retraction 后同一工作负载顺利完赛的截图与设计说明。</li>
+</ol>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../milestone2-paged-kv/"><span class="pager-dir">← 上一章 (M2)</span><span class="pager-title">M2 Paged KV 与 CUDA Graph</span></a>
+        <a class="pager-card next" href="../milestone4-advanced/"><span class="pager-dir">下一章 (M4 · L19) →</span><span class="pager-title">M4 高阶三选一与 L19 展示</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#实验目标objective">实验目标（Objective）</a></li><li class="toc-h2"><a href="#part-a分块预填充chunked-prefill">Part A：分块预填充（Chunked Prefill）</a></li><li class="toc-h3"><a href="#必选命令行参数required-cli">必选命令行参数（Required CLI）</a></li><li class="toc-h3"><a href="#验收目标target">验收目标（Target）</a></li><li class="toc-h2"><a href="#part-bradix-前缀缓存radix-prefix-cache">Part B：Radix 前缀缓存（Radix Prefix Cache）</a></li><li class="toc-h3"><a href="#仓库已提供的脚手架provided-scaffolding">仓库已提供的脚手架（Provided Scaffolding）</a></li><li class="toc-h3"><a href="#必选命令行参数required-cli-2">必选命令行参数（Required CLI）</a></li><li class="toc-h3"><a href="#cachestats-接口响应字段来自-miniengineserverpy">/cache_stats 接口响应字段（来自 miniengine/server.py）</a></li><li class="toc-h3"><a href="#骨架源码与不变量miniengineradixcachepy">骨架源码与不变量：miniengine/radix_cache.py</a></li><li class="toc-h3"><a href="#缓存基准脚本benchmarkbenchcachepy-负载摘要">缓存基准脚本：benchmark/bench_cache.py 负载摘要</a></li><li class="toc-h3"><a href="#验收目标target-2">验收目标（Target）</a></li><li class="toc-h2"><a href="#加分项解码期抢占回退bonus-retraction高阶">加分项：解码期抢占回退（Bonus: Retraction，高阶）</a></li><li class="toc-h2"><a href="#运行命令running">运行命令（Running）</a></li><li class="toc-h2"><a href="#交付物清单deliverables">交付物清单（Deliverables）</a></li><li class="toc-h3"><a href="#必选服务端-cli-参数">必选服务端 CLI 参数</a></li><li class="toc-h3"><a href="#实验报告提交-pdf-至-gradescope">实验报告（提交 PDF 至 Gradescope）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

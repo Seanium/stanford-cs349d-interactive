@@ -5,21 +5,36 @@ import hljs from 'highlight.js';
 
 const ROOT = process.cwd();
 const CONTENT_DIR = path.join(ROOT, 'content');
+const GUIDE_DIR = path.join(ROOT, 'content-guide');
 const SRC_DIR = path.join(ROOT, 'site-src');
 const OUT_DIR = path.join(ROOT, 'docs');
 
 export const CHAPTERS = [
-  { file: 'index.md',                   slug: '',                           part: 'Part 0',  short: '课程全景与 19 讲论文谱系', title: 'Stanford CS349D (Spring 2026)：AI 推理基础设施',         subtitle: '完整整合 19 讲 48 篇前沿论文调研与 CS349D-MiniEngine 四大实战里程碑', group: '总览与基础引擎' },
-  { file: 'parallelism-engines.md',     slug: 'parallelism-engines',        part: 'Part 1',  short: '推理并行与核心引擎 (L2–3)', title: 'L2–L3 & L8：推理并行策略与现代服务引擎架构',             subtitle: 'FlexFlow、Scaling Inference、LoongServe、Arctic Shift、PagedAttention 与 SGLang', group: '总览与基础引擎' },
-  { file: 'batching-disaggregation.md', slug: 'batching-disaggregation',    part: 'Part 2',  short: '批处理与 PD 分离 (L5–6)',   title: 'L5–L6：批处理调度演进与 Prefill-Decode 分离架构',        subtitle: 'Clipper、Orca、Sarathi-Serve、Splitwise、DistServe 与 NVIDIA Dynamo / NIXL',    group: '调度与解码加速' },
-  { file: 'speculative-decoding.md',    slug: 'speculative-decoding',       part: 'Part 3',  short: '投机解码与树状验证 (L7)',   title: 'L7：投机解码（Speculative Decoding）与树状并行验证',     subtitle: '无损拒绝采样定理、SpecInfer 树注意力与 EAGLE-3 轻量草稿头',                      group: '调度与解码加速' },
-  { file: 'context-kv-caching.md',      slug: 'context-kv-caching',         part: 'Part 4',  short: '分层上下文缓存 (L9)',       title: 'L9：长上下文 KV 管理、分层缓存与流式压缩',               subtitle: 'Mooncake 以 KV 为中心的分离架构、CacheGen 压缩流传输与 Strata GPU 辅助 I/O',      group: '显存与算子前沿' },
-  { file: 'efficient-attention-hybrid.md', slug: 'efficient-attention-hybrid', part: 'Part 5', short: '高效注意力与混合模型 (L10–11)', title: 'L10–L11：高效注意力内核（FA1–4/FlashInfer）与混合 LLM', subtitle: 'Blackwell FA4 非对称缩放、Marconi 混合前缀缓存、DeepSeek-V3.2 DSA 与 Mamba',      group: '显存与算子前沿' },
-  { file: 'moe-serving.md',             slug: 'moe-serving',                part: 'Part 6',  short: '大规模 MoE 推理 (L12)',     title: 'L12：混合专家（MoE）大规模分布式推理系统',               subtitle: 'MegaScale-Infer 分离式 EP、Helix 时分重切分与 FlashMoE 单核融合通信',           group: '显存与算子前沿' },
-  { file: 'routing-agentic-workflows.md', slug: 'routing-agentic-workflows', part: 'Part 7', short: '路由与 Agentic 调度 (L14–15)', title: 'L14–L15：集群路由、模型选择与 Agentic 工作流调度',     subtitle: 'Preble 前缀路由、LLMSELECTOR 复合系统、Autellix 代理程序调度与 Parrot 语义变量', group: '集群、Agent 与多租户' },
-  { file: 'agent-memory-rl-serving.md', slug: 'agent-memory-rl-serving',    part: 'Part 8',  short: '记忆系统与 RL 推理 (L16–17)', title: 'L16–L17：Agent 长期记忆与 RL 后训练推理基础设施',       subtitle: 'Cartridges 自学习 KV 压缩、Mem0/MemGPT、HybridFlow (veRL) 与 RLHFuse',         group: '集群、Agent 与多租户' },
-  { file: 'gpu-multitenancy.md',        slug: 'gpu-multitenancy',           part: 'Part 9',  short: 'GPU OS 与多租户 (L18)',     title: 'L18：GPU 操作系统、显存气球与多租户弹性服务',            subtitle: 'LithOS TPC 窃取与核原子化、Prism GPU 显存气球（kvcached）与冷启动剖析',          group: '集群、Agent 与多租户' },
-  { file: 'miniengine-labs.md',         slug: 'miniengine-labs',            part: 'Part 10', short: 'MiniEngine 四大作业全解',   title: 'Coursework：CS349D-MiniEngine 源码精读与四大里程碑实战', subtitle: '全量解剖 miniengine/ 9 大模块及 M1 批处理 → M2 分页 → M3 Radix/分块 → M4 HiCache/投机', group: '工程实战作业' }
+  { file: 'index.md',                     slug: '',                           part: 'Overview', short: '课程总览与 19 讲论文谱系',  title: 'Stanford CS349D (Spring 2026)：AI 推理基础设施（中文双版本）', subtitle: '完整涵盖 19 讲 48 篇前沿论文精研与 CS349D-MiniEngine 四大官方里程碑', group: '课程总览' },
+
+  { file: 'lec01-introduction.md',        slug: 'lec01-introduction',         part: 'Lec 01',   short: 'L01 推理导论与论文阅读法',  title: 'Lecture 01：AI 推理基础设施导论、系统综述与 Clockwork',           subtitle: 'Keshav 论文三遍阅读法、LLM 推理系统全景分类学与确定性服务基线', group: '模块 I · 并行、引擎与批处理（L01–L06）' },
+  { file: 'lec02-parallelism.md',         slug: 'lec02-parallelism',          part: 'Lec 02',   short: 'L02 分布式并行与 Arctic',   title: 'Lecture 02：分布式推理并行——FlexFlow、Scaling、Alpa 与 Arctic',   subtitle: '多维张量/流水/序列并行的延迟-吞吐帕累托前沿与负载自适应并行切换', group: '模块 I · 并行、引擎与批处理（L01–L06）' },
+  { file: 'lec03-serving-engines.md',     slug: 'lec03-serving-engines',      part: 'Lec 03',   short: 'L03 PagedAttention 与引擎', title: 'Lecture 03：现代推理引擎——vLLM (PagedAttention) 与 SGLang',       subtitle: 'KV Cache 显存虚拟化分页与前端结构化生成语言 RadixAttention 协同设计', group: '模块 I · 并行、引擎与批处理（L01–L06）' },
+  { file: 'lec05-batching.md',            slug: 'lec05-batching',             part: 'Lec 05',   short: 'L05 连续批处理：Orca/Clipper', title: 'Lecture 05：批处理演进——Clipper 自适应批与 Orca 迭代级调度',      subtitle: '从面向延迟界的多框架预测服务到 Selective & Iteration-Level Batching', group: '模块 I · 并行、引擎与批处理（L01–L06）' },
+  { file: 'lec06-disaggregation.md',      slug: 'lec06-disaggregation',       part: 'Lec 06',   short: 'L06 PD 分离：DistServe/Dynamo',title: 'Lecture 06：Prefill-Decode 分离——DistServe、Splitwise 与 Dynamo', subtitle: 'TTFT/TPOT 解耦、Sarathi Chunked Prefill 对照与 NVIDIA NIXL 跨节点传输', group: '模块 I · 并行、引擎与批处理（L01–L06）' },
+
+  { file: 'lec07-speculative-decoding.md',slug: 'lec07-speculative-decoding', part: 'Lec 07',   short: 'L07 投机解码与树并行验证',  title: 'Lecture 07：投机解码——无损拒绝采样、SpecInfer 树验证与 EAGLE-3',   subtitle: '用小模型 Draft + 单次目标模型批量 Verify 击穿自回归 Decode 显存墙', group: '模块 II · 解码加速、访存与混合架构（L07–L12）' },
+  { file: 'lec08-sglang-guest.md',        slug: 'lec08-sglang-guest',         part: 'Lec 08',   short: 'L08 特邀报告：SGLang/RadixArk',title: 'Lecture 08（特邀报告）：SGLang 与 RadixArk 生产架构演进（Ying Sheng）', subtitle: '前缀复用调度、零开销 CPU 调度器重叠、Cache-Aware 路由与工业级演进', group: '模块 II · 解码加速、访存与混合架构（L07–L12）' },
+  { file: 'lec09-context-management.md',  slug: 'lec09-context-management',   part: 'Lec 09',   short: 'L09 上下文管理：Mooncake/CacheGen', title: 'Lecture 09：长上下文缓存管理——Mooncake、CacheGen 与 Strata',    subtitle: '以 KVCache 为中心的分离式集群、网络流式压缩与 GPU 辅助分层 I/O', group: '模块 II · 解码加速、访存与混合架构（L07–L12）' },
+  { file: 'lec10-efficient-attention.md', slug: 'lec10-efficient-attention',  part: 'Lec 10',   short: 'L10 高效注意力：FA1–4/FlashInfer', title: 'Lecture 10：高效注意力内核——FlashAttention 1–4 与 FlashInfer', subtitle: 'IO 感知分块 Online Softmax、Hopper/Blackwell 非对称硬件适配与 Block-Sparse 内核', group: '模块 II · 解码加速、访存与混合架构（L07–L12）' },
+  { file: 'lec11-hybrid-llms.md',         slug: 'lec11-hybrid-llms',          part: 'Lec 11',   short: 'L11 混合架构与 DeepSeek DSA', title: 'Lecture 11：混合 LLM 与线性状态推理——Marconi、Mamba 与 DeepSeek-V3.2', subtitle: 'SSM/Transformer 混合前缀缓存状态不可切片难题与 MLA 细粒度稀疏注意力', group: '模块 II · 解码加速、访存与混合架构（L07–L12）' },
+  { file: 'lec12-moe-serving.md',         slug: 'lec12-moe-serving',          part: 'Lec 12',   short: 'L12 大规模 MoE 推理系统',  title: 'Lecture 12：MoE 大规模推理——MegaScale-Infer、Helix 与 FlashMoE', subtitle: 'Attention/FFN 空间解耦 Ping-Pong、超长上下文时分重切分与常驻融合内核', group: '模块 II · 解码加速、访存与混合架构（L07–L12）' },
+
+  { file: 'lec14-routing-balancing.md',   slug: 'lec14-routing-balancing',    part: 'Lec 14',   short: 'L14 前缀感知路由与负载均衡',title: 'Lecture 14：推理路由与负载均衡——Preble 与 LLMSELECTOR',           subtitle: '分布式 E2 前缀缓存感知协同调度与多模型成本-准确率路由优化', group: '模块 III · 路由、Agent 与多租户 RL（L14–L18）' },
+  { file: 'lec15-agentic-workflows.md',   slug: 'lec15-agentic-workflows',    part: 'Lec 15',   short: 'L15 Agentic 工作流调度',    title: 'Lecture 15：Agent 工作流基础设施——Autellix、Parrot、MetaGPT 与 DSPy', subtitle: '把多步 Agent 程序提升为一等调度对象、消除气泡与语义变量数据流编排', group: '模块 III · 路由、Agent 与多租户 RL（L14–L18）' },
+  { file: 'lec16-memory.md',              slug: 'lec16-memory',               part: 'Lec 16',   short: 'L16 Agent 记忆系统与压缩',  title: 'Lecture 16：Agent 长期记忆——Cartridges、mem0、MemGPT 与 ACE',     subtitle: '自学习上下文压缩、动态图结构记忆与虚拟上下文分页管理', group: '模块 III · 路由、Agent 与多租户 RL（L14–L18）' },
+  { file: 'lec17-rl-serving.md',          slug: 'lec17-rl-serving',           part: 'Lec 17',   short: 'L17 RL 推理底座与 veRL',    title: 'Lecture 17：大规模 RL 推理——HybridFlow (veRL)、RLHFuse 与 DeepSeek-R1', subtitle: '混合控制流 / 3D-HybridEngine 权重重切分与消除长尾 Rollout 气泡', group: '模块 III · 路由、Agent 与多租户 RL（L14–L18）' },
+  { file: 'lec18-multitenancy.md',        slug: 'lec18-multitenancy',         part: 'Lec 18',   short: 'L18 GPU 多租户：LithOS/Prism', title: 'Lecture 18：GPU 多租户与资源隔离——LithOS、Prism 与 Fork in the Road', subtitle: 'TPC 空间窃取微架构调度、kvcached 显存气球模型与 Serverless 冷启动', group: '模块 III · 路由、Agent 与多租户 RL（L14–L18）' },
+
+  { file: 'milestone1-batching.md',       slug: 'milestone1-batching',        part: 'M1 · L04', short: 'M1 源码底座与连续批处理',   title: 'MiniEngine Milestone 1（含 L04 PA 课）：基础引擎源码与连续批处理', subtitle: 'GCP L4 VM 部署、`miniengine/` 全模块代码解析与 Padded Batched / Continuous Batching', group: '模块 IV · MiniEngine 四大官方实战里程碑' },
+  { file: 'milestone2-paged-kv.md',       slug: 'milestone2-paged-kv',        part: 'M2',       short: 'M2 Paged KV 与 CUDA Graph', title: 'MiniEngine Milestone 2：预分配 Paged KV 池、PagedAttention 与编译加速', subtitle: '静态显存池 `kv_memory_pool.py`、Packed Varlen Prefill 与 `torch.compile` / CUDA Graphs', group: '模块 IV · MiniEngine 四大官方实战里程碑' },
+  { file: 'milestone3-chunked-radix.md',  slug: 'milestone3-chunked-radix',   part: 'M3 · L13', short: 'M3 Chunked Prefill 与 Radix', title: 'MiniEngine Milestone 3（含 L13 PA 课）：分块预填充、Radix 缓存与 Retraction', subtitle: '`--prefill-chunk-size` 激活峰控、`radix_cache.py` 前缀复用及 Decode OOM 抢占恢复', group: '模块 IV · MiniEngine 四大官方实战里程碑' },
+  { file: 'milestone4-advanced.md',       slug: 'milestone4-advanced',        part: 'M4 · L19', short: 'M4 高阶三选一与 L19 展示', title: 'MiniEngine Milestone 4（含 L19 展示）：HiCache、投机解码与开放赛道', subtitle: 'Track 1 GPU+CPU 分层缓存、Track 2 Qwen3-0.6B/EAGLE-3 投机解码与 Track 3 自主提案', group: '模块 IV · MiniEngine 四大官方实战里程碑' }
 ];
 
 const COURSE_URL = 'https://web.stanford.edu/class/cs349d/';
@@ -119,7 +134,7 @@ function processChapterContent(rawBody, assetPrefix, mdEngine) {
   const stashBlock = (html) => { const id = blockStore.length; blockStore.push(html); return `\n\n<div data-stash="${id}"></div>\n\n`; };
   let text = rawBody;
 
-  text = text.replace(/!\[([^\]]*)\]\((\/?assets\/[^)]+)\)/g, (_, alt, p) => {
+  text = text.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\((\/?assets\/[^)]+)\)/g, (_, alt, p) => {
     const clean = p.replace(/^\/+/, '');
     const encoded = clean.split('/').map(seg => encodeURIComponent(decodeURIComponent(seg))).join('/');
     const capHtml = alt ? renderInlineProtected(alt, mdEngine) : '';
@@ -134,12 +149,12 @@ function processChapterContent(rawBody, assetPrefix, mdEngine) {
   });
 
   function replaceBalanced(input) {
-    const openRe = /<(p|h[1-6]|div)\s+markdown=(?:"1"|'1'|1)([^>]*)>/i;
+    const openRe = /<(p|h[1-6]|div)\b([^>]*?)\s+markdown=(?:"1"|'1'|1)([^>]*)>/i;
     let out = input, guard = 0;
     while (guard++ < 500) {
       const m = openRe.exec(out);
       if (!m) break;
-      const tag = m[1].toLowerCase(), attrs = m[2], startIdx = m.index, contentStart = startIdx + m[0].length;
+      const tag = m[1].toLowerCase(), attrs = m[2] + m[3], startIdx = m.index, contentStart = startIdx + m[0].length;
       const tagTokenRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, 'gi');
       tagTokenRe.lastIndex = contentStart;
       let depth = 1, endTagStart = -1, endTagEnd = -1, tm;
@@ -181,7 +196,7 @@ function processChapterContent(rawBody, assetPrefix, mdEngine) {
   return { html, toc, footnotes };
 }
 
-function buildSidebar(currentSlug, prefix) {
+function buildSidebar(currentSlug, editionPrefix) {
   const groups = [], gMap = new Map();
   for (const ch of CHAPTERS) {
     if (!gMap.has(ch.group)) { const arr = []; gMap.set(ch.group, arr); groups.push({ name: ch.group, items: arr }); }
@@ -189,20 +204,24 @@ function buildSidebar(currentSlug, prefix) {
   }
   return groups.map(g => {
     const links = g.items.map(ch => {
-      const href = ch.slug === '' ? `${prefix}index.html` : `${prefix}${ch.slug}/`;
-      return `<a class="nav-link${ch.slug === currentSlug ? ' active' : ''}" href="${href}"><span class="nav-part">${ch.part.replace('Part ', 'P')}</span><span>${ch.short}</span></a>`;
+      const href = ch.slug === '' ? `${editionPrefix}index.html` : `${editionPrefix}${ch.slug}/`;
+      return `<a class="nav-link${ch.slug === currentSlug ? ' active' : ''}" href="${href}"><span class="nav-part">${ch.part}</span><span>${ch.short}</span></a>`;
     }).join('\n');
     return `<div class="sidebar-group-title">${g.name}</div>\n${links}`;
   }).join('\n');
 }
 
-function buildPageHtml(ch, idx, rendered) {
+function buildPageHtml(ch, idx, rendered, edition) {
   const isRoot = ch.slug === '';
-  const prefix = isRoot ? './' : '../';
+  const isGuide = edition === 'guide';
+  const editionPrefix = isRoot ? './' : '../';
+  const assetPrefix = isGuide ? (isRoot ? '../' : '../../') : (isRoot ? './' : '../');
   const prev = idx > 0 ? CHAPTERS[idx - 1] : null;
   const next = idx < CHAPTERS.length - 1 ? CHAPTERS[idx + 1] : null;
-  const prevHref = prev ? (prev.slug === '' ? `${prefix}index.html` : `${prefix}${prev.slug}/`) : null;
-  const nextHref = next ? `${prefix}${next.slug}/` : null;
+  const prevHref = prev ? (prev.slug === '' ? `${editionPrefix}index.html` : `${editionPrefix}${prev.slug}/`) : null;
+  const nextHref = next ? `${editionPrefix}${next.slug}/` : null;
+  const fullHref = isGuide ? (isRoot ? '../index.html' : `../../${ch.slug}/`) : (isRoot ? './index.html' : './');
+  const guideHref = isGuide ? (isRoot ? './index.html' : './') : (isRoot ? './guide/' : `../guide/${ch.slug}/`);
   const tocHtml = rendered.toc.length
     ? `<aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list">${rendered.toc.map(t => `<li class="toc-${t.tag}"><a href="#${t.id}">${escapeHtml(t.text)}</a></li>`).join('')}</ul></aside>`
     : `<aside class="toc-sidebar"></aside>`;
@@ -215,9 +234,9 @@ function buildPageHtml(ch, idx, rendered) {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(ch.title)} · 交互精学版 · Stanford CS349D</title>
+  <title>${escapeHtml(ch.title)} · ${isGuide ? '交互精学版' : '完整精译版'} · Stanford CS349D</title>
   <meta name="description" content="${escapeHtml(ch.subtitle)}" />
-  <link rel="stylesheet" href="${prefix}assets/styles.css" />
+  <link rel="stylesheet" href="${assetPrefix}assets/styles.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
   <script>
     window.MathJax = {
@@ -232,9 +251,13 @@ function buildPageHtml(ch, idx, rendered) {
   <header class="site-header">
     <div class="header-left">
       <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
-      <a class="brand" href="${prefix}index.html">CS349D · AI 推理基础设施<span>交互精学版</span></a>
+      <a class="brand" href="${editionPrefix}index.html">CS349D · AI 推理基础设施<span>${isGuide ? '交互精学版' : '完整精译版'}</span></a>
     </div>
     <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="${guideHref}" class="${isGuide ? 'active' : ''}">交互精学版</a>
+        <a href="${fullHref}" class="${!isGuide ? 'active' : ''}">完整精译版</a>
+      </nav>
       <a class="icon-btn" href="${COURSE_URL}" target="_blank" rel="noopener">课程官网 ↗</a>
       <a class="icon-btn" href="${LAB_URL}" target="_blank" rel="noopener">MiniEngine ↗</a>
       <a class="icon-btn" href="${REPO_URL}" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
@@ -245,16 +268,18 @@ function buildPageHtml(ch, idx, rendered) {
   </header>
   <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
   <div class="page-shell">
-    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航">${buildSidebar(ch.slug, prefix)}</aside>
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航">${buildSidebar(ch.slug, editionPrefix)}</aside>
     <main class="article-wrap">
       <header class="chapter-header">
-        <div class="chapter-kicker">${escapeHtml(ch.part)} · Stanford CS349D (Spring 2026)</div>
+        <div class="chapter-kicker">${escapeHtml(ch.part)} · ${isGuide ? '交互精学版' : '完整精译版'} · Stanford CS349D</div>
         <h1 class="chapter-title">${escapeHtml(ch.title)}</h1>
         <p class="chapter-subtitle">${escapeHtml(ch.subtitle)}</p>
         <div class="chapter-meta">
-          <span>原课程：<a href="${COURSE_URL}" target="_blank" rel="noopener">Stanford CS349D (Christos Kozyrakis) ↗</a></span>
+          <span>原课：<a href="${COURSE_URL}" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
           <span>·</span>
-          <span>作业仓库：<a href="${LAB_URL}" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>实验：<a href="${LAB_URL}" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="${isGuide ? fullHref : guideHref}">${isGuide ? '切换至完整精译版 →' : '切换至交互精学版 →'}</a>
         </div>
       </header>
       <article class="prose">${rendered.html}</article>
@@ -267,13 +292,24 @@ function buildPageHtml(ch, idx, rendered) {
     ${tocHtml}
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
-  <script src="${prefix}assets/app.js"></script>
-  <script src="${prefix}assets/widgets.js"></script>
+  <script src="${assetPrefix}assets/app.js"></script>
+  ${isGuide ? `<script src="${assetPrefix}assets/widgets.js"></script>` : ''}
 </body>
 </html>`;
 }
 
+function pruneStaleDirs(dir, validNames, preserve = new Set()) {
+  if (!fs.existsSync(dir)) return;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!ent.isDirectory() || preserve.has(ent.name)) continue;
+    if (!validNames.has(ent.name)) fs.rmSync(path.join(dir, ent.name), { recursive: true, force: true });
+  }
+}
+
 function build() {
+  const validSlugs = new Set(CHAPTERS.filter(c => c.slug).map(c => c.slug));
+  pruneStaleDirs(OUT_DIR, validSlugs, new Set(['assets', 'guide']));
+  pruneStaleDirs(path.join(OUT_DIR, 'guide'), validSlugs, new Set(['assets']));
   fs.mkdirSync(path.join(OUT_DIR, 'assets'), { recursive: true });
   fs.copyFileSync(path.join(SRC_DIR, 'styles.css'), path.join(OUT_DIR, 'assets', 'styles.css'));
   fs.copyFileSync(path.join(SRC_DIR, 'app.js'), path.join(OUT_DIR, 'assets', 'app.js'));
@@ -281,21 +317,32 @@ function build() {
   fs.writeFileSync(path.join(OUT_DIR, '.nojekyll'), '');
 
   const mdEngine = makeMd();
-  let count = 0;
+  let fullCount = 0, guideCount = 0;
+
   for (let i = 0; i < CHAPTERS.length; i++) {
     const ch = CHAPTERS[i];
-    const srcPath = path.join(CONTENT_DIR, ch.file);
-    if (!fs.existsSync(srcPath)) continue;
-    const raw = stripFrontmatter(fs.readFileSync(srcPath, 'utf8'));
-    const prefix = ch.slug === '' ? './' : '../';
-    const rendered = processChapterContent(raw, prefix, mdEngine);
-    const outDir = ch.slug === '' ? OUT_DIR : path.join(OUT_DIR, ch.slug);
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, 'index.html'), buildPageHtml(ch, i, rendered));
-    count++;
-    console.log(`[GUIDE] ${ch.part.padEnd(7)} -> ${path.relative(ROOT, path.join(outDir, 'index.html'))}`);
+    const fullPath = path.join(CONTENT_DIR, ch.file);
+    if (fs.existsSync(fullPath)) {
+      const raw = stripFrontmatter(fs.readFileSync(fullPath, 'utf8'));
+      const assetPrefix = ch.slug === '' ? './' : '../';
+      const rendered = processChapterContent(raw, assetPrefix, mdEngine);
+      const outDir = ch.slug === '' ? OUT_DIR : path.join(OUT_DIR, ch.slug);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, 'index.html'), buildPageHtml(ch, i, rendered, 'full'));
+      fullCount++;
+    }
+    const guidePath = path.join(GUIDE_DIR, ch.file);
+    if (fs.existsSync(guidePath)) {
+      const raw = stripFrontmatter(fs.readFileSync(guidePath, 'utf8'));
+      const assetPrefix = ch.slug === '' ? '../' : '../../';
+      const rendered = processChapterContent(raw, assetPrefix, mdEngine);
+      const outDir = ch.slug === '' ? path.join(OUT_DIR, 'guide') : path.join(OUT_DIR, 'guide', ch.slug);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, 'index.html'), buildPageHtml(ch, i, rendered, 'guide'));
+      guideCount++;
+    }
   }
-  console.log(`\nBuilt ${count}/${CHAPTERS.length} chapters.`);
+  console.log(`\nBuilt Full: ${fullCount}/${CHAPTERS.length} | Guide: ${guideCount}/${CHAPTERS.length}`);
 }
 
 build();

@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MiniEngine Milestone 2：预分配 Paged KV 池、PagedAttention 与编译加速 · 完整精译版 · Stanford CS349D</title>
+  <meta name="description" content="静态显存池 `kv_memory_pool.py`、Packed Varlen Prefill 与 `torch.compile` / CUDA Graphs" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">CS349D · AI 推理基础设施<span>完整精译版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/milestone2-paged-kv/" class="">交互精学版</a>
+        <a href="./" class="active">完整精译版</a>
+      </nav>
+      <a class="icon-btn" href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">课程官网 ↗</a>
+      <a class="icon-btn" href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">MiniEngine ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/stanford-cs349d-interactive" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">课程总览</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">Overview</span><span>课程总览与 19 讲论文谱系</span></a>
+<div class="sidebar-group-title">模块 I · 并行、引擎与批处理（L01–L06）</div>
+<a class="nav-link" href="../lec01-introduction/"><span class="nav-part">Lec 01</span><span>L01 推理导论与论文阅读法</span></a>
+<a class="nav-link" href="../lec02-parallelism/"><span class="nav-part">Lec 02</span><span>L02 分布式并行与 Arctic</span></a>
+<a class="nav-link" href="../lec03-serving-engines/"><span class="nav-part">Lec 03</span><span>L03 PagedAttention 与引擎</span></a>
+<a class="nav-link" href="../lec05-batching/"><span class="nav-part">Lec 05</span><span>L05 连续批处理：Orca/Clipper</span></a>
+<a class="nav-link" href="../lec06-disaggregation/"><span class="nav-part">Lec 06</span><span>L06 PD 分离：DistServe/Dynamo</span></a>
+<div class="sidebar-group-title">模块 II · 解码加速、访存与混合架构（L07–L12）</div>
+<a class="nav-link" href="../lec07-speculative-decoding/"><span class="nav-part">Lec 07</span><span>L07 投机解码与树并行验证</span></a>
+<a class="nav-link" href="../lec08-sglang-guest/"><span class="nav-part">Lec 08</span><span>L08 特邀报告：SGLang/RadixArk</span></a>
+<a class="nav-link" href="../lec09-context-management/"><span class="nav-part">Lec 09</span><span>L09 上下文管理：Mooncake/CacheGen</span></a>
+<a class="nav-link" href="../lec10-efficient-attention/"><span class="nav-part">Lec 10</span><span>L10 高效注意力：FA1–4/FlashInfer</span></a>
+<a class="nav-link" href="../lec11-hybrid-llms/"><span class="nav-part">Lec 11</span><span>L11 混合架构与 DeepSeek DSA</span></a>
+<a class="nav-link" href="../lec12-moe-serving/"><span class="nav-part">Lec 12</span><span>L12 大规模 MoE 推理系统</span></a>
+<div class="sidebar-group-title">模块 III · 路由、Agent 与多租户 RL（L14–L18）</div>
+<a class="nav-link" href="../lec14-routing-balancing/"><span class="nav-part">Lec 14</span><span>L14 前缀感知路由与负载均衡</span></a>
+<a class="nav-link" href="../lec15-agentic-workflows/"><span class="nav-part">Lec 15</span><span>L15 Agentic 工作流调度</span></a>
+<a class="nav-link" href="../lec16-memory/"><span class="nav-part">Lec 16</span><span>L16 Agent 记忆系统与压缩</span></a>
+<a class="nav-link" href="../lec17-rl-serving/"><span class="nav-part">Lec 17</span><span>L17 RL 推理底座与 veRL</span></a>
+<a class="nav-link" href="../lec18-multitenancy/"><span class="nav-part">Lec 18</span><span>L18 GPU 多租户：LithOS/Prism</span></a>
+<div class="sidebar-group-title">模块 IV · MiniEngine 四大官方实战里程碑</div>
+<a class="nav-link" href="../milestone1-batching/"><span class="nav-part">M1 · L04</span><span>M1 源码底座与连续批处理</span></a>
+<a class="nav-link active" href="../milestone2-paged-kv/"><span class="nav-part">M2</span><span>M2 Paged KV 与 CUDA Graph</span></a>
+<a class="nav-link" href="../milestone3-chunked-radix/"><span class="nav-part">M3 · L13</span><span>M3 Chunked Prefill 与 Radix</span></a>
+<a class="nav-link" href="../milestone4-advanced/"><span class="nav-part">M4 · L19</span><span>M4 高阶三选一与 L19 展示</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">M2 · 完整精译版 · Stanford CS349D</div>
+        <h1 class="chapter-title">MiniEngine Milestone 2：预分配 Paged KV 池、PagedAttention 与编译加速</h1>
+        <p class="chapter-subtitle">静态显存池 `kv_memory_pool.py`、Packed Varlen Prefill 与 `torch.compile` / CUDA Graphs</p>
+        <div class="chapter-meta">
+          <span>原课：<a href="https://web.stanford.edu/class/cs349d/" target="_blank" rel="noopener">Stanford CS349D ↗</a></span>
+          <span>·</span>
+          <span>实验：<a href="https://github.com/stanford-mast/CS349D-miniengine" target="_blank" rel="noopener">CS349D-miniengine ↗</a></span>
+          <span>·</span>
+          <a href="../guide/milestone2-paged-kv/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>本里程碑要求将 Milestone 1 中的动态 KV Cache 替换为<strong>预分配分页 KV 显存池（Pre-allocated Paged KV Memory Pool）</strong>，并在其上集成 <strong>PagedAttention</strong>、无填充打包批量预填充（Packed Batched Prefill）、<code>torch.compile</code> 算子融合以及（加分项）手动 <strong>CUDA Graphs</strong> 捕获与回放，最终在 NVIDIA L4 GPU 与 <code>Qwen/Qwen3-8B</code> 上完成精度门禁与端到端吞吐/延迟评测。</p>
+<h2 id="目标objective">目标（Objective）</h2>
+<p>正如许多同学在 Milestone 1 中观察到的那样，一个主要的性能瓶颈在于 <strong>KV Cache 的动态分配与操作</strong>——每一步 Decode 都会通过 <code>torch.cat</code> 不断扩张张量，从而造成显存碎片化、破坏指针稳定性（Pointer Stability），并限制系统能够稳定维持的批大小（Batch Size）。</p>
+<p>在本里程碑中，你需要用<strong>预分配分页 KV 显存池</strong>取代动态缓存，并在此基础上构建引擎的其余部分。静态显存池能够为你提供：</p>
+<ul>
+<li>可预测的、提前确定的显存预算（Predictable, up-front memory budgeting）；</li>
+<li>整个运行生命周期内恒定不变的张量身份（Stable tensor identities）；</li>
+<li>支撑 <strong>PagedAttention</strong>（通过逐请求页表读写 KV）以及 <strong>CUDA Graph 捕获</strong>（从根本上要求指针地址稳定）的底层基础设施。</li>
+</ul>
+<p>在完成分页化之后，你将进一步叠加 <code>torch.compile</code> 来降低小算子发射开销（Launch Overhead），并实现（加分项）CUDA Graphs 以几乎完全消除这部分调度与发射开销。</p>
+<hr>
+<h2 id="第一部分-a预分配分页-kv-显存池pre-allocated-paged-kv-memory-pool">第一部分 A：预分配分页 KV 显存池（Pre-allocated Paged KV Memory Pool）</h2>
+<p>除了每步解码的内存分配开销之外，Milestone 1 的批处理实现还极易在<strong>高并发下发生 OOM（显存溢出）</strong>——因为每个活跃请求都在不断扩增各自独立的 KV 张量，全局没有任何 KV 总用量上限。预先分配显存池能够在一开始就锁死 KV 预算，使系统容量严格受限于池大小，从而确保请求准入要么确定成功、要么确定被拒绝。</p>
+<p>本里程碑唯一的起始骨架文件是 <a href="https://github.com/stanford-mast/CS349D-miniengine/blob/main/miniengine/kv_memory_pool.py"><code>miniengine/kv_memory_pool.py</code></a>，规范中仅给出方法签名。其余全部组件（<code>engine.py</code>、<code>model.py</code>、<code>scheduler.py</code> 等）需要你基于自己在 Milestone 1 的代码或官方提供的参考代码自行扩展。</p>
+<p>你的显存池应当满足以下要求：</p>
+<ul>
+<li>预分配逐层的 <code>K</code> 与 <code>V</code> 张量，能够容纳固定数量的<strong>页（Pages）</strong>，其中每一页存储某一层中连续 <code>page_size</code> 个 token 的 KV 状态；</li>
+<li>维护一个空闲页列表（Free List），使请求能够随着 KV 增长按需申请页，并在请求完成时归还这些页；</li>
+<li>暴露逐层视图（Per-layer View），供第二部分 B 通过逐请求<strong>页表（Page Tables）</strong>进行索引。</li>
+</ul>
+<p>请将 <code>page_size</code> 设为<strong>可调节的 CLI 命令行参数</strong>（例如 <code>--page-size</code>，官方规范建议默认值为 <code>32</code>；注：在仓库配套代码 <code>miniengine/__main__.py</code> 中默认使用 <code>flashinfer</code> 后端且 <code>--page-size</code> 默认值设为 <code>256</code>，以兼容标准 <code>flash_attn</code> 2.x 二进制包对 <code>page_size % 256 == 0</code> 的约束，评测时请显式传入 <code>--page-size 32</code> 或对应对比值）。较小的页在每条序列尾部浪费的 KV 空间更少；较大的页则能保持页表规模更小。其对原始 Decode 速度本身的影响通常较小。</p>
+<p>存储布局（Storage Layout）、空闲列表数据结构以及页表表示方式均由你自主设计决策。</p>
+<h3 id="minienginekvmemorypoolpy-原始接口与参考实现完整保留签名与-docstring"><code>miniengine/kv_memory_pool.py</code> 原始接口与参考实现（完整保留签名与 Docstring）</h3>
+<p>以下完整保留 <code>miniengine/kv_memory_pool.py</code> 的类定义、方法签名与原始英文 Docstring，并在代码段之后附上逐项中文技术注解：</p>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;Pre-allocated paged KV cache memory pool — Milestone 2, Part A.
+
+The pool owns a fixed amount of GPU memory, divided into equal-size
+**pages**.  Each page holds the KV state for `page_size` tokens for one
+layer.  Requests acquire pages as their KV grows and return them when
+they finish; the cache itself never reallocates.
+
+Storage layout
+--------------
+Per layer we keep two tensors
+
+    K, V  :  (num_pages, page_size, num_kv_heads, head_dim)
+
+i.e. page-major.  This shape was chosen because:
+
+* `flash_attn_varlen_func` (and `flash_attn_with_kvcache`) accepts a
+  *block table* whose entries are page indices into a tensor with this
+  exact layout (`(num_pages, page_size, num_kv_heads, head_dim)`),
+  so no reshape/transpose at the kernel boundary.
+* `view(-1, num_kv_heads, head_dim)` flattens the first two dims into a
+  global slot space, so a per-token `slot_mapping` (`page_idx * page_size
+  + offset`) writes directly into the right cell with `index_copy_`.
+
+Page 0 is reserved as a graph-padding scratch sink.  Under-full
+CUDA-graph batches address this page at distinct offsets so their
+throwaway K/V writes never clobber a real request&#x27;s KV.
+&quot;&quot;&quot;</span>
+
+<span class="hljs-keyword">from</span> __future__ <span class="hljs-keyword">import</span> annotations
+
+<span class="hljs-keyword">import</span> logging
+<span class="hljs-keyword">import</span> math
+
+<span class="hljs-keyword">import</span> torch
+
+logger = logging.getLogger(__name__)
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">KVMemoryPool</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Pre-allocated paged KV cache pool.
+
+    Args:
+        num_pages:    Total pages in the pool (capacity).  Page 0 is
+                      reserved as a CUDA-graph scratch sink, so the
+                      number of pages actually handed out is
+                      ``num_pages - 1``.
+        page_size:    Tokens per page.  Tunable knob — exposed as
+                      ``--page-size`` on the CLI.
+        num_layers:   Number of transformer layers.
+        num_kv_heads: KV heads per layer (GQA).
+        head_dim:     Per-head dimension.
+        dtype:        KV dtype (typically bfloat16).
+        device:       e.g. ``&quot;cuda&quot;``.
+    &quot;&quot;&quot;</span>
+
+    SCRATCH_PAGE = <span class="hljs-number">0</span>  <span class="hljs-comment"># never handed out — graph padding writes here</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">
+        self,
+        num_pages: <span class="hljs-built_in">int</span>,
+        page_size: <span class="hljs-built_in">int</span>,
+        num_layers: <span class="hljs-built_in">int</span>,
+        num_kv_heads: <span class="hljs-built_in">int</span>,
+        head_dim: <span class="hljs-built_in">int</span>,
+        dtype: torch.dtype,
+        device: <span class="hljs-built_in">str</span>,
+    </span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-keyword">if</span> num_pages &lt; <span class="hljs-number">2</span>:
+            <span class="hljs-keyword">raise</span> ValueError(
+                <span class="hljs-string">f&quot;KV pool needs at least 2 pages (1 scratch + 1 usable), got <span class="hljs-subst">{num_pages}</span>&quot;</span>
+            )
+
+        <span class="hljs-variable language_">self</span>.num_pages = num_pages
+        <span class="hljs-variable language_">self</span>.page_size = page_size
+        <span class="hljs-variable language_">self</span>.num_layers = num_layers
+        <span class="hljs-variable language_">self</span>.num_kv_heads = num_kv_heads
+        <span class="hljs-variable language_">self</span>.head_dim = head_dim
+        <span class="hljs-variable language_">self</span>.dtype = dtype
+        <span class="hljs-variable language_">self</span>.device = device
+
+        shape = (num_pages, page_size, num_kv_heads, head_dim)
+        <span class="hljs-variable language_">self</span>.k_caches = [
+            torch.zeros(shape, dtype=dtype, device=device) <span class="hljs-keyword">for</span> _ <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers)
+        ]
+        <span class="hljs-variable language_">self</span>.v_caches = [
+            torch.zeros(shape, dtype=dtype, device=device) <span class="hljs-keyword">for</span> _ <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers)
+        ]
+
+        <span class="hljs-comment"># Free list: every page except the reserved scratch page.</span>
+        <span class="hljs-variable language_">self</span>._free: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = <span class="hljs-built_in">list</span>(<span class="hljs-built_in">range</span>(<span class="hljs-number">1</span>, num_pages))
+
+        elem = torch.tensor([], dtype=dtype).element_size()
+        bytes_total = (
+            <span class="hljs-number">2</span> * num_layers * num_pages * page_size * num_kv_heads * head_dim * elem
+        )
+        logger.info(
+            <span class="hljs-string">&quot;KVMemoryPool: %d pages × %d tokens (%.2f GB total, %d usable pages)&quot;</span>,
+            num_pages,
+            page_size,
+            bytes_total / <span class="hljs-number">1e9</span>,
+            <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>._free),
+        )
+
+    <span class="hljs-comment"># ── Allocation API ─────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">allocate</span>(<span class="hljs-params">self, num_pages: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]:
+        <span class="hljs-string">&quot;&quot;&quot;Reserve ``num_pages`` pages and return their indices.
+
+        Raises ``RuntimeError`` if the pool cannot satisfy the request.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> num_pages &lt; <span class="hljs-number">0</span>:
+            <span class="hljs-keyword">raise</span> ValueError(<span class="hljs-string">f&quot;num_pages must be non-negative, got <span class="hljs-subst">{num_pages}</span>&quot;</span>)
+        <span class="hljs-keyword">if</span> num_pages == <span class="hljs-number">0</span>:
+            <span class="hljs-keyword">return</span> []
+        <span class="hljs-keyword">if</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>._free) &lt; num_pages:
+            <span class="hljs-keyword">raise</span> RuntimeError(
+                <span class="hljs-string">f&quot;KV pool exhausted: requested <span class="hljs-subst">{num_pages}</span>, &quot;</span>
+                <span class="hljs-string">f&quot;have <span class="hljs-subst">{<span class="hljs-built_in">len</span>(self._free)}</span> free pages&quot;</span>
+            )
+        out = <span class="hljs-variable language_">self</span>._free[:num_pages]
+        <span class="hljs-variable language_">self</span>._free = <span class="hljs-variable language_">self</span>._free[num_pages:]
+        <span class="hljs-keyword">return</span> out
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">free</span>(<span class="hljs-params">self, page_indices: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Return the listed pages to the free pool.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> page_indices:
+            <span class="hljs-keyword">return</span>
+        <span class="hljs-variable language_">self</span>._free.extend(page_indices)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">pages_needed</span>(<span class="hljs-params">self, seq_len: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;How many pages are required to store ``seq_len`` tokens.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> seq_len &lt;= <span class="hljs-number">0</span>:
+            <span class="hljs-keyword">return</span> <span class="hljs-number">0</span>
+        <span class="hljs-keyword">return</span> math.ceil(seq_len / <span class="hljs-variable language_">self</span>.page_size)
+
+    <span class="hljs-comment"># ── Introspection ──────────────────────────────────────────────────</span>
+
+<span class="hljs-meta">    @property</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">num_free</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Pages currently available for allocation (excludes scratch).&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>._free)
+
+<span class="hljs-meta">    @property</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">kv_caches</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]]:
+        <span class="hljs-string">&quot;&quot;&quot;Per-layer ``(K, V)`` cache tensors.
+
+        The attention path holds references to these and indexes into
+        them via per-request page tables.  The shape is stable for the
+        whole lifetime of the pool: no reallocation, no resizing, no
+        swapping the tensors out after construction.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-built_in">list</span>(<span class="hljs-built_in">zip</span>(<span class="hljs-variable language_">self</span>.k_caches, <span class="hljs-variable language_">self</span>.v_caches))
+
+    <span class="hljs-comment"># ── Construction helpers ───────────────────────────────────────────</span>
+
+<span class="hljs-meta">    @classmethod</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">from_budget</span>(<span class="hljs-params">
+        cls,
+        num_layers: <span class="hljs-built_in">int</span>,
+        num_kv_heads: <span class="hljs-built_in">int</span>,
+        head_dim: <span class="hljs-built_in">int</span>,
+        page_size: <span class="hljs-built_in">int</span>,
+        dtype: torch.dtype,
+        device: <span class="hljs-built_in">str</span>,
+        bytes_budget: <span class="hljs-built_in">int</span>,
+    </span>) -&gt; <span class="hljs-string">&quot;KVMemoryPool&quot;</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Convenience: derive ``num_pages`` from a memory budget.
+
+        Picks the largest ``num_pages`` whose total K+V allocation fits
+        in ``bytes_budget``.  A floor of 16 pages is enforced so the
+        pool is always usable; if the budget is below that the caller
+        should bump it (or surface an OOM later).
+        &quot;&quot;&quot;</span>
+        elem = torch.tensor([], dtype=dtype).element_size()
+        bytes_per_page = (
+            <span class="hljs-number">2</span> * num_layers * num_kv_heads * page_size * head_dim * elem
+        )
+        num_pages = <span class="hljs-built_in">max</span>(<span class="hljs-number">16</span>, bytes_budget // bytes_per_page)
+        <span class="hljs-keyword">return</span> cls(
+            num_pages=<span class="hljs-built_in">int</span>(num_pages),
+            page_size=page_size,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            device=device,
+        )
+</code></pre>
+<h4><code>KVMemoryPool</code> 逐项中文注解</h4>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">符号 / 接口</th>
+<th style="text-align:left">原始设计语义与工程要点（中文注解）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>存储布局（Storage layout）</strong></td>
+<td style="text-align:left">每层维护两个张量 <code>K, V</code>，形状为 <code>(num_pages, page_size, num_kv_heads, head_dim)</code>，即<strong>页主序（Page-major / NHD）</strong>。选择该布局有两个直接原因：① <code>flash_attn_varlen_func</code>（及 <code>flash_attn_with_kvcache</code>）与 FlashInfer（<code>kv_layout=&quot;NHD&quot;</code>）接收的 <code>block_table</code> 直接索引该形状张量，在内核边界无需任何 <code>reshape</code> 或 <code>transpose</code>；② <code>view(-1, num_kv_heads, head_dim)</code> 将前两维展平为全局槽位（Slot）空间，配合逐 token 的 <code>slot_mapping</code>（<code>page_idx * page_size + offset</code>）即可用 <code>index_copy_</code> 直接写入目标位置。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>SCRATCH_PAGE = 0</code></td>
+<td style="text-align:left"><strong>第 0 号页保留作 CUDA Graph 填充暂存槽（Scratch Sink），永不分配给真实请求</strong>。当 CUDA Graph 回放的实时批大小小于当前分桶容量时，多余虚拟槽位（Padding Slots）在互不相同的偏移处读写第 0 页，确保丢弃性的 K/V 写入永远不会覆写任何真实请求的上下文。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>__init__(...)</code></td>
+<td style="text-align:left">至少需要 <code>num_pages &gt;= 2</code>（1 页保留页 + 至少 1 页可用页）。初始化逐层全零 K/V 张量，并将空闲链表 <code>self._free</code> 初始化为 <code>list(range(1, num_pages))</code>。总字节数为 <code>2 * num_layers * num_pages * page_size * num_kv_heads * head_dim * elem</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>allocate(num_pages) -&gt; list[int]</code></td>
+<td style="text-align:left">预留并弹出 <code>num_pages</code> 个物理页索引。若 <code>num_pages &lt; 0</code> 抛出 <code>ValueError</code>；若 <code>num_pages == 0</code> 返回 <code>[]</code>；若当前空闲页数 <code>len(self._free) &lt; num_pages</code>，抛出 <code>RuntimeError(&quot;KV pool exhausted: ...&quot;)</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>free(page_indices) -&gt; None</code></td>
+<td style="text-align:left">将已完成请求的页索引列表归还回 <code>self._free</code> 空闲池；空列表直接返回。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>pages_needed(seq_len) -&gt; int</code></td>
+<td style="text-align:left">计算存储 <code>seq_len</code> 个 token 所需的页数：若 <code>seq_len &lt;= 0</code> 返回 <code>0</code>，否则返回 <code>math.ceil(seq_len / self.page_size)</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>num_free</code> (<code>@property</code>)</td>
+<td style="text-align:left">返回当前可分配的空闲页总数（已排除保留的第 0 号 <code>SCRATCH_PAGE</code>）。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>kv_caches</code> (<code>@property</code>)</td>
+<td style="text-align:left">返回逐层的 <code>(K, V)</code> 张量元组列表 <code>list(zip(self.k_caches, self.v_caches))</code>。注意力路径直接持有这些张量的引用并通过页表索引；张量形状与显存地址在池的整个生命周期内绝对稳定，构造后绝不重新分配、调整大小或替换张量对象。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>from_budget(...)</code> (<code>@classmethod</code>)</td>
+<td style="text-align:left">便捷构造器：根据给定的字节预算 <code>bytes_budget</code> 反推可容纳的最大 <code>num_pages</code>。首先计算单页在全层 K+V 下的字节数 <code>bytes_per_page = 2 * num_layers * num_kv_heads * page_size * head_dim * elem</code>，再取 <code>max(16, bytes_budget // bytes_per_page)</code>（强制至少保留 16 页以保证池基本可用）。</td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h2 id="第二部分-bpagedattention-集成pagedattention-integration">第二部分 B：PagedAttention 集成（PagedAttention Integration）</h2>
+<p><strong>PagedAttention</strong> 是一种通过<strong>页表（Page Tables）</strong>而非逐请求连续 KV 张量来读写 KV 状态的注意力计算方式。它同时作用于 <strong>Prefill 与 Decode 两个阶段</strong>——两个阶段都不再分配新的 KV 显存，而是直接索引你在第一部分 A 中预分配好的显存池：</p>
+<ul>
+<li><strong>Prefill（预填充阶段）</strong>：将 Prompt 中每个 token 新计算出的 K/V 写入该请求所获分配的物理页中；</li>
+<li><strong>Decode（解码阶段）</strong>：每步将 1 个新生成 token 的 K/V 追加写入该请求当前（未满的）尾页中；注意力计算则通过页表聚集读取该请求的完整历史 KV。</li>
+</ul>
+<p>来自 <a href="https://github.com/Dao-AILab/flash-attention"><code>flash-attn</code></a> 的 <code>flash_attn_varlen_func</code> 与 <code>flash_attn_with_kvcache</code> 已经原生支持页表（<code>block_table</code>）与槽位映射语义——你可以直接使用它们（或使用同仓库集成的 <code>flashinfer</code> 后端），也可以自行实现内核。无论采用哪种方式，注意力集成都是最容易出错的环节：正确性高度依赖于物理页是否严格按照内核所预期的偏移格式完成寻址。</p>
+<p><strong>必须实现无填充打包批量 Prefill（Batched, Packed Prefill）。</strong> 朴素的批量 Prefill 会将所有 Prompt 填充（Pad）到同一最大长度，从而在无意义的填充位上浪费大量矩阵乘法算力。启用分页机制后，应当将 $N$ 条 Prompt 展平拼接为一条连续打包序列（Packed Sequence），通过 <code>flash_attn_varlen_func</code>（或 FlashInfer 的 <code>BatchPrefillWithPagedKVCacheWrapper</code>）在<strong>单次前向传播</strong>内全部算完——零填充（No Padding）、零算力浪费。</p>
+<p><strong>达标线（Target）：</strong> 相对 Milestone 1 的 <code>batched</code> 基线，PagedAttention + 无填充打包批量 Prefill 应实现<strong>至少 2× 吞吐量提升</strong>，且在更高并发度下往往增益更大。请扫描不同的输入/输出长度与并发级别，并报告一组最能凸显该性能收益的配置结果。</p>
+<hr>
+<h2 id="第三部分-c降低算子发射开销reducing-launch-overhead">第三部分 C：降低算子发射开销（Reducing Launch Overhead）</h2>
+<p>在现代 GPU 上，<strong>高频调用大量微小算子本身就会成为性能瓶颈</strong>——每发射一个极小的 CUDA Kernel，在 CPU 调度派发下一个算子的间隙里 GPU 就会处于空转等待状态；随着 GPU 算力越来越强，这部分开销占总耗时的比例会愈发显著。Decode 阶段受此影响尤为剧烈，因为每步每个 Kernel 承担的计算量微乎其微。消除该瓶颈的两大技术路径为：</p>
+<ul>
+<li><strong>算子融合（Kernel Fusion，<code>torch.compile</code>）</strong>：将一连串小算子合并为单个生成式融合内核——减少 Kernel 发射次数，提高单次发射的算术计算量；</li>
+<li><strong>执行上下文缓存（Execution-context Caching，CUDA Graphs）</strong>：将一整段 GPU 操作序列预先录制一次，随后通过单次发射完成整图重放——几乎完全消除逐算子的 Python 解释器开销与 CUDA 驱动调度开销。</li>
+</ul>
+<h3 id="必选要求torchcompile">必选要求：<code>torch.compile</code></h3>
+<p>寻找适合应用 <code>torch.compile</code> 的代码区域，并给出可测量的加速比。请注意，直接对<strong>整张模型（Whole Model）</strong>做编译封装往往<strong>无法</strong>带来收益——动态变化的张量形状（变长批大小、不断增长的 KV 长度）以及 Python 层的条件分支会频繁触发重编译（Recompiles）或回退到 Eager 模式。请挑选形状稳定、分支极少的子区域（例如单个 Transformer Block、MLP 模块、或融合 Norm/RoPE 路径等；注：仓库参考实现 <code>engine.py</code> 对每层的 <code>layer.mlp</code>、<code>input_layernorm</code>、<code>post_attention_layernorm</code>、<code>self_attn.q_norm</code> 和 <code>self_attn.k_norm</code> 启用了 <code>torch.compile(..., dynamic=True)</code>），并汇报最终的吞吐变化量。</p>
+<p><strong>达标线（Target）：</strong> 相对纯 <code>paged</code> 基线，在<strong>吞吐量与延迟上均实现 10% 以上的提升</strong>。</p>
+<h3 id="加分项extra-credit手动-cuda-graphs">加分项（Extra Credit）：手动 CUDA Graphs</h3>
+<p>相比单独使用 <code>torch.compile</code>，CUDA Graphs 通常能带来更大幅度的加速，但它对被捕获区域施加了极为严格的不变量约束：</p>
+<ul>
+<li><strong>张量身份稳定（Stable Tensor Identities）</strong>：每一步必须复用完全相同的输入张量对象，仅通过原地拷贝将新数据写入其中；</li>
+<li><strong>捕获区内零 CPU↔GPU 同步</strong>：严禁在捕获区内部调用 <code>.item()</code>、严禁基于张量数值做 Python 分支判断、严禁张量懒增长（Lazy Tensor Growth）；</li>
+<li><strong>每张图固定形状（Fixed Shapes Per Graph）</strong>：通常按一组分桶批大小（Bucket Batch Size）分别录制一张图，运行时将实际批大小向上取整对齐到最接近的桶尺寸。</li>
+</ul>
+<p>请构建一个 <code>CudaGraphRunner</code>，针对一组分桶批大小捕获分页解码（Paged Decode）前向图，并在运行时回放。请务必将采样阶段（Sampling）保留在<strong>图外</strong>（因为逐请求的 top-k/top-p 采样依赖 <code>multinomial</code> 与 <code>.item()</code>，会直接破坏图捕获）。与 <code>torch.compile</code> 叠加使用时：先完成模块编译，接着运行若干次预热前向（Warmup Forwards）让 TorchDynamo 状态收敛稳定，然后再执行图捕获。</p>
+<p><strong>达标线（Target）：</strong> 相对 <code>paged + torch.compile</code>，在<strong>吞吐量与延迟上均再实现 20% 以上的提升</strong>。请报告实测加速比以及你在实现过程中遇到的工程权衡。</p>
+<hr>
+<h2 id="运行命令running">运行命令（Running）</h2>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># Milestone 1 基线（用于性能与精度对照）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode batched
+
+<span class="hljs-comment"># Milestone 2 必选配置：Paged KV + torch.compile</span>
+python -m miniengine --model Qwen/Qwen3-8B \
+    --mode paged --mem-fraction-static 0.85 \
+    --page-size 32 --torch-compile
+
+<span class="hljs-comment"># 叠加加分项：手动 CUDA Graphs</span>
+python -m miniengine --model Qwen/Qwen3-8B \
+    --mode paged --mem-fraction-static 0.85 \
+    --page-size 32 --torch-compile \
+    --cuda-graph --cuda-graph-batch-sizes 1,2,4,8,16,32
+</code></pre>
+<hr>
+<h2 id="交付物deliverables">交付物（Deliverables）</h2>
+<h3 id="必选服务端-cli-参数">必选服务端 CLI 参数</h3>
+<p>你的引擎必须支持以下命令行参数：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数标志（Flag）</th>
+<th style="text-align:left">说明（Description）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>--mode paged</code></td>
+<td style="text-align:left">选择分页引擎执行路径（在保留 Milestone 1 模式的基础上新增）。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--mem-fraction-static</code></td>
+<td style="text-align:left">预分配给静态张量（模型权重 + KV Cache 显存池）的 GPU 总显存比例。KV 池容量据此推导得出。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--page-size</code></td>
+<td style="text-align:left">KV 显存池中每页容纳的 token 数量。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--torch-compile</code></td>
+<td style="text-align:left">在你选定的模型子区域上启用 <code>torch.compile</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<p>可选参数（加分项 Extra Credit）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数标志（Flag）</th>
+<th style="text-align:left">说明（Description）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>--cuda-graph</code></td>
+<td style="text-align:left">为分页解码路径启用手动 CUDA Graph 捕获与回放。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--cuda-graph-batch-sizes</code></td>
+<td style="text-align:left">逗号分隔的分桶批大小列表，用于逐桶捕获（例如 <code>1,2,4,8,16,32</code>）。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="实验报告report">实验报告（Report）</h3>
+<p>请向 <strong>Gradescope 提交一份 PDF 实验报告</strong>。所有基准测试统一在 <strong>NVIDIA L4 GPU</strong> 上使用 <strong><code>Qwen/Qwen3-8B</code></strong> 运行，以确保各份提交结果具有横向可比性。报告必须包含以下各项的终端输出截图：</p>
+<ol>
+<li>
+<p><strong>精度回归门禁（Accuracy）</strong>：在 MMLU 和/或 GSM8K 上运行 <code>bench_accuracy</code>，证明你的分页引擎（无论是否开启 <code>--torch-compile</code>）在统计误差范围内与 Milestone 1 基线保持一致。</p>
+</li>
+<li>
+<p><strong>吞吐与延迟基准（Throughput）</strong>：至少针对以下配置运行 <code>bench_serving</code>：</p>
+<ul>
+<li>Milestone 1 <code>batched</code>；</li>
+<li>Milestone 2 <code>paged</code>（达标线：相对 <code>batched</code> ≥ 2× 吞吐）；</li>
+<li><code>paged + torch.compile</code>（达标线：相对 <code>paged</code> ≥ 10% 提升）；</li>
+<li><code>paged + torch.compile + cuda-graph</code>（若完成加分项，达标线：相对 <code>paged + torch.compile</code> ≥ 20% 提升）。</li>
+</ul>
+<p>每张截图必须清晰展示 <strong>TTFT p50/p99</strong>、<strong>TPOT p50/p99</strong> 以及<strong>生成吞吐量（Generation Throughput）</strong>。</p>
+</li>
+<li>
+<p><strong>页大小对比（Page-size Comparison）</strong>：在两组不同的 <code>--page-size</code> 取值下（例如 <code>16</code> 与 <code>128</code>）运行 <code>bench_serving</code>，并附一段简要对比分析。</p>
+</li>
+</ol>
+<p>此外，报告还需详细阐述以下两部分内容：</p>
+<ul>
+<li><strong>设计与实现（Design and Implementation）</strong>：你在 KV 显存池上的设计选择（存储布局、空闲链表、页表表示）、Prefill 与 Decode 如何接入显存池、你在何处应用了 <code>torch.compile</code>，以及（若实现加分项）你如何组织 CUDA Graph 的分桶捕获与回放。</li>
+<li><strong>性能收益来源分析（Source of Performance Benefit）</strong>：针对每一项优化，解释其<strong>为什么</strong>有效——它消除了哪一类系统瓶颈（显存分配开销、Padding 算力浪费、小核函数发射延迟等），并将机制剖析与你实测得到的性能数据建立对应关系。</li>
+</ul>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../milestone1-batching/"><span class="pager-dir">← 上一章 (M1 · L04)</span><span class="pager-title">M1 源码底座与连续批处理</span></a>
+        <a class="pager-card next" href="../milestone3-chunked-radix/"><span class="pager-dir">下一章 (M3 · L13) →</span><span class="pager-title">M3 Chunked Prefill 与 Radix</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#目标objective">目标（Objective）</a></li><li class="toc-h2"><a href="#第一部分-a预分配分页-kv-显存池pre-allocated-paged-kv-memory-pool">第一部分 A：预分配分页 KV 显存池（Pre-allocated Paged KV Memory Pool）</a></li><li class="toc-h3"><a href="#minienginekvmemorypoolpy-原始接口与参考实现完整保留签名与-docstring">miniengine/kv_memory_pool.py 原始接口与参考实现（完整保留签名与 Docstring）</a></li><li class="toc-h2"><a href="#第二部分-bpagedattention-集成pagedattention-integration">第二部分 B：PagedAttention 集成（PagedAttention Integration）</a></li><li class="toc-h2"><a href="#第三部分-c降低算子发射开销reducing-launch-overhead">第三部分 C：降低算子发射开销（Reducing Launch Overhead）</a></li><li class="toc-h3"><a href="#必选要求torchcompile">必选要求：torch.compile</a></li><li class="toc-h3"><a href="#加分项extra-credit手动-cuda-graphs">加分项（Extra Credit）：手动 CUDA Graphs</a></li><li class="toc-h2"><a href="#运行命令running">运行命令（Running）</a></li><li class="toc-h2"><a href="#交付物deliverables">交付物（Deliverables）</a></li><li class="toc-h3"><a href="#必选服务端-cli-参数">必选服务端 CLI 参数</a></li><li class="toc-h3"><a href="#实验报告report">实验报告（Report）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>
