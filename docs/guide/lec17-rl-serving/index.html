@@ -76,27 +76,38 @@
           <a href="../../lec17-rl-serving/">切换至完整精译版 →</a>
         </div>
       </header>
-      <article class="prose"><div class="guide-hero-grid">
-<div class="guide-card accent-blue"><div class="guide-card-title">L17 · DeepSeek-R1 与 RL 负载反转</div>
-    GRPO 移除等规模 Critic 网络使训练显存减半；长 CoT 与 $G$ 倍组采样将 <strong>70%–85% 墙钟时间</strong>推向 Memory-Bound 自回归 Rollout。</div>
-<div class="guide-card accent-amber"><div class="guide-card-title">L17 · HybridFlow (veRL) 控制流</div>
-    <strong>节点间 Single-Controller + 节点内 Multi-Controller</strong> 分层解耦，几十行 Python 编排 PPO/GRPO，不牺牲 3D 并行 SPMD 性能。</div>
-<div class="guide-card accent-green"><div class="guide-card-title">L17 · 3D-HybridEngine 原位重切分</div>
-    微组 $m = (T_t P_t)/T_g$ 组内 NCCL AllGather 消除双份权重冗余，70B 模型每卡释放 <strong>35 GB HBM</strong> 给 KV Cache，同步仅耗时亚秒级。</div>
-<div class="guide-card accent-red"><div class="guide-card-title">L17 · RLHFuse 两级阶段融合</div>
-    量化并击穿长尾拖尾气泡 $1 - \bar{L}/L_{\max}$：样本级迁移提前执行 Ref/RM + 微批级 Actor/Critic 1F1B 填泡（<strong>3.7×</strong>）。</div>
+      <article class="prose"><p>在预训练（Pretraining）与监督微调（SFT）中，整条序列的所有 Token 在前向开始前完全已知，计算主体是高算术强度的稠密矩阵乘（GEMM），集群长期运行在 <strong>Compute-Bound</strong> 区间。进入推理模型（Reasoning Models）的强化学习后训练（RLHF / RLVR）后，硬件负载结构发生根本反转：每轮策略迭代必须先由 Actor 从零自回归解码 $B_p \times G$ 条长度达数千至数万 Token 的长思维链（Long CoT），再执行一次全序列前向与反向策略更新。由于自回归生成是典型的 <strong>HBM 带宽受限（Memory-Bound）</strong> 与 <strong>重尾长度偏斜</strong> 负载，<strong>Inference Rollout 取代反向传播占据整个 RL 训练墙钟时间的 70%–85%</strong>——现代 RL 后训练系统的本质，就是<strong>带权重周期刷新的大规模异构推理服务系统</strong>。</p>
+<p>本精学指南对应 Stanford CS349D Spring 2026 第 17 讲（Wed May 27: <em>Reinforcement Learning</em>），从显存账本、Roofline 算术强度、集合通信带宽与顺序统计量第一性原理出发，系统拆解本讲三篇核心文献：选读基石 <strong><a href="https://arxiv.org/abs/2501.12948">DeepSeek-R1 Technical Report</a></strong>（DeepSeek-AI, 2025.01）、必读论文一 <strong><a href="https://arxiv.org/abs/2409.19256">HybridFlow / veRL</a></strong>（EuroSys 2025）与必读论文二 <strong><a href="https://arxiv.org/abs/2409.13221">RLHFuse</a></strong>（PKU &amp; ByteDance, 2024.09），并延伸至后 DeepSeek-R1 时代的异步分离式部分回放（Partial Rollout）架构与 <code>CS349D-MiniEngine</code> 源码映射。</p>
+<div class="guide-hero-grid">
+  <div class="guide-card accent-blue">
+    <div class="guide-card-title">1. DeepSeek-R1 与负载反转</div>
+    <p><strong>GRPO + RLVR</strong> 移除等规模 Critic 与神经奖励模型，将静态训练显存立减 <strong>50%</strong>；$G$ 倍组采样与涌现式长 CoT 将 <strong>70%–85% 墙钟时间</strong>推向 Memory-Bound 自回归 Rollout。</p>
+  </div>
+  <div class="guide-card accent-amber">
+    <div class="guide-card-title">2. HybridFlow (veRL) 混合控制流</div>
+    <p><strong>节点间 Single-Controller + 节点内 Multi-Controller</strong> 分层解耦，以 <code>DataProto</code> 与 <code>@register</code> 屏蔽底层切分，数十行 Python 编排 PPO/GRPO/ReMax，保留原生 3D 并行 SPMD 性能。</p>
+  </div>
+  <div class="guide-card accent-green">
+    <div class="guide-card-title">3. 3D-HybridEngine 原位重切分</div>
+    <p>按微组 $m = (T_t P_t)/T_g$ 在机内 NVLink 域执行局部 AllGather，彻底消除同置双份权重冗余：70B 模型每卡净释 <strong>35 GB HBM</strong> 给 KV Cache，同步延迟压至亚秒级（机内 <strong>68 ms</strong>）。</p>
+  </div>
+  <div class="guide-card accent-red">
+    <div class="guide-card-title">4. RLHFuse 两级阶段融合</div>
+    <p>击穿块同步长尾气泡 $\beta = 1 - \bar{L}/L_{\max}$ 与双倍 1F1B 气泡：<strong>跨阶段</strong>样本迁移提前执行 Ref/RM + <strong>阶段内</strong> Actor/Critic 微批交错填泡，端到端最高提速 <strong>3.7×</strong>。</p>
+  </div>
 </div>
-<div class="intuition-box"><div class="box-label">系统第一性原理 · 为什么 RL 后训练本质上是“带权重周期刷新的异构推理服务系统”？</div>
-  在预训练（Pretraining）阶段，所有 Token 已知，前向与反向传播本质上是超大序列批量的稠密矩阵乘（GEMM），硬件长期稳定运行在 <strong>Compute-Bound</strong> 区间。而在现代 RL 后训练（RLVR / GRPO）中，系统每轮迭代必须先由 Actor 策略从零自回归解码 $B \times G$ 条长思维链，再做一次前向/反向策略更新。由于<strong>自回归生成是典型的 HBM 带宽受限（Memory-Bound）与长尾偏斜负载</strong>，优化 RL 后训练集群吞吐的核心不再只是提升反向传播 FLOPS，而是解决三大基础设施矛盾：
-  1. <strong>引擎异构性</strong>：如何在不浪费显存、不引发跨池空转的前提下，让 <strong>Megatron/FSDP 训练布局</strong> 与 <strong>vLLM/SGLang 推理布局</strong> 共享同一集群 GPU；
-  2. <strong>长尾同步气泡</strong>：如何打破块同步 Rollout 屏障下少数超长 CoT 拖尾导致的 $1 - \bar{L}/L_{\max}$ 算力空耗；
-  3. <strong>策略一致性边界</strong>：同置同步、融合流水线与异步分离式 Rollout 之间，在显存、带宽、气泡率与 Off-Policy 策略滞后之间的定量帕累托权衡。</div>
 <hr>
-<h2 id="step-1-deepseek-r1-与负载结构反转为什么-rollout-占据-7085-墙钟时间"><span class="step-badge">Step 1</span> DeepSeek-R1 与负载结构反转：为什么 Rollout 占据 70%–85% 墙钟时间？</h2>
-<p><strong>核心文献</strong>：<em>DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning</em>（<code>arXiv:2501.12948</code>）</p>
-<p>在传统 PPO RLHF 中，系统需同时维护四个同量级或相近量级的模型状态：<strong>Actor（策略）</strong>、<strong>Critic（价值网络）</strong>、<strong>Reference（冻结参考策略）</strong> 与 <strong>Reward Model（奖励模型）</strong>。DeepSeek-R1-Zero 采用 <strong>RLVR（可验证规则奖励）+ GRPO（Group Relative Policy Optimization）</strong> 彻底改写了计算图与资源瓶颈：</p>
-<h3 id="11-算法去-critic-化ppo-vs-grpo-显存与算力账本">1.1 算法去 Critic 化：PPO vs GRPO 显存与算力账本</h3>
-<p>对参数量为 $\Psi$ 的大模型（BF16 权重占 $2\Psi$，AdamW 优化器混合精度状态占 $12\Psi$、梯度占 $2\Psi$，合计单个可训练模型静态占用约 $16\Psi$）：</p>
+<h2 id="一选读基石deepseek-r1grpo-与-rl-负载结构反转">一、选读基石：DeepSeek-R1、GRPO 与 RL 负载结构反转</h2>
+<p><strong>文献出处</strong>：DeepSeek-AI（Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song 等），<em>DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning</em>，2025 年 1 月，<a href="https://arxiv.org/abs/2501.12948"><code>arXiv:2501.12948</code></a>。</p>
+<p>在传统面向对话对齐的 RLHF（如 InstructGPT 采用的 PPO）中，模型回复平均长度仅 $200\text{–}512$ Token，Rollout 与梯度更新耗时大致相当。<strong>DeepSeek-R1-Zero</strong> 直接以基座模型 <strong>DeepSeek-V3-Base</strong> 为起点，跳过 SFT 冷启动，在基于规则的可验证奖励（Reinforcement Learning with Verifiable Rewards, <strong>RLVR</strong>）下实施大规模纯强化学习，使模型在无需人类示范 CoT 的前提下自发涌现出自我反思（Reflection）、交叉验证（Verification）与错误回溯（Backtracking）等“顿悟时刻（Aha Moment）”，同时彻底重构了集群的显存与算力账本。</p>
+<h3 id="11-rlvr-规则奖励与-grpo-去-critic-化显存账本">1.1 RLVR 规则奖励与 GRPO 去 Critic 化显存账本</h3>
+<p>DeepSeek-R1-Zero 摒弃易遭奖励黑客（Reward Hacking）攻击且显存沉重的神经奖励模型（Neural Reward Model），改用两类确定性规则奖励：</p>
+<ol>
+<li><strong>准确率奖励（Accuracy Rewards）</strong>：数学竞赛题校验 <code>\boxed{}</code> 中的最终答案精确匹配；编程题（LeetCode / Codeforces）将生成代码投入编译执行沙箱，按预置单元测试通过率打分。</li>
+<li><strong>格式奖励（Format Rewards）</strong>：强制将内部推理草稿置于 <code>&lt;think&gt;...&lt;/think&gt;</code> 之间、将最终回答置于 <code>&lt;answer&gt;...&lt;/answer&gt;</code> 之间，在输出结构上隔离思考链与最终解答。</li>
+</ol>
+<p>算法层面，传统 PPO 需同时训练与 Actor 同规模的 <strong>Critic 价值网络 $V_\psi$</strong> 以计算每个 Token 的广义优势估计（GAE）。当奖励仅在数万 Token 结尾处由规则稀疏给出时，Critic 不仅难以准确拟合中间推理步骤价值，还使训练态显存直接翻倍。<strong>GRPO（Group Relative Policy Optimization）</strong> 彻底移除 Critic，改为对同一提示词 $q$ 采样 $G$ 条轨迹并以组内相对回报充当基线。</p>
+<p>设单模型参数量为 $\Psi$。在标准 BF16 混合精度 + AdamW 训练下，一个可训练模型的静态状态包括：BF16 权重 $2\Psi$、BF16 梯度 $2\Psi$，以及 FP32 优化器状态（FP32 主权重 $4\Psi$ + 一阶动量 $4\Psi$ + 二阶动量 $4\Psi$ = $12\Psi$），合计 <strong>$16\Psi$ 字节</strong>；冻结推理模型仅需 BF16 权重 <strong>$2\Psi$ 字节</strong>。由此可得 PPO 与 GRPO 的完整静态显存账本：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -111,16 +122,16 @@
 <td style="text-align:left"><strong>Actor（可训练）</strong></td>
 <td style="text-align:left">$16\Psi$</td>
 <td style="text-align:left">$16\Psi$</td>
-<td style="text-align:left">保留梯度与优化器状态（训练期）</td>
+<td style="text-align:left">保留权重、梯度与 AdamW 优化器状态</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>Critic（可训练）</strong></td>
 <td style="text-align:left">$16\Psi$</td>
 <td style="text-align:left"><strong>$0$（完全移除）</strong></td>
-<td style="text-align:left"><strong>静态训练显存立减 50%</strong>，并消除 Critic 反向传播</td>
+<td style="text-align:left"><strong>可训练态显存立减 50%</strong>，消除 Critic 前向/反向与 1F1B 流水线</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>Reference（冻结推理）</strong></td>
+<td style="text-align:left"><strong>Reference（冻结）</strong></td>
 <td style="text-align:left">$2\Psi$</td>
 <td style="text-align:left">$2\Psi$</td>
 <td style="text-align:left">仅需前向推理计算 $\log \pi_{\text{ref}}$</td>
@@ -129,206 +140,445 @@
 <td style="text-align:left"><strong>Reward（打分器）</strong></td>
 <td style="text-align:left">$2\Psi$（神经 RM）</td>
 <td style="text-align:left"><strong>$\approx 0$（CPU 规则沙箱）</strong></td>
-<td style="text-align:left">数学正则匹配 / 代码编译器沙箱，不占 GPU HBM</td>
+<td style="text-align:left">正则匹配 / 代码编译执行脱离 GPU HBM，转向 CPU 异步集群</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>Rollout 采样放大倍数</strong></td>
-<td style="text-align:left">通常 1 条/Prompt（短回复 200–512 tok）</td>
+<td style="text-align:left"><strong>静态显存合计</strong></td>
+<td style="text-align:left"><strong>$36\Psi$</strong></td>
+<td style="text-align:left"><strong>$18\Psi$（减半）</strong></td>
+<td style="text-align:left">同等集群可释放海量 HBM 用于大批量长 CoT KV Cache</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Rollout 放大倍数</strong></td>
+<td style="text-align:left">通常 1 条/Prompt（短回复 $200\text{–}512$ tok）</td>
 <td style="text-align:left"><strong>$G$ 条/Prompt（典型 $G = 8\text{–}64$，长 CoT 数千–数万 tok）</strong></td>
-<td style="text-align:left"><strong>KV Cache 容量与 Decode HBM 带宽成为绝对瓶颈</strong></td>
+<td style="text-align:left"><strong>KV Cache 容量与 Decode HBM 带宽取代训练成为绝对瓶颈</strong></td>
 </tr>
 </tbody>
 </table></div>
-<p>GRPO 通过对同一 Prompt $q$ 采样 $G$ 条输出 $\{o_1, \dots, o_G\}$，以组内标准化回报代替 Critic 价值基线：</p>
-<p>\[A_i = \frac{r_i - \text{mean}(\{r_1, \dots, r_G\})}{\text{std}(\{r_1, \dots, r_G\})}\]</p>
-<h3 id="12-算术强度剖析为何-rollout-独占-7085-墙钟时间">1.2 算术强度剖析：为何 Rollout 独占 70%–85% 墙钟时间</h3>
-<p>设每轮 GRPO 包含 $B_p$ 个 Prompt，每个生成 $G$ 条轨迹，平均输出长度 $\bar{L}$（如 $4{,}096$ tokens），总生成 Token 数 $N_{\text{tok}} = B_p \cdot G \cdot \bar{L}$。对比两个核心阶段的硬件执行特征：</p>
+<h3 id="12-grpo-目标函数与无偏非负-kl-估计器推导">1.2 GRPO 目标函数与无偏非负 KL 估计器推导</h3>
+<p>对每个输入提示词 $q \sim P(Q)$，使用旧策略 $\pi_{\theta_{\text{old}}}$ 自回归采样 $G$ 条完整输出轨迹 $\{o_1, o_2, \dots, o_G\}$，由规则验证器获得标量奖励 $\{r_1, \dots, r_G\}$。GRPO 以组内 Z-Score 标准化回报作为第 $i$ 条轨迹所有 Token 的统一优势估计：</p>
+<p>\[\hat{A}_{i,t} = A_i = \frac{r_i - \text{mean}(\{r_1, \dots, r_G\})}{\text{std}(\{r_1, \dots, r_G\})}\]</p>
+<p>策略更新最大化如下带裁剪重要性采样与显式 KL 正则的目标函数：</p>
+<p>\[\mathcal{J}_{\text{GRPO}}(\theta) = \mathbb{E}_{q \sim P(Q),\, \{o_i\}_{i=1}^G \sim \pi_{\theta_{\text{old}}}(\cdot \mid q)} \left[ \frac{1}{G} \sum_{i=1}^{G} \frac{1}{|o_i|} \sum_{t=1}^{|o_i|} \left( \min\!\Big( \rho_{i,t}(\theta)\,\hat{A}_{i,t},\; \text{clip}\!\big(\rho_{i,t}(\theta),\, 1-\varepsilon,\, 1+\varepsilon\big)\hat{A}_{i,t} \Big) - \beta\,\mathbb{D}_{\text{KL}}\!\left(\pi_\theta \,\|\, \pi_{\text{ref}}\right) \right) \right]\]</p>
+<p>其中逐 Token 策略概率比为 $\rho_{i,t}(\theta) = \frac{\pi_\theta(o_{i,t} \mid q, o_{i,<t})}{\pi_{\theta_{\text{old}}}(o_{i,t} \mid q, o_{i,<t})}$。不同于传统 PPO 将 $-\beta \log(\pi_\theta / \pi_{\text{ref}})$ 混入每步奖励再送入 GAE，GRPO 直接在损失项中引入 Schulman $k_3$ 形式的 KL 散度估计器：</p>
+<p>\[\widehat{\mathbb{D}}_{\text{KL}}\!\left(\pi_\theta \,\|\, \pi_{\text{ref}}\right) = \frac{\pi_{\text{ref}}(o_{i,t} \mid q, o_{i,<t})}{\pi_\theta(o_{i,t} \mid q, o_{i,<t})} - \log \frac{\pi_{\text{ref}}(o_{i,t} \mid q, o_{i,<t})}{\pi_\theta(o_{i,t} \mid q, o_{i,<t})} - 1\]</p>
+<div class="formula-card">
+<div class="box-label">公式推导 · 为何 $k_3$ 估计器同时保证严格无偏性与逐点非负性？</div>
+<p>记单步条件分布上的概率比 $r(x) = \frac{\pi_{\text{ref}}(x)}{\pi_\theta(x)} > 0$（省略条件前缀 $q, o_{i,<t}$），令 $k_1(x) = -\log r(x) = \log \frac{\pi_\theta(x)}{\pi_{\text{ref}}(x)}$ 与 $k_3(x) = r(x) - \log r(x) - 1$。</p>
+<p><strong>1. 期望无偏性证明（采样自 $\pi_\theta$）</strong>：
+计算 $r(x)$ 在 $\pi_\theta$ 下的期望：</p>
+<p>\[\mathbb{E}_{x \sim \pi_\theta}[r(x)] = \sum_{x} \pi_\theta(x) \cdot \frac{\pi_{\text{ref}}(x)}{\pi_\theta(x)} = \sum_{x} \pi_{\text{ref}}(x) = 1\]</p>
+<p>因此 $r(x) - 1$ 是一个零均值控制变量（Control Variate）：</p>
+<p>\[\mathbb{E}_{x \sim \pi_\theta}[k_3(x)] = \underbrace{\mathbb{E}_{x \sim \pi_\theta}[r(x) - 1]}_{=\,0} + \mathbb{E}_{x \sim \pi_\theta}\!\left[\log \frac{\pi_\theta(x)}{\pi_{\text{ref}}(x)}\right] = \mathbb{D}_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})\]</p>
+<p><strong>2. 逐点非负性证明</strong>：
+令 $u = \log r(x) \in \mathbb{R}$，则 $r(x) = e^u$。由于指数函数 $f(u) = e^u$ 严格凸且在 $u = 0$ 处的切线为 $1 + u$，对任意实数 $u$ 恒成立不等式 $e^u \ge 1 + u$，移项即得：</p>
+<p>\[k_3(x) = e^u - u - 1 \ge 0 \quad (\forall x,\; \text{等号成立当且仅当 } \pi_\theta(x) = \pi_{\text{ref}}(x))\]</p>
+<p><strong>3. 工程方差优势</strong>：朴素估计器 $k_1(x) = \log(\pi_\theta / \pi_{\text{ref}})$ 虽然期望无偏，但在单个 Token 上可正可负（当 $\pi_\theta < \pi_{\text{ref}}$ 时为负值），在长 CoT 蒙特卡洛采样下方差极大；而 $k_3(x)$ 利用控制变量 $r(x) - 1$ 与 $-\log r(x)$ 在 $r \approx 1$ 附近一阶项完全抵消（泰勒展开 $k_3 = \frac{1}{2}(r - 1)^2 + O((r-1)^3)$），既恒非负又大幅压低梯度方差。</p>
+</div>
+<h3 id="13-第一性原理推导为何-rollout-独占-7085-墙钟时间">1.3 第一性原理推导：为何 Rollout 独占 70%–85% 墙钟时间？</h3>
+<p>从硬件 Roofline 模型（见 <a href="../lec01-introduction/">Lecture 01</a> 与 <a href="../lec12-moe-serving/">Lecture 12</a>）可直接推导出 Rollout 与 Training 之间的时间剪刀差。</p>
+<div class="formula-card">
+<div class="box-label">公式推导 · RL 单步迭代中 Rollout 耗时占比的 Roofline 定量模型</div>
+<p>设每轮 GRPO 包含 $B_p$ 个 Prompt，组大小 $G$，平均生成长度 $\bar{L}$，总生成 Token 数为 $N_{\text{tok}} = B_p \cdot G \cdot \bar{L}$。考虑参数量为 $\Psi$ 的稠密模型（BF16 权重 $2\Psi$ 字节），部署于 H100 SXM 集群（BF16 峰值 $F_{\text{peak}} = 989\text{ TFLOPS}$，HBM 带宽 $M_{\text{bw}} = 3.35\text{ TB/s}$，硬件拐点 $I^*_{\text{hw}} = F_{\text{peak}} / M_{\text{bw}} \approx 295\text{ FLOP/Byte}$）。</p>
+<p><strong>Step 1：两阶段浮点运算总量对比</strong></p>
+<ul>
+<li><strong>Rollout 自回归解码</strong>：生成 $N_{\text{tok}}$ 个 Token 的线性投影总计算量约为 $\text{FLOPs}_{\text{rollout}} \approx 2\Psi N_{\text{tok}}$（忽略相对较小的注意力点积项）；</li>
+<li><strong>Policy Update 训练阶段</strong>：整批 $N_{\text{tok}}$ 序列已完全已知，按 Packed Sequence 打包执行：<code>ref_log_prob</code> 前向（$2\Psi N_{\text{tok}}$）+ Actor 前向与反向传播（$6\Psi N_{\text{tok}}$，若多 Epoch 迭代或独立重算 <code>old_log_prob</code> 则约 $8\Psi\text{–}10\Psi N_{\text{tok}}$）。取典型单轮更新基准 $\text{FLOPs}_{\text{train}} \approx 8\Psi N_{\text{tok}}$，即<strong>训练阶段的纯计算量约是 Rollout 的 $4\times$</strong>。</li>
+</ul>
+<p><strong>Step 2：有效算力利用率（MFU）的悬殊反差</strong></p>
+<ul>
+<li><strong>训练阶段（Compute-Bound）</strong>：打包后的序列 Token 数可达数万，算术强度远超 $295\text{ FLOP/Byte}$，借助 FlashAttention（见 <a href="../lec10-efficient-attention/">Lecture 10</a>）与高并行 GEMM，稳态 $\text{MFU}_{\text{train}} \approx 0.45\text{–}0.50$；</li>
+<li><strong>Rollout 阶段（Memory-Bound + 长尾批萎缩）</strong>：Decode 每步每条活跃序列仅生成 1 个 Token，需遍历全部权重 $2\Psi$ 及所有活跃请求的平均 KV Cache $\bar{M}_{\text{KV}}$。设单模型副本有效并发批大小为 $b_{\text{eff}}$，则算术强度为：</li>
+</ul>
+<p>\[\text{AI}_{\text{decode}} = \frac{2\Psi \cdot b_{\text{eff}}}{2\Psi + b_{\text{eff}} \cdot \bar{M}_{\text{KV}}}\]</p>
+<p>代入 70B GQA 模型（$2\Psi = 140\text{ GB}$，每 Token 全模型 KV 占 $320\text{ KiB}$，平均 CoT 长度 $\bar{L} = 8{,}192 \implies$ 生成中段均值 $\bar{M}_{\text{KV}} \approx \frac{1}{2} \times 8{,}192 \times 320\text{ KiB} \approx 1.25\text{ GiB}$）。即便单副本并发维持 $b_{\text{eff}} = 16$：</p>
+<p>\[\text{AI}_{\text{decode}} \approx \frac{2 \times 70\text{ G} \times 16}{140\text{ GB} + 16 \times 1.34\text{ GB}} \approx 13.9\text{ FLOP/Byte} \ll 295\text{ FLOP/Byte}\]</p>
+<p>理论峰值利用率上限仅为 $13.9 / 295 \approx 4.7\%$；叠加长尾拖尾期 $b_{\text{eff}}$ 断崖跌至 $1\text{–}2$ 的影响，整个 Rollout 阶段的平均有效算力利用率仅为 $\text{MFU}_{\text{rollout}} \approx 2.5\%\text{–}5.0\%$。</p>
+<p><strong>Step 3：墙钟时间占比推导</strong>
+两阶段墙钟耗时之比为：</p>
+<p>\[\frac{T_{\text{rollout}}}{T_{\text{train}}} = \frac{\text{FLOPs}_{\text{rollout}} / \text{MFU}_{\text{rollout}}}{\text{FLOPs}_{\text{train}} / \text{MFU}_{\text{train}}} = \frac{1}{4} \cdot \frac{\text{MFU}_{\text{train}}}{\text{MFU}_{\text{rollout}}}\]</p>
+<p>取 $\text{MFU}_{\text{train}} = 0.48$：</p>
+<ul>
+<li>当 $\text{MFU}_{\text{rollout}} = 0.050$ 时，$\frac{T_{\text{rollout}}}{T_{\text{train}}} = 2.4 \implies \frac{T_{\text{rollout}}}{T_{\text{rollout}} + T_{\text{train}}} = \frac{2.4}{3.4} \approx \mathbf{70.6\%}$；</li>
+<li>当 $\text{MFU}_{\text{rollout}} = 0.025$（更长 CoT 或更重拖尾）时，$\frac{T_{\text{rollout}}}{T_{\text{train}}} = 4.8 \implies \frac{T_{\text{rollout}}}{T_{\text{rollout}} + T_{\text{train}}} = \frac{4.8}{5.8} \approx \mathbf{82.8\%}$。</li>
+</ul>
+<p>这一定量结果精确解释了为何在 DeepSeek-R1 类后训练集群中，尽管训练计算量是生成的 4 倍，<strong>Rollout 却稳定吞噬 70%–85% 以上的端到端墙钟时间</strong>。</p>
+</div>
+<pre><code class="hljs language-text">单步 GRPO 迭代 · 计算量 (FLOPs) vs 墙钟时间 (Wall-Clock Time) 剪刀差示意
+================================================================================
+FLOPs 占比 : [=== Rollout ~20% ===][============== Ref + Actor Train ~80% ==============]
+             (2Ψ·N_tok, Memory-Bound)               (8Ψ·N_tok, Compute-Bound)
+
+墙钟时间占比: [===================== Rollout 70%–85% =====================][Train 15%–30%]
+             ▲ HBM 带宽墙 (AI ~ 14 FLOP/B) + 长尾拖尾 (b_eff 跌至 1~2)      ▲ MFU ~48%
+</code></pre>
+<div class="intuition-box">
+<div class="box-label">工程协同 · GRPO 组采样与 Prefix Caching（RadixAttention）的 $G$ 倍红利</div>
+<p>在 GRPO 中，单个提示词 $q$（在代码库修复、长文档推理中常达 $2\text{K–}8\text{K}$ Token）会衍生出 $G$ 条并发 Rollout 轨迹（典型 $G = 16\text{–}64$）。若推理引擎支持树状物理 KV 页共享（如 <a href="../lec03-serving-engines/">Lecture 03</a> 与 <a href="../lec08-sglang-guest/">Lecture 08</a> 剖析的 <strong>SGLang RadixAttention</strong> 或 <strong>vLLM Automatic Prefix Caching</strong>）：</p>
 <ol>
-<li><strong>Rollout 自回归解码阶段（Memory-Bound）</strong>：
-<ul>
-<li><strong>权重与 KV 读取壁垒</strong>：Decode 每步每请求仅产生 1 个 Token，算术强度 $\text{AI}_{\text{decode}} \approx \frac{2 \Psi \cdot b_{\text{eff}}}{2 \Psi + b_{\text{eff}} \cdot \text{KV}_{\text{per-req}}} \ll \text{AI}_{\text{ridge}}$（受限于 H100 的岭点 $\approx 295\text{ FLOPs/Byte}$）。更致命的是，当长 CoT 长度 $\bar{L}$ 达到数万 Token 时，单条轨迹的 KV Cache 体积可达数 GB（例如 70B GQA @ 16K tokens 约 $5\text{ GB}$），严重压低每张 GPU 可同时驻留的并发批大小 $b_{\text{eff}}$，把系统锁死在极低利用率的 HBM 带宽墙内。</li>
-<li><strong>长尾同步空转</strong>：同批 $B_p \cdot G$ 条轨迹中只要有一条陷入长达 $L_{\max} = 16\text{K–}32\text{K}$ 的“反思-回溯（Aha Moment）”长思维链，同步等待就会让大量 GPU 在后半程处于低批大小甚至空闲状态。</li>
-</ul>
-</li>
-<li><strong>Policy Update 训练阶段（Compute-Bound）</strong>：
-<ul>
-<li>Rollout 产出的整条序列 $N_{\text{tok}}$ 在训练阶段是<strong>全序列已知的</strong>，因此计算 <code>old_log_prob</code>、<code>ref_log_prob</code> 以及 Actor 的前向/反向传播可打包为 Packed Sequence，算术强度高达上千 FLOPs/Byte，直接打满 Tensor Core 峰值算力。</li>
-<li>于是呈现 <strong>$3\times$–$6\times$ 的时间剪刀差</strong>：即使训练需要前向 + 反向（约 $3\times$–$4\times$ FLOPs），由于 Decode 的硬件有效算力利用率（MFU）常不足训练阶段的 $1/15\text{–}1/10$，最终导致 <strong>Rollout 耗时稳定占据整个 RL 步墙钟时间的 70%–85%</strong>。</li>
-</ul>
-</li>
+<li><strong>Prefill 计算量缩减 $G$ 倍</strong>：同一组 $G$ 条轨迹只需对共享前缀 $q$ 执行 <strong>1 次 Prefill</strong>；</li>
+<li><strong>Prompt KV 显存占用缩减 $G$ 倍</strong>：在整段长 CoT 解码期间，$G$ 条轨迹通过分页块表指向同一组只读前缀 KV 物理块，直接释放大量 HBM 提升并发批大小 $B$；</li>
+<li><strong>训练端 Tree Attention 延伸</strong>：若训练后端支持树状共享前缀掩码，还可进一步消除同组 $G$ 条轨迹在前向/反向中对 Prompt $q$ 的重复计算。</li>
 </ol>
-<div class="callout"><p><strong>工程洞察 · GRPO 与 Prefix Cache（RadixAttention）的天然协同红利</strong>：
-在 GRPO 中，同一个 Prompt $q$ 会衍生出 $G$ 条并发 Rollout 轨迹（典型 $G = 16\text{–}64$）。若推理后端（如 <strong>SGLang RadixAttention</strong> 或 <strong>vLLM Automatic Prefix Caching</strong>）支持树状物理 KV 页共享，这 $G$ 条请求只需执行 <strong>1 次 Prompt Prefill</strong>，并且 Prompt 部分的物理 KV 页在 $G$ 条轨迹的整个长 CoT 解码期间实现 <strong>$G$ 倍显存复用</strong>！不仅如此，在训练端支持多分支树状注意力掩码（Tree Attention）时，还可进一步消除同组共享前缀的重复计算。这也是工业界 <code>veRL + SGLang</code> 组合在 GRPO 上表现极为优异的底层原因。</p>
+<p>这正是工业界 <code>veRL + SGLang</code> 组合在 GRPO 长推理训练中表现突出的核心底层协同。</p>
 </div>
 <hr>
-<h2 id="step-2-量化-rollout-长尾拖尾气泡顺序统计量与重尾模型"><span class="step-badge">Step 2</span> 量化 Rollout 长尾拖尾气泡：顺序统计量与重尾模型</h2>
-<p>在同步 On-Policy RL（或块同步 RLHF）中，一个 Rollout 批次包含 $B = B_p \cdot G$ 条独立生成轨迹，长度分别为 $L_1, L_2, \dots, L_B$。在没有阶段融合或异步部分回放的传统框架中，整个批次必须等到<strong>最慢的那一条序列</strong>输出 <code>&lt;EOS&gt;</code> 或触及长度上限 $L_{\text{cap}}$ 后，集群才能统一切换至 Reference/训练阶段。</p>
-<div class="formula-card"><div class="box-label">核心公式推导 · Rollout 长尾拖尾气泡率 $\beta_{\text{bubble}}$ 与分布族对比</div>
-<p>记单批样本平均生成长度为 $\bar{L} = \frac{1}{B}\sum_{i=1}^B L_i$，批内最长序列为 $L_{\max} = \max_{1 \le i \le B} L_i$。假设每步 Decode 周期内各并行槽位本可同速推进（忽略尾端批大小下降引起的单步时延变化，即乐观下界估算），全批占用的槽位-步总容量为 $B \cdot L_{\max}$，而真实有效生成的 Token 槽位-步总数为 $\sum_{i=1}^B L_i = B \cdot \bar{L}$。由此定义<strong>拖尾放大因子 $\mathcal{S}(B)$</strong> 与<strong>Rollout 拖尾气泡率（Straggler Bubble Ratio）</strong>：</p>
-<p>\[\beta_{\text{bubble}} = 1 - \frac{\bar{L}}{L_{\max}} = 1 - \frac{1}{L_{\max}/\bar{L}}, \qquad \mathcal{S}(B) = \frac{\mathbb{E}[L_{\max}]}{\mathbb{E}[L]}\]</p>
-<p>针对三种典型输出长度分布，推导大批量 $B$ 下的期望气泡率：</p>
-<ol>
-<li>
-<p><strong>均匀分布</strong> $L_i \sim \text{Uniform}(0, L_{\text{cap}})$：
-由连续均匀分布最大值期望 $\mathbb{E}[L_{\max}] = \frac{B}{B+1} L_{\text{cap}}$ 与 $\mathbb{E}[L] = \frac{1}{2} L_{\text{cap}}$：</p>
-<p>\[\mathcal{S}_{\text{Unif}}(B) = \frac{2B}{B+1} \xrightarrow{B \to \infty} 2, \qquad \beta_{\text{bubble}}^{\text{Unif}} = 1 - \frac{B+1}{2B} < 50\%\]</p>
-</li>
-<li>
-<p><strong>指数分布</strong> $L_i \sim \text{Exp}(\lambda)$（常见于传统短对话 RLHF）：
-利用顺序统计量的间距无记忆性（$L_{(k)} - L_{(k-1)} \sim \text{Exp}((B - k + 1)\lambda)$），最大值期望为调和级数：</p>
-<p>\[\mathbb{E}[L_{\max}] = \sum_{k=1}^B \frac{1}{(B-k+1)\lambda} = \frac{H_B}{\lambda} \implies \mathcal{S}_{\text{Exp}}(B) = H_B \approx \ln B + \gamma \quad (\gamma \approx 0.5772)\]</p>
-<p>\[\beta_{\text{bubble}}^{\text{Exp}}(B) = 1 - \frac{1}{H_B}\]</p>
-</li>
-<li>
-<p><strong>截断帕累托重尾分布</strong> $P(L > x) = (x_{\min}/x)^\alpha$（$\alpha \in (1, 2)$，截断于 $L_{\text{cap}}$，精准刻画长 CoT 反思轨迹）：
-均值有界为 $\mathbb{E}[L] \approx \frac{\alpha}{\alpha-1}x_{\min}$，而极值期望按幂律 $B^{1/\alpha}$ 急剧膨胀，直至撞击截断上限 $L_{\text{cap}}$：</p>
-<p>\[\mathcal{S}_{\text{Pareto}}(B) \approx \min\!\left(\frac{L_{\text{cap}}}{\mathbb{E}[L]},\; \frac{\alpha-1}{\alpha}\,\Gamma\!\left(1 - \frac{1}{\alpha}\right) B^{1/\alpha}\right), \qquad \beta_{\text{bubble}}^{\text{Pareto}} = 1 - \frac{1}{\mathcal{S}_{\text{Pareto}}(B)}\]</p>
-</li>
-</ol>
-</div>
-<p>下表展示了在不同批大小 $B$ 下，三类分布的拖尾放大因子与同步屏障气泡率对比（设 $\alpha = 1.5$，$L_{\text{cap}}/\mathbb{E}[L] = 16$）：</p>
+<h2 id="二必读论文一hybridflowverl分层混合控制流与-3d-hybridengine">二、必读论文一：HybridFlow（veRL）——分层混合控制流与 3D-HybridEngine</h2>
+<p><strong>文献出处</strong>：Guangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu（ByteDance &amp; HKU），<em>HybridFlow: A Flexible and Efficient RLHF Framework</em>，EuroSys 2025，<a href="https://arxiv.org/abs/2409.19256"><code>arXiv:2409.19256</code></a>（官方开源实现 <code>volcengine/verl</code>）。</p>
+<h3 id="21-问题诊断多模型数据流图的控制与并行双重困境">2.1 问题诊断：多模型数据流图的控制与并行双重困境</h3>
+<p>与单模型预训练不同，RLHF / GRPO 本质上是一个<strong>异构多模型数据流图（Multi-Model Dataflow Graph）</strong>，包含 Actor Rollout、Actor Train、Critic（可选）、Reference Policy 与 Reward Model（或规则验证器）。该计算图呈现两层耦合复杂度：</p>
+<ul>
+<li><strong>节点内部（Intra-Node）</strong>：每个模型节点自身是一个采用 3D 并行（TP + PP + DP）的高性能分布式程序；</li>
+<li><strong>节点之间（Inter-Node）</strong>：有向边代表跨角色、多对多的分布式张量重分布与广播通信，且不同算法拓扑迥异（PPO 含 Critic 与 GAE，ReMax 需额外一次 Greedy Rollout 作基线，GRPO 需对每个 Prompt 执行 $G$ 路采样与组内归一化）。</li>
+</ul>
+<p>既有 RLHF 框架在控制流范式上陷入非此即彼的两难：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">长度分布类型</th>
-<th style="text-align:left">$B = 16$ ($\mathcal{S}$ / 气泡率)</th>
-<th style="text-align:left">$B = 64$ ($\mathcal{S}$ / 气泡率)</th>
-<th style="text-align:left">$B = 256$ ($\mathcal{S}$ / 气泡率)</th>
-<th style="text-align:left">物理含义</th>
+<th style="text-align:left">控制流范式</th>
+<th style="text-align:left">代表系统</th>
+<th style="text-align:left">核心执行机制</th>
+<th style="text-align:left">优势</th>
+<th style="text-align:left">致命短板</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>Uniform</strong></td>
+<td style="text-align:left"><strong>纯单控制器（Single-Controller）</strong></td>
+<td style="text-align:left">早期 Ray RL 框架、ColossalChat（部分）</td>
+<td style="text-align:left">单一中心进程显式编排并向每个 GPU Worker 下发算子级控制与张量</td>
+<td style="text-align:left">集中式编程视图，数十行 Python 即可切换 PPO / GRPO / ReMax</td>
+<td style="text-align:left">中心进程必须感知底层切分，带来高昂的跨进程 RPC 派发与序列化开销</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>纯多控制器（Multi-Controller）</strong></td>
+<td style="text-align:left">DeepSpeed-Chat、Megatron-LM / NeMo-Aligner、早期 OpenRLHF</td>
+<td style="text-align:left">所有 GPU 进程以 SPMD 模式运行同一代码，各自负责本地计算与点对点跨角色通信</td>
+<td style="text-align:left">零中心控制派发税，节点内 3D 并行与 NCCL 执行效率极高</td>
+<td style="text-align:left">算法逻辑、模型实现与设备映射硬编码耦合，改算法或换放置策略需重写大量通信代码</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>分层混合控制流（HybridFlow）</strong></td>
+<td style="text-align:left"><strong>HybridFlow / veRL</strong></td>
+<td style="text-align:left"><strong>节点间 Single-Controller + 节点内 Multi-Controller</strong></td>
+<td style="text-align:left"><strong>兼得算法拓扑的极高灵活性与底层 3D 并行引擎的零开销执行</strong></td>
+<td style="text-align:left">超万卡规模下需控制中心 <code>DataProto</code> 元数据与调度序列化开销</td>
+</tr>
+</tbody>
+</table></div>
+<p>与此同时，<strong>训练引擎与推理引擎的并行布局存在结构性失配</strong>：Actor 训练为了容纳参数、梯度、激活与 AdamW 优化器状态，常采用较高张量并行度与流水线并行度 $(T_t, P_t, D_t)$；而 Rollout 自回归解码追求低延迟与大 KV 池并发，偏好无流水线气泡的布局 $(T_g, P_g = 1, D_g)$。直接分池部署或朴素同置双副本都会触发严重的算力空转或 HBM 浪费。</p>
+<h3 id="22-分层混合编程模型与解耦抽象">2.2 分层混合编程模型与解耦抽象</h3>
+<p>HybridFlow 将“算法数据流编排”与“分布式张量计算”切分到两个正交控制平面：</p>
+<pre><code class="hljs language-text">┌───────────────────────────────────────────────────────────────────────────┐
+│ 控制平面 I：Single-Controller Driver (单节点 Python 进程)                   │
+│   编写线性算法伪代码：prompts -&gt; generate() -&gt; ref_logprob() -&gt; update()     │
+└───────────────┬───────────────────────────────────────────▲───────────────┘
+                │ @register(dispatch_mode)                  │ collect_mode
+                │ 自动按 DP 切片、按 TP/PP 广播 DataProto     │ 仅从 DP 主 Rank 汇聚
+┌───────────────▼───────────────────────────────────────────┴───────────────┐
+│ 控制平面 II：Multi-Controller WorkerGroup (绑定至 ResourcePool)             │
+│                                                                           │
+│  [DP Rank 0: TP=4, PP=2]        [DP Rank 1: TP=4, PP=2]        ...        │
+│  ┌────────────────────────┐     ┌────────────────────────┐                │
+│  │ 原生 SPMD 高速执行      │     │ 原生 SPMD 高速执行      │ (零中心算子干预) │
+│  │ Megatron / FSDP / vLLM │     │ Megatron / FSDP / vLLM │                │
+│  └────────────────────────┘     └────────────────────────┘                │
+└───────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<p>三项核心抽象完成彻底解耦：</p>
+<ol>
+<li><strong><code>ResourcePool</code>（物理资源虚拟池化）</strong>：对集群物理 GPU 拓扑建模。不同模型角色可绑定至独立 <code>ResourcePool</code>（分池放置），亦可绑定至同一 <code>ResourcePool</code>（同置共卡），更改设备映射策略无需改动算法代码。</li>
+<li><strong><code>WorkerGroup</code>（节点内 Multi-Controller 容器）</strong>：每个模型角色封装为一个 <code>WorkerGroup</code>，内部以纯 SPMD 模式运行原生 <strong>Megatron-LM</strong>、<strong>PyTorch FSDP</strong>、<strong>vLLM</strong> 或 <strong>SGLang</strong>，中心控制器完全不干预算子级内部集合通信。</li>
+<li><strong><code>DataProto</code> 与 <code>@register</code> 传输协议</strong>：Driver 仅操作统一逻辑数据容器 <code>DataProto</code>（封装 <code>TensorDict</code> 与非张量元数据），彻底屏蔽底层引擎的 3D 并行切分。当 Driver 调用带有 <code>@register(dispatch_mode, collect_mode)</code> 的方法时，框架自动按目标 <code>WorkerGroup</code> 的 DP 组切片、沿 TP/PP 维复制下发；计算完毕后仅从每个 DP 组的代表 Rank 回收结果（消除 TP/PP 冗余副本回传）。</li>
+</ol>
+<p>下面为 HybridFlow（<code>veRL</code>）编排完整 GRPO / PPO 迭代循环的核心代码骨架：</p>
+<pre><code class="hljs language-python"><span class="hljs-comment"># 控制平面 I：Single-Controller Driver（集中式定义任意 RL 数据流拓扑）</span>
+<span class="hljs-comment"># 控制平面 II：WorkerGroup 内部以 Multi-Controller SPMD 模式运行 Megatron/FSDP/vLLM</span>
+
+<span class="hljs-comment"># 1. 资源池映射：修改此处即可在同置 (Colocated) 与分池 (Disaggregated) 间零代码切换</span>
+resource_pool = ResourcePool(process_on_nodes=[<span class="hljs-number">8</span>, <span class="hljs-number">8</span>, <span class="hljs-number">8</span>, <span class="hljs-number">8</span>])  <span class="hljs-comment"># 4 nodes × 8 GPUs = 32 GPUs</span>
+
+<span class="hljs-comment"># 2. 绑定底层 3D 并行计算引擎至 WorkerGroup</span>
+actor_rollout_wg = RayWorkerGroup(resource_pool, ActorRolloutWorker)  <span class="hljs-comment"># 封装 3D-HybridEngine</span>
+ref_policy_wg    = RayWorkerGroup(resource_pool, RefPolicyWorker)
+<span class="hljs-comment"># critic_wg      = RayWorkerGroup(resource_pool, CriticWorker)        # PPO 启用，GRPO 省略</span>
+
+<span class="hljs-comment"># Worker 侧通过声明式 @register 解耦数据切分与汇聚协议：</span>
+<span class="hljs-comment"># class ActorRolloutWorker(Worker):</span>
+<span class="hljs-comment">#     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO, collect_mode=Collect.DP_COMPUTE_PROTO)</span>
+<span class="hljs-comment">#     def generate_sequences(self, prompts: DataProto) -&gt; DataProto: ...</span>
+
+<span class="hljs-comment"># 3. 线性 Python 循环清晰表达完整 RL 闭环（切换 PPO / ReMax / GRPO 仅需改动此处几行）</span>
+<span class="hljs-keyword">for</span> step <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(total_steps):
+    batch: DataProto = dataloader.<span class="hljs-built_in">next</span>()
+
+    <span class="hljs-comment"># Step A: 自回归 Rollout（3D-HybridEngine 原位重切分权重至 vLLM/SGLang 推理布局）</span>
+    gen_batch = actor_rollout_wg.generate_sequences(batch)
+
+    <span class="hljs-comment"># Step B: 计算参考策略对数概率与规则验证/奖励模型打分</span>
+    ref_log_prob = ref_policy_wg.compute_ref_log_prob(gen_batch)
+    rewards      = reward_fn(gen_batch)  <span class="hljs-comment"># CPU 规则沙箱（RLVR）或 RewardModel WorkerGroup</span>
+
+    <span class="hljs-comment"># Step C: Driver 端轻量计算优势函数（GRPO 组内 Z-Score 标准化或 PPO GAE）</span>
+    batch = compute_advantage(gen_batch, ref_log_prob, rewards, algo=<span class="hljs-string">&quot;grpo&quot;</span>)
+
+    <span class="hljs-comment"># Step D: 策略更新（3D-HybridEngine 销毁临时推理缓冲与 KV，零通信切回 3D 并行训练）</span>
+    actor_metrics = actor_rollout_wg.update_actor(batch)
+</code></pre>
+<h3 id="23-3d-hybridengine-显存账本与微组重切分通信推导">2.3 3D-HybridEngine 显存账本与微组重切分通信推导</h3>
+<p>为同时根除“同步分池导致近半集群算力空转”与“朴素同置双副本侵占 KV Cache”两大弊病，HybridFlow 提出 <strong>3D-HybridEngine</strong>，在同组 GPU 上实现<strong>零冗余权重常驻与原位轻量级重切分</strong>。下面从第一性原理给出完整定量推导：</p>
+<div class="formula-card">
+<div class="box-label">公式推导 · 同步分池利用率上界、双副本冗余与 3D-HybridEngine 微组通信界</div>
+<p>设 Actor 模型参数量为 $\Psi$（BF16 权重总量为 $2\Psi$ 字节），集群共有 $N$ 张 GPU。</p>
+<ul>
+<li><strong>训练态并行布局</strong>：Megatron 3D 并行 $(T_t, P_t, D_t)$，满足 $T_t \cdot P_t \cdot D_t = N$。每卡持有的训练权重分片为 $M_{w,\text{train}} = \frac{2\Psi}{T_t P_t}$；</li>
+<li><strong>推理态并行布局</strong>：vLLM / SGLang 布局 $(T_g, P_g = 1, D_g)$，满足 $T_g \cdot D_g = N$（通常 $P_g = 1$ 消除推理流水线气泡，且 $T_g \mid T_t P_t$）。每卡在 Rollout 时需持有推理权重分片 $M_{w,\text{gen}} = \frac{2\Psi}{T_g}$。</li>
+</ul>
+<p><strong>1. 为何同步独立分池（Disaggregated Separate Pools）必然浪费近半集群？</strong></p>
+<p>将 $N$ 张卡划分为推理池 $N_{\text{gen}} = p N$ 与训练池 $N_{\text{train}} = (1 - p) N$（$0 < p < 1$）。设单步迭代所需的总等效计算工作量分别为 $W_{\text{gen}}$ 与 $W_{\text{train}}$（单位：GPU·秒），定义负载比 $\kappa = W_{\text{gen}} / W_{\text{train}}$。</p>
+<ul>
+<li><strong>理想同置耗时（全员 $N$ 卡依次执行两阶段）</strong>：$T_{\text{coloc}} = \frac{W_{\text{gen}} + W_{\text{train}}}{N}$；</li>
+<li><strong>同步分池耗时（严格 On-Policy 下两池互斥等待）</strong>：</li>
+</ul>
+<p>\[T_{\text{disagg}}(p) = \frac{W_{\text{gen}}}{p N} + \frac{W_{\text{train}}}{(1 - p) N}\]</p>
+<p>对 $p$ 求导置零，得理论最优分池配比 $p^* = \frac{\sqrt{W_{\text{gen}}}}{\sqrt{W_{\text{gen}}} + \sqrt{W_{\text{train}}}}$，代回得最小同步分池耗时 $T_{\text{disagg}}(p^*) = \frac{(\sqrt{W_{\text{gen}}} + \sqrt{W_{\text{train}}})^2}{N}$。即使配比达到理论最优，同步分池的集群有效算力利用率上限仍被锁死在：</p>
+<p>\[U^*_{\text{sync-disagg}} = \frac{T_{\text{coloc}}}{T_{\text{disagg}}(p^*)} = \frac{W_{\text{gen}} + W_{\text{train}}}{\big(\sqrt{W_{\text{gen}}} + \sqrt{W_{\text{train}}}\big)^2} = \frac{1 + \kappa}{\big(1 + \sqrt{\kappa}\big)^2}\]</p>
+<p>代入典型值：若两阶段工作量均衡（$\kappa = 1$），利用率上限仅为 <strong>$50.0\%$</strong>；即便在长 CoT 场景下 Rollout 占总工作量 80%（$\kappa = 4$），即便按 $2:1$ 最优切池，利用率上限仍只有 $\frac{5}{9} \approx \mathbf{55.6\%}$——且每步还须跨池全量广播 $2\Psi$ 权重。</p>
+<p><strong>2. 朴素同置双副本 vs 3D-HybridEngine 显存账本</strong></p>
+<ul>
+<li><strong>朴素同置双副本（Naive Colocated）</strong>：全部 $N$ 张卡常驻训练引擎分片（$2\Psi/(T_t P_t)$）与推理引擎权重（$2\Psi/T_g$）两套独立内存，单卡永久浪费冗余权重显存：</li>
+</ul>
+<p>\[\Delta M_{\text{dup/GPU}} = \frac{2\Psi}{T_g}\]</p>
+<ul>
+<li><strong>3D-HybridEngine（零冗余原位重切分）</strong>：仅常驻一份训练分片 $M_{w,\text{train}}$。训练态结束后先销毁梯度（$2\Psi/(T_t P_t)$）与激活、按需将 ZeRO-1 优化器分片（$12\Psi/(T_t P_t D_t)$）卸载至 Host CPU DRAM，随后原位拼装推理权重；Rollout 结束后立即释放临时拼装缓冲与 KV Cache，零通信开销瞬间切回训练态。<strong>相比朴素双副本，每张卡净释放的峰值 HBM 冗余权重显存为</strong>：</li>
+</ul>
+<p>\[\Delta M_{\text{saved/GPU}} = \frac{2\Psi}{T_g}\]</p>
+<p><strong>3. 微数据并行组（Micro-DP Group）与 Ring AllGather 通信量</strong></p>
+<p>将每个训练模型副本内的 $T_t \cdot P_t$ 张 GPU 按推理张量并行度 $T_g$ 划分为 $T_g$ 个互不相交的<strong>微数据并行组（Micro-DP Groups）</strong>，每组包含的 GPU 数为：</p>
+<p>\[m = \frac{T_t \cdot P_t}{T_g}\]</p>
+<p>通过对齐训练期 TP/PP 与推理期 TP 的分片映射，同一微组内 $m$ 张卡持有的互不重叠训练分片（每卡 $\frac{2\Psi}{T_t P_t} = \frac{1}{m}\cdot\frac{2\Psi}{T_g}$），其并集<strong>恰好构成推理态所需的 1 份完整 TP 权重分片（大小为 $\frac{2\Psi}{T_g}$）</strong>，无跨微组通信依赖。各微组内部并行执行一次局部 <strong>NCCL Ring AllGather</strong>，每张 GPU 仅需接收组内其余 $m - 1$ 张卡的分片：</p>
+<p>\[V_{\text{comm/GPU}} = \frac{m - 1}{m} \cdot \frac{2\Psi}{T_g} = \frac{2\Psi}{T_g}\left(1 - \frac{T_g}{T_t P_t}\right)\]</p>
+<p><strong>4. 三重硬件带宽边界（NVLink vs InfiniBand vs PCIe Offload）</strong></p>
+<p>设微组局部有效单向互联带宽为 $B_{\text{net}}$，权重重切分通信耗时下界为 $T_{\text{reshard}} \ge \frac{V_{\text{comm/GPU}}}{B_{\text{net}}}$。以 70B 模型（$2\Psi = 140\text{ GB}$）在 64×H100 上配置 $(T_t=8, P_t=4, D_t=2) \leftrightarrow (T_g=4, P_g=1, D_g=16)$ 为例，得 $m = 8$、$V_{\text{comm/GPU}} = \frac{7}{8} \times 35\text{ GB} = 30.625\text{ GB}$：</p>
+<ul>
+<li><strong>机内 NVLink 域对齐（$m \le 8$，$B_{\text{NVLink}} \approx 450\text{ GB/s}$）</strong>：$T_{\text{NVLink}} \approx \frac{30.625}{450} \approx \mathbf{0.068\text{ s}}$（68 毫秒）；</li>
+<li><strong>跨机未对齐（受限于 InfiniBand $B_{\text{IB}} \approx 50\text{ GB/s}$）</strong>：$T_{\text{IB}} \approx \frac{30.625}{50} \approx \mathbf{0.613\text{ s}}$（慢 $9\times$）；</li>
+<li><strong>隐藏瓶颈——PCIe Gen5 优化器卸载</strong>：单卡 ZeRO-1 优化器分片为 $\frac{12 \times 70\text{ GB}}{64} = 13.125\text{ GB}$；在 PCIe Gen5 $\times 16$（峰值 $64\text{ GB/s}$，实测有效约 $50\text{ GB/s}$）上卸载/回载单程耗时约 $\mathbf{0.263\text{ s}}$，反而比机内 NVLink 权重重切分慢近 $4\times$，必须与通信流水重叠或在显存允许时减少卸载。</li>
+</ul>
+</div>
+<h3 id="24-交互实验rl-rollout-并发波动下的最优推理并行拓扑相变">2.4 交互实验：RL Rollout 并发波动下的最优推理并行拓扑相变</h3>
+<p>3D-HybridEngine 将训练切分 $(T_t, P_t, D_t)$ 与推理切分 $(T_g, D_g)$ 彻底解耦，使推理侧可以独立选取最优并行度。但 RL Rollout 具备独特的<strong>动态并发坍缩特征</strong>：批次刚开始时并发请求数高达 $B_p \cdot G$（如 $64\text{–}128$），系统处于高吞吐区间；而进入长 CoT 拖尾后半程，大部分短序列结束，活跃并发骤降至个位数而单序列上下文拉长至 $32\text{K–}64\text{K}$，系统瞬间转为低并发延迟敏感区间（衔接 <a href="../lec02-parallelism/">Lecture 02</a>）。</p>
+<div class="intuition-box">
+<div class="box-label">交互实验 · 观察单节点 8×H100 在 Rollout 初期（高并发）与拖尾期（低并发长 CoT）的并行相变</div>
+<p>拖动下方两个滑块模拟同一 RL Rollout 批次内的两个典型时刻：</p>
+<ol>
+<li><strong>Rollout 初期满批态</strong>：将<strong>并发请求数</strong>调至 <code>64–128</code>、<strong>上下文长度</strong>设为 <code>4 K–16 K</code>，观察系统为何推荐 <code>DP=4 × TP=2</code>（缩小 $T_g$ 以减少层间 AllReduce 并放大 $D_g$ 吞吐）；</li>
+<li><strong>长 CoT 拖尾末期</strong>：将<strong>并发请求数</strong>拉低至 <code>2–6</code>、同时将<strong>上下文长度</strong>推高至 <code>32 K–64 K</code>，观察最优策略如何骤变至 <code>TP=8</code> 或 <code>Ulysses SP + TP=8</code>——这也从侧面揭示了固定静态 $T_g$ 在重尾 Rollout 后半程必然遭受的算力效率折损。</li>
+</ol>
+</div>
+<div class="interactive-widget" data-widget="cs349d-parallel-tradeoff"></div>
+<h3 id="25-实证表现与-3d-hybridengine-生产级三大隐蔽陷阱">2.5 实证表现与 3D-HybridEngine 生产级三大隐蔽陷阱</h3>
+<p>在 7B、13B、34B、70B 模型规模以及 PPO、ReMax、Safe-RLHF 等算法评测中，HybridFlow 相对 DeepSpeed-Chat、Megatron-LM / NeMo-Aligner 与 OpenRLHF 取得 <strong>1.53× 至 20.57× 的端到端训练吞吐提升</strong>，70B 模型单步权重重切分耗时稳定在百毫秒至亚秒级（仅占 Rollout 总时间的 $<1\%\text{–}2\%$）。其开源版本 <strong><code>veRL</code></strong> 已成为复现 DeepSeek-R1 等长推理模型后训练的事实标准框架之一。</p>
+<p>在百卡至千卡生产集群落地 3D-HybridEngine 时，必须规避以下三类隐蔽工程陷阱：</p>
+<div class="callout">
+<p><strong>生产避坑指南 · 3D-HybridEngine 的三大隐蔽陷阱</strong></p>
+<ol>
+<li><strong>拓扑亲和性失配陷阱（$m > \text{NVLink Domain}$）</strong>：若训练态采用过高的跨节点流水线并行 $P_t$ 而推理态 $T_g$ 偏小，导致微组规模 $m = (T_t P_t)/T_g > 8$（超过单台 8 卡 H100 NVLink 域），Ring AllGather 会被迫跨越慢速 IB/RoCE 网络，切换延迟瞬间恶化 $9\times$。工程上应通过物理 Rank 重排使微组严格对齐单机 NVLink 边界，或适度提高 $T_g$ 将 $m$ 压在 8 以内。</li>
+<li><strong>FP8 Rollout 与 BF16 Train 的精度漂移及重切分顺序</strong>：为压榨 Rollout 吞吐，工程实践常在推理态采用 FP8 权重而训练态保留 BF16 主权重。一方面，跨上万步自回归解码时，FP8 与 BF16 在 Softmax 尾部的微小 logits 差异会逐 Token 放大，导致重要性采样比 $\rho_{i,t} = \pi_{\theta_{\text{BF16}}} / \pi_{\theta_{\text{FP8}}}$ 剧烈抖动甚至触发 PPO-Clip 大面积截断或梯度爆炸，生产系统需以训练精度重算 <code>old_log_prob</code> 并监控对数概率 KL 漂移；另一方面，在 3D-HybridEngine 切换时，“先在训练分片本地量化为 FP8 再 AllGather”可将通信量减半，但要求量化缩放因子粒度（Per-Block / Per-Channel Scale）不跨越训练 TP 切分维度，否则必须先 BF16 AllGather 再本地量化。</li>
+<li><strong>显存分配器碎片踩踏（PyTorch CachingAllocator vs PagedAttention KV Pool）</strong>：vLLM / SGLang 启动时会按剩余可用 HBM 预锁静态 PagedAttention KV Pool（见 <a href="../lec03-serving-engines/">Lecture 03</a>）。若训练态与推理态交替期间仅调用常规 <code>torch.cuda.empty_cache()</code> 而未借助底层虚拟内存管理（如 CUDA VMM / <code>CuMemAllocator</code> 与推理引擎 Sleep Mode），碎裂的显存块会导致 AllGather 临时缓冲与 KV Pool 相互踩踏触发 OOM。</li>
+</ol>
+</div>
+<hr>
+<h2 id="三必读论文二rlhfuse顺序统计量拖尾模型与两级阶段融合">三、必读论文二：RLHFuse——顺序统计量拖尾模型与两级阶段融合</h2>
+<p><strong>文献出处</strong>：Yinmin Zhong, Zili Zhang, Bingyang Wu, Shengyu Liu, Yukun Chen, Xin Jin 等（Peking University &amp; ByteDance），<em>Optimizing RLHF Training for Large Language Models with Stage Fusion</em>，2024 年 9 月，<a href="https://arxiv.org/abs/2409.13221"><code>arXiv:2409.13221</code></a>。</p>
+<h3 id="31-问题诊断块同步串行执行下的两大结构性气泡">3.1 问题诊断：块同步串行执行下的两大结构性气泡</h3>
+<p>即便通过 HybridFlow 消除了双引擎显存冗余并换上高速推理后端，传统 RLHF 框架依然采用粗粒度的<strong>块同步串行阶段模型（Bulk-Synchronous Stage-by-Stage Execution）</strong>：</p>
+<p>\[\text{Generation (Rollout)} \;\longrightarrow\; \text{Inference (Ref / RM / Actor-init)} \;\longrightarrow\; \text{Actor Training} \;\longrightarrow\; \text{Critic Training}\]</p>
+<p>RLHFuse 对大规模 RLHF 集群的细粒度画像揭示了两大导致 GPU 利用率长期低迷的结构性气泡：</p>
+<ol>
+<li><strong>跨阶段长尾拖尾气泡（Inter-Stage Rollout Straggler Bubble）</strong>：Rollout 批次内序列生成长度呈强烈重尾偏斜。绝大多数样本在短长度输出 <code>&lt;EOS&gt;</code> 结束，而极少数复杂样本解码至数倍乃至十几倍于均值。在全局同步屏障下，<strong>高达 90% 的批槽位与 DP 实例被迫空等最后几条拖尾序列</strong>，无法提前启动后续 Reference / Reward 推理。</li>
+<li><strong>阶段内双倍流水线气泡（Intra-Stage Pipeline Bubbles）</strong>：在经典 PPO 中，Actor 与 Critic 两个庞大模型各自以流水线并行（PP，如 1F1B 调度）串行训练，每步必须先后完整支付两轮流水线预热（Warm-up）与排空（Cool-down）气泡。</li>
+</ol>
+<h3 id="32-数学推导rollout-长尾拖尾气泡的顺序统计量模型">3.2 数学推导：Rollout 长尾拖尾气泡的顺序统计量模型</h3>
+<p>设一个同步 Rollout 批次包含 $B = B_p \cdot G$ 条独立同分布的生成序列，长度分别为 $L_1, L_2, \dots, L_B \stackrel{\text{i.i.d.}}{\sim} F$，截断上限为 $L_{\text{cap}}$。下面从顺序统计量第一性原理推导三种分布族下的拖尾放大因子与气泡率：</p>
+<div class="formula-card">
+<div class="box-label">公式推导 · 均匀、指数与截断帕累托分布下的 $\mathcal{S}(B)$ 与气泡率 $\beta_{\text{bubble}}$</div>
+<p>记批内平均长度为 $\bar{L} = \frac{1}{B}\sum_{i=1}^B L_i$，最长序列为 $L_{\max} = \max_{1 \le i \le B} L_i$。在同步屏障下，全批槽位-步总容量为 $B \cdot L_{\max}$，有效生成总 Token 数为 $B \cdot \bar{L}$（忽略尾部批变小带来的单步时延变化，给出气泡率乐观下界）。定义<strong>拖尾放大因子 $\mathcal{S}(B)$</strong> 与<strong>期望拖尾气泡率 $\beta_{\text{bubble}}(B)$</strong>：</p>
+<p>\[\mathcal{S}(B) = \frac{\mathbb{E}[L_{\max}]}{\mathbb{E}[L]}, \qquad \beta_{\text{bubble}}(B) = 1 - \frac{\mathbb{E}[L]}{\mathbb{E}[L_{\max}]} = 1 - \frac{1}{\mathcal{S}(B)}\]</p>
+<p><strong>1. 均匀分布 $L_i \sim \text{Uniform}(0, L_{\text{cap}})$（薄尾有界基准）</strong></p>
+<p>最大值累积分布函数为 $F_{\max}(x) = \mathbb{P}(\max_i L_i \le x) = \left(\frac{x}{L_{\text{cap}}}\right)^B$，密度函数为 $f_{\max}(x) = \frac{B \, x^{B-1}}{L_{\text{cap}}^B}$。直接积分求期望：</p>
+<p>\[\mathbb{E}[L_{\max}] = \int_0^{L_{\text{cap}}} x \cdot \frac{B \, x^{B-1}}{L_{\text{cap}}^B} \, dx = \frac{B}{L_{\text{cap}}^B} \left[\frac{x^{B+1}}{B+1}\right]_0^{L_{\text{cap}}} = \frac{B}{B + 1} L_{\text{cap}}\]</p>
+<p>结合 $\mathbb{E}[L] = \frac{1}{2} L_{\text{cap}}$：</p>
+<p>\[\mathcal{S}_{\text{Unif}}(B) = \frac{2B}{B + 1} \xrightarrow{B \to \infty} 2, \qquad \beta_{\text{bubble}}^{\text{Unif}}(B) = 1 - \frac{B + 1}{2B} < 50\%\]</p>
+<p><strong>2. 指数分布 $L_i \sim \text{Exp}(\lambda)$（传统短对话 RLHF）</strong></p>
+<p>将样本从小到大排序为顺序统计量 $0 = L_{(0)} \le L_{(1)} \le \dots \le L_{(B)}$，定义相邻间距 $D_k = L_{(k)} - L_{(k-1)}$。当第 $k-1$ 条序列结束后，剩余 $B - k + 1$ 条活跃序列由指数分布无记忆性，各自剩余长度仍独立服从 $\text{Exp}(\lambda)$；它们中最早结束者的等待时间 $D_k$ 为 $B - k + 1$ 个独立 $\text{Exp}(\lambda)$ 之最小值，故 $D_k \sim \text{Exp}\big((B - k + 1)\lambda\big)$，期望 $\mathbb{E}[D_k] = \frac{1}{(B - k + 1)\lambda}$。逐项求和即得调和级数 $H_B$：</p>
+<p>\[\mathbb{E}[L_{\max}] = \sum_{k=1}^{B} \mathbb{E}[D_k] = \frac{1}{\lambda} \sum_{k=1}^{B} \frac{1}{B - k + 1} = \frac{H_B}{\lambda} \approx \frac{\ln B + \gamma}{\lambda} \quad (\gamma \approx 0.5772)\]</p>
+<p>由于 $\mathbb{E}[L] = 1/\lambda$，立即得到对数增长规律：</p>
+<p>\[\mathcal{S}_{\text{Exp}}(B) = H_B \approx \ln B + 0.5772, \qquad \beta_{\text{bubble}}^{\text{Exp}}(B) = 1 - \frac{1}{H_B}\]</p>
+<p><strong>3. 截断帕累托重尾分布 $P(L > x) = (x_{\min}/x)^\alpha$（$\alpha \in (1, 2)$，截断于 $L_{\text{cap}}$；刻画长 CoT 反思）</strong></p>
+<p>未截断均值有限：$\mathbb{E}[L] = x_{\min} + \int_{x_{\min}}^\infty (x_{\min}/x)^\alpha dx = \frac{\alpha}{\alpha - 1} x_{\min}$。对于最大值期望，利用非负随机变量尾积分公式 $\mathbb{E}[L_{\max}] = \int_0^\infty \big(1 - F(x)^B\big)\,dx$：大 $B$ 时主贡献位于 $x \gg x_{\min}$，代入 $F(x)^B = \big(1 - (x_{\min}/x)^\alpha\big)^B \approx \exp\!\big(-B (x_{\min}/x)^\alpha\big)$，作变量替换 $t = B (x_{\min}/x)^\alpha$（即 $x = x_{\min} B^{1/\alpha} t^{-1/\alpha}$，$|dx| = \frac{1}{\alpha} x_{\min} B^{1/\alpha} t^{-1/\alpha - 1} dt$），再分部积分：</p>
+<p>\[\mathbb{E}[L_{\max}] \approx x_{\min} B^{1/\alpha} \int_0^\infty \big(1 - e^{-t}\big) \frac{1}{\alpha} t^{-1/\alpha - 1}\,dt = x_{\min} B^{1/\alpha} \int_0^\infty t^{-1/\alpha} e^{-t}\,dt = \Gamma\!\left(1 - \frac{1}{\alpha}\right) x_{\min} B^{1/\alpha}\]</p>
+<p>可见最大值按幂律 $B^{1/\alpha}$ 急剧膨胀直至撞击截断上限 $L_{\text{cap}}$：</p>
+<p>\[\mathcal{S}_{\text{Pareto}}(B) \approx \min\!\left(\frac{L_{\text{cap}}}{\mathbb{E}[L]},\;\; \frac{\alpha - 1}{\alpha}\,\Gamma\!\left(1 - \frac{1}{\alpha}\right) B^{1/\alpha}\right), \qquad \beta_{\text{bubble}}^{\text{Pareto}}(B) = 1 - \frac{1}{\mathcal{S}_{\text{Pareto}}(B)}\]</p>
+</div>
+<p>下表定量对比三种分布在批大小 $B = 16, 64, 256$ 下的拖尾放大倍数与气泡率（取 $\alpha = 1.5$，$\Gamma(1/3) \approx 2.679$，截断比 $L_{\text{cap}}/\mathbb{E}[L] = 16$）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">输出长度分布族</th>
+<th style="text-align:left">$B = 16$ ($\mathcal{S}$ / 气泡率)</th>
+<th style="text-align:left">$B = 64$ ($\mathcal{S}$ / 气泡率)</th>
+<th style="text-align:left">$B = 256$ ($\mathcal{S}$ / 气泡率)</th>
+<th style="text-align:left">系统瓶颈诊断</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Uniform（均匀薄尾）</strong></td>
 <td style="text-align:left">$1.88\times$ / <strong>46.9%</strong></td>
 <td style="text-align:left">$1.97\times$ / <strong>49.2%</strong></td>
 <td style="text-align:left">$1.99\times$ / <strong>49.8%</strong></td>
 <td style="text-align:left">有界薄尾，气泡率收敛不超过 50%</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>Exponential</strong></td>
+<td style="text-align:left"><strong>Exponential（指数中尾）</strong></td>
 <td style="text-align:left">$3.38\times$ / <strong>70.4%</strong></td>
 <td style="text-align:left">$4.74\times$ / <strong>78.9%</strong></td>
 <td style="text-align:left">$6.12\times$ / <strong>83.7%</strong></td>
-<td style="text-align:left">对数增长，百级并发即浪费约 80%</td>
+<td style="text-align:left">对数增长，百级并发即浪费约 80% 算力</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>Truncated Pareto</strong> ($\alpha=1.5$)</td>
+<td style="text-align:left"><strong>Truncated Pareto（重尾 CoT，$\alpha = 1.5$）</strong></td>
 <td style="text-align:left">$5.67\times$ / <strong>82.4%</strong></td>
 <td style="text-align:left">$14.3\times$ / <strong>93.0%</strong></td>
 <td style="text-align:left">触顶 $16.0\times$ / <strong>93.75%</strong></td>
-<td style="text-align:left">极易触发 $L_{\text{cap}}$ 触顶，<strong>超九成集群时间在空等拖尾</strong></td>
+<td style="text-align:left">幂律暴涨迅速触顶 $L_{\text{cap}}$，<strong>超九成集群时间空等拖尾</strong></td>
 </tr>
 </tbody>
 </table></div>
-<hr>
-<h2 id="step-3-hybridflow-verl混合控制流与-3d-hybridengine-显存通信数学"><span class="step-badge">Step 3</span> HybridFlow (veRL)：混合控制流与 3D-HybridEngine 显存/通信数学</h2>
-<p><strong>核心文献</strong>：<em>HybridFlow: A Flexible and Efficient RLHF Framework</em>（EuroSys 2025，<code>arXiv:2409.19256</code>）</p>
-<h3 id="31-分层混合控制流与-dataproto-调度流">3.1 分层混合控制流与 <code>DataProto</code> 调度流</h3>
-<p>HybridFlow 的第一层架构洞见在于：<strong>将“算法数据流编排”与“分布式张量计算”放到两个正交的控制平面</strong>。</p>
-<pre><code class="hljs">┌─────────────────────────────────────────────────────────────────────────┐
-│ 控制平面 I：Single-Controller Driver (单节点 Python 进程)                  │
-│   编写线性算法伪代码：prompts -&gt; generate() -&gt; ref_logprob() -&gt; update()    │
-└───────────────┬─────────────────────────────────────────▲───────────────┘
-                │ @register(dispatch_mode)                │ collect_mode
-                │ 自动按 DP 切片、按 TP/PP 广播 DataProto   │ 仅从 DP 主 Rank 汇聚
-┌───────────────▼─────────────────────────────────────────┴───────────────┐
-│ 控制平面 II：Multi-Controller WorkerGroup (绑定至 ResourcePool)           │
-│                                                                         │
-│  [DP Rank 0: TP=4, PP=2]      [DP Rank 1: TP=4, PP=2]      ...          │
-│  ┌──────────────────────┐     ┌──────────────────────┐                  │
-│  │ 原生 SPMD 高速执行    │     │ 原生 SPMD 高速执行    │  (无中心控制干预) │
-│  │ Megatron / FSDP/vLLM │     │ Megatron / FSDP/vLLM │                  │
-│  └──────────────────────┘     └──────────────────────┘                  │
-└─────────────────────────────────────────────────────────────────────────┘
+<h3 id="33-机制一跨阶段样本级融合inter-stage-fusion与-kv-迁移收益界">3.3 机制一：跨阶段样本级融合（Inter-Stage Fusion）与 KV 迁移收益界</h3>
+<p>RLHFuse 打破“整阶段为调度原子”的粗粒度抽象，将 <strong>Generation 阶段</strong> 与 <strong>Inference 阶段</strong>（Reference 对数概率、Reward Model 打分、Actor 初始对数概率）拆解为<strong>样本级子任务（Sample-Level Subtasks）</strong>，以三步协同击穿拖尾气泡：</p>
+<ol>
+<li><strong>长尾监测与动态迁移整合（Tail Consolidation &amp; Migration）</strong>：调度器持续监测每个 Rollout DP 实例上的活跃序列数与 KV 显存占用。当大部分短样本生成完毕、多个 DP 实例有效批大小跌破阈值时，调度器<strong>将残余少量长尾活跃序列及其 KV Cache 动态迁移整合到少数几个保留的 DP 实例上集中继续解码</strong>。</li>
+<li><strong>空闲 GPU 提前接管 Reference / Reward 推理</strong>：被腾空释放的 DP 实例无需等待长尾结束，立刻加载或切换至 Reference / Reward 权重，对<strong>已经生成完毕的样本</strong>提前执行前向推理，将原本纯空等的长尾窗口转化为有效计算。</li>
+<li><strong>长度排序微批流水线（Length-Sorted Micro-Batch Pipelining）</strong>：已完工样本进入 Inference 阶段时，若随机组批，短样本与长样本混排会造成大量零填充（Padding）浪费与 PP 阶段负载失衡；RLHFuse 按样本真实长度排序后组成等长微批，压平各微批执行耗时并大幅削减填充开销。</li>
+</ol>
+<div class="formula-card">
+<div class="box-label">公式推导 · 跨阶段重叠收益界与长尾序列 KV 迁移 vs 重算盈亏点</div>
+<p><strong>1. 跨阶段融合联合耗时界</strong></p>
+<p>设原 Rollout 墙钟耗时为 $T_{\text{gen}}$（其中折算全集群满载的有效生成计算时间为 $T_{\text{gen}}^{\text{eff}} = (1 - \beta_{\text{bubble}}) T_{\text{gen}}$，拖尾空闲总容量为 $T_{\text{idle}} = \beta_{\text{bubble}} T_{\text{gen}}$），后续 Reference / Reward 前向推理满载总耗时为 $T_{\text{inf}}$。</p>
+<ul>
+<li><strong>传统块同步总耗时</strong>：$T_{\text{sync}} = T_{\text{gen}} + T_{\text{inf}}$；</li>
+<li><strong>RLHFuse 跨阶段融合总耗时</strong>：空闲窗口最多可吸收 $\min(T_{\text{inf}},\, T_{\text{idle}})$ 的推理工作量（外加最后一批拖尾样本自身完工后的微小收尾推理 $\delta_{\text{tail}}$）：</li>
+</ul>
+<p>\[T_{\text{fused}} \approx \max\!\big(T_{\text{gen}},\;\; T_{\text{gen}}^{\text{eff}} + T_{\text{inf}}\big) + \delta_{\text{tail}}\]</p>
+<p>当 $T_{\text{inf}} \le T_{\text{idle}}$ 时，绝大多数 Reference / Reward 推理被完全藏进长尾空窗，联合阶段耗时逼近 $T_{\text{gen}}$ 本身。</p>
+<p><strong>2. 迁移 KV Cache vs 丢弃重算的决策阈值</strong></p>
+<p>将一条当前已生成 $L_{\text{cur}}$ Token 的长尾序列从源 DP 实例迁移至目标 DP 实例（单 Token 全模型 KV 字节数为 $c_{\text{kv}}$，源/目标副本跨卡聚合有效带宽为 $B_{\text{net}}$，网络协议启动延迟为 $\alpha_{\text{net}}$）：</p>
+<ul>
+<li><strong>迁移 KV Cache 耗时</strong>：$t_{\text{migrate}}(L_{\text{cur}}) = \alpha_{\text{net}} + \frac{c_{\text{kv}} \, L_{\text{cur}}}{B_{\text{net}}}$；</li>
+<li><strong>仅传 Token ID 并在目标节点重算 Prefill 耗时</strong>：$t_{\text{recomp}}(L_{\text{cur}}) \approx \frac{2\Psi L_{\text{cur}} + 4 n_L d \, L_{\text{cur}}^2}{F_{\text{eff}}}$。</li>
+</ul>
+<p>比较两者随 $L_{\text{cur}}$ 增长的斜率（以 70B GQA 模型、$T_g = 4$ 跨 4×H100 为例：$c_{\text{kv}} = 320\text{ KiB/tok}$，$B_{\text{net}} = 4 \times 50 = 200\text{ GB/s}$ 聚合 IB 带宽，$F_{\text{eff}} = 4 \times 500 = 2{,}000\text{ TFLOPS}$）：</p>
+<ul>
+<li>迁移斜率：$\frac{320\text{ KiB}}{200\text{ GB/s}} \approx \mathbf{1.64\ \mu\text{s/token}}$（$L_{\text{cur}} = 8{,}192$ 时仅耗时 <strong>13.4 ms</strong>）；</li>
+<li>重算斜率：$\frac{140\text{ GFLOP}}{2{,}000\text{ TFLOPS}} = \mathbf{70\ \mu\text{s/token}}$（叠加二次注意力项，$L_{\text{cur}} = 8{,}192$ 时耗时约 <strong>660 ms</strong>，慢约 <strong>$50\times$</strong>）。</li>
+</ul>
+<p><strong>决策双准则</strong>：（1）只要序列长度超过百级 Token（摊薄 $\alpha_{\text{net}}$），<strong>点对点迁移 KV 绝对优于重算</strong>；（2）只要预期剩余解码耗时 $t_{\text{rem}} \gg t_{\text{migrate}}$（几十毫秒以上），将长尾迁移集中并提前释放整组 DP 卡就稳赚不赔。</p>
+</div>
+<h3 id="34-交互实验70b-长尾序列-kv-迁移延迟与互联带宽边界测算">3.4 交互实验：70B 长尾序列 KV 迁移延迟与互联带宽边界测算</h3>
+<p>无论是 RLHFuse 跨阶段融合中<strong>迁移长尾活跃序列的 KV Cache</strong>，还是后 DeepSeek-R1 时代在 Rollout 引擎内部引入 PD 分离（见 <a href="../lec06-disaggregation/">Lecture 06</a>），核心传输代价均由 <strong>70B GQA KV 体积（$320\text{ KiB/token}$）</strong> 与 <strong>集群互联带宽（跨机 IB $50\text{ GB/s}$ vs 机内 NVLink $450\text{ GB/s}$）</strong> 决定。</p>
+<div class="intuition-box">
+<div class="box-label">交互实验 · 测算 70B 长尾上下文迁移耗时与跨节点带宽敏感度</div>
+<p>将下方测算器中的<strong>平均 Prompt 长度 $L_{\text{in}}$</strong> 视为待迁移的长尾序列当前已生成长度 $L_{\text{cur}}$，<strong>Output 长度 $L_{\text{out}}$</strong> 视为剩余待生成的 CoT 长度：</p>
+<ol>
+<li>将 $L_{\text{in}}$ 从 <code>4096</code> 拉至 <code>16384</code>（70B GQA 对应 $1.25\text{ GiB} \to 5\text{ GiB}$ KV），并将<strong>互联带宽</strong>先设为 <code>50 GB/s</code>（单卡 IB），观察单卡传输延迟如何从 ~25 ms 跳升至 ~100 ms 并触发“跨节点传输重，需逐层流水线掩盖”告警；</li>
+<li>将互联带宽拉升至 <code>200 GB/s</code>（$T_g = 4$ 聚合 IB）或 <code>450 GB/s</code>（机内 NVLink），观察迁移耗时瞬间压至 <code>11–25 ms</code> 区间，直观验证为何 RLHFuse 在高速互联域内可以近乎无痛地迁移 8K–16K 长尾序列。</li>
+</ol>
+</div>
+<div class="interactive-widget" data-widget="cs349d-pd-goodput"></div>
+<h3 id="35-机制二阶段内微批级融合intra-stage-fusion与-1f1b-填泡数学">3.5 机制二：阶段内微批级融合（Intra-Stage Fusion）与 1F1B 填泡数学</h3>
+<p>针对 PPO 训练阶段 Actor 与 Critic 串行隔离导致的双倍流水线气泡，RLHFuse 将两个模型的训练阶段拆解为<strong>微批级子任务（Micro-Batch Subtasks）</strong>，构建<strong>融合流水线调度（Fused Pipeline Schedule）</strong>：当 Actor 流水线进入 Cool-down 排空期、前端 PP Stage 陆续空闲时，立即将 Critic 的 Warm-up 微批交错注入这些空闲 Stage。</p>
+<pre><code class="hljs language-text">[传统分离 1F1B（双倍流水线气泡，假设 p=4 级流水）]
+Stage 0: [A-F0][A-F1][A-F2][A-F3][A-B0][A-B1][A-B2][A-B3] | [C-F0][C-F1][C-F2][C-F3][C-B0][C-B1][C-B2][C-B3]
+Stage 3: ────(Actor Warmup 3F)────[A-F0][A-B0]...[A-B3]   | ────(Critic Warmup 3F)────[C-F0][C-B0]...[C-B3]
+         ▲ 气泡 1: (p-1)(t_F+t_B)                         | ▲ 气泡 2: 再支付一次 (p-1)(t_F+t_B)!
+
+[RLHFuse 阶段内融合 1F1B（Critic Warm-up 精准填入 Actor Cool-down 空槽）]
+Stage 0: [A-F0][A-F1][A-F2][A-F3][A-B0][A-B1][A-B2][A-B3][C-F0][C-F1][C-F2][C-F3][C-B0][C-B1][C-B2][C-B3]
+Stage 3: ────(仅一次 Warmup)────[A-F0][A-B0]...[A-B3][C-F0][C-B0]...[C-B3]
+         ▲ Actor 排空与 Critic 预热无缝咬合，两份流水线气泡压缩为一份!
 </code></pre>
+<div class="formula-card">
+<div class="box-label">公式推导 · 阶段内融合对 1F1B 流水线气泡的定量压缩</div>
+<p>设流水线并行度为 $p$，Actor 与 Critic 规模对称（单微批前向耗时 $t_F$、反向耗时 $t_B$，令 $t_{\text{mb}} = t_F + t_B$），两者分别划分为 $M_A$ 与 $M_C$ 个微批。</p>
 <ol>
-<li><strong>驱动层无感知切分</strong>：Driver 仅操作逻辑张量容器 <code>DataProto</code>（包含 <code>TensorDict</code> 与非张量元数据），完全不知道底层 Actor 是运行在 FSDP、Megatron-LM 还是 vLLM 之上。</li>
-<li><strong>协议解耦（<code>@register</code>）</strong>：如果用户将 PPO 改为 GRPO，或将 Actor 与 Critic 从“分池部署”改为“同置共卡”，只需修改 <code>ResourcePool</code> 映射配置和驱动端几行 Python 脚本，底层 <code>WorkerGroup</code> 的 SPMD 高效内核无需任何重写。</li>
+<li><strong>传统分离串行 1F1B</strong>：
+单模型稳态 1F1B 的有效计算时间为 $M t_{\text{mb}}$，首尾 Warm-up/Cool-down 暴露的总气泡时间为 $(p - 1) t_{\text{mb}}$。两模型串行执行时：</li>
 </ol>
-<h3 id="32-3d-hybridengine-显存账本与重切分通信公式">3.2 3D-HybridEngine 显存账本与重切分通信公式</h3>
-<p>为了同时消除“分池部署导致的一半 GPU 闲置”和“朴素同置双副本导致的 HBM 浪费”，HybridFlow 构建了 <strong>3D-HybridEngine</strong>。下面从第一性原理推导其显存节省、Micro-DP 分组逻辑以及不同硬件互联（NVLink vs 跨机 IB vs PCIe）下的同步延迟边界：</p>
-<div class="formula-card"><div class="box-label">核心推导 · 3D-HybridEngine 显存账本与微组重切分通信瓶颈</div>
-<p>设 Actor 模型参数量为 $\Psi$（BF16 权重总量为 $2\Psi$ 字节），集群共有 $N$ 张 GPU。</p>
-<ul>
-<li><strong>训练态并行配置</strong>：Megatron 3D 并行 $(T_t, P_t, D_t)$，满足 $T_t \cdot P_t \cdot D_t = N$。每张 GPU 持有的训练权重分片大小为 $M_{w,\text{train}} = \frac{2\Psi}{T_t P_t}$。</li>
-<li><strong>推理态并行配置</strong>：vLLM / SGLang 布局 $(T_g, P_g=1, D_g)$，满足 $T_g \cdot D_g = N$（一般 $P_g = 1$ 消除推理流水线气泡，且 $T_g$ 整除 $T_t P_t$）。每张 GPU 在 Rollout 期间需要的推理权重分片大小为 $M_{w,\text{gen}} = \frac{2\Psi}{T_g}$。</li>
-</ul>
-<p><strong>1. 跨方案单卡权重冗余与利用率对比</strong>：</p>
-<ul>
-<li>
-<p><strong>独立分池（Disaggregated Separate Pools）</strong>：$N_{\text{train}}$ 卡跑训练，$N_{\text{gen}}$ 卡跑推理。同步 On-Policy 下算力互斥等待，集群理论平均算力利用率受限于 $\frac{\max(T_{\text{train}}, T_{\text{gen}})}{T_{\text{train}} + T_{\text{gen}}} \approx 50\%$，且每次更新必须跨两套卡组广播全量 $2\Psi$ 权重。</p>
-</li>
-<li>
-<p><strong>朴素同置双副本（Naive Colocated）</strong>：全部 $N$ 张卡常驻训练引擎与推理引擎两份独立权重，每卡额外浪费永久显存：</p>
-<p>\[\Delta M_{\text{dup/GPU}} = \frac{2\Psi}{T_g}\]</p>
-</li>
-<li>
-<p><strong>3D-HybridEngine（零冗余原位重切分）</strong>：仅常驻训练分片 $M_{w,\text{train}}$。在 Rollout 前，系统先清空训练梯度（$2\Psi/(T_t P_t)$）、前向激活，并按需将优化器状态卸载至 Host CPU 内存（仅留微组重切分临时缓冲），随后拼装推理权重。<strong>相比朴素双副本，每张卡净释放给 KV Cache 的显存为</strong>：</p>
-<p>\[\Delta M_{\text{saved/GPU}} = \frac{2\Psi}{T_g}\]</p>
-</li>
-</ul>
-<p><strong>2. 微数据并行组（Micro-DP Group）与 AllGather 通信量</strong>：
-将每个训练模型的 $T_t P_t$ 张卡按推理张量并行度 $T_g$ 等分为 $T_g$ 个<strong>微数据并行组（Micro-DP Groups）</strong>，每组包含 GPU 数为：</p>
-<p>\[m = \frac{T_t \cdot P_t}{T_g}\]</p>
-<p>由于这 $m$ 张卡在训练期持有互不重叠的 PP/TP 层或列/行分片，它们的并集刚好等于推理所需的 1 份 TP 分片（大小为 $2\Psi/T_g$）。因此只需在每个大小为 $m$ 的微组内执行一次局部 <strong>NCCL Ring AllGather</strong>，每张 GPU 接收其余 $m - 1$ 个分片的字节数为：</p>
-<p>\[V_{\text{comm/GPU}} = \frac{m - 1}{m} \cdot \frac{2\Psi}{T_g} = \frac{2\Psi}{T_g}\left(1 - \frac{T_g}{T_t P_t}\right)\]</p>
-<p><strong>3. 硬件带宽边界：NVLink 机内 vs InfiniBand 跨机 vs PCIe 优化器卸载</strong>：
-设微组局部有效带宽为 $B_{\text{net}}$，单向 AllGather 通信时间下界为 $T_{\text{reshard}} \ge \frac{V_{\text{comm/GPU}}}{B_{\text{net}}}$：</p>
-<ul>
-<li>若 $m \le 8$（例如 $T_t P_t = 32, T_g = 4 \implies m = 8$）且通过合理的物理 Rank 重排使微组<strong>全部落入单台 8 卡 NVLink 节点内</strong>，利用 $B_{\text{NVLink}} \approx 450\text{ GB/s}$ 单向有效带宽，70B 模型（$V_{\text{comm}} = 30.625\text{ GB}$）仅需 <strong>$0.07\text{ s}$</strong>！</li>
-<li>若微组被迫跨越多个节点（受限于机间 InfiniBand 单卡有效带宽 $B_{\text{IB}} \approx 50\text{ GB/s}$），同规模通信延迟上升约 $9\times$ 至 <strong>$0.61\text{ s}$</strong>。</li>
-<li>若集群 HBM 极度紧张而启用优化器状态卸载（Offload），PCIe Gen5 $\times 16$ 单卡理论带宽为 $64\text{ GB/s}$（实测有效约 $45\text{–}50\text{ GB/s}$），搬运 $12\Psi/(T_t P_t D_t)$ 的 ZeRO-1 优化器分片可能成为比 NVLink 权重重切分<strong>更慢的隐藏瓶颈</strong>。</li>
-</ul>
-</div>
-<div class="callout"><p><strong>工程避坑指南 · 3D-HybridEngine 的三大隐蔽陷阱</strong>：</p>
-<ol>
-<li><strong>拓扑亲和性陷阱（$m \le \text{NVLink Domain}$）</strong>：如果训练阶段使用过高的流水线并行度 $P_t$ 且将同一 PP 组跨越了多个机柜节点，而推理端 $T_g$ 又偏小，会导致微组 $m = (T_t P_t)/T_g > 8$ 并跨越慢速 IB/RoCE 交换机。工程实践中应尽量使 <strong>TP 优先占据机内 NVLink，PP 层级或 Micro-DP 尽量对齐节点边界</strong>，或适当增大 $T_g$ 将 $m$ 压在 8 以内。</li>
-<li><strong>精度不匹配导致的训练发散（FP8 Rollout vs BF16 Train）</strong>：为压榨 Rollout 吞吐，部分团队会在 vLLM/SGLang 推理态将权重在线量化为 FP8，而训练态仍保留 BF16 主权重。由于自回归长 CoT 跨越上万步，FP8 与 BF16 在 Softmax 尾部微小的概率偏差会逐 Token 放大，导致重要性采样比率 $\rho_{i,t} = \pi_{\theta_{\text{BF16}}} / \pi_{\theta_{\text{FP8}}}$ 剧烈抖动甚至触发 PPO-Clip 失效或梯度爆炸。生产级系统常需在计算 <code>old_log_prob</code> 时用训练精度重算前向，或引入对数概率漂移监控。</li>
-<li><strong>NCCL Communicator 与显存碎片</strong>：vLLM 的 PagedAttention 会预先探测剩余显存并锁死 KV Pool。3D-HybridEngine 必须在切换周期内精确控制 PyTorch CachingAllocator 的 <code>empty_cache()</code> 与虚拟内存释放（如 <code>CuMemAllocator</code> / sleep mode），否则碎片化内存会导致 AllGather 临时缓冲与 KV Pool 相互踩踏触发 OOM。</li>
+<p>\[T_{\text{sep}} = \big(M_A + M_C + 2(p - 1)\big) t_{\text{mb}}, \qquad f_{\text{bubble}}^{\text{sep}} = \frac{2(p - 1)}{M_A + M_C + 2(p - 1)}\]</p>
+<ol start="2">
+<li><strong>RLHFuse 阶段内融合 1F1B</strong>：
+将 Critic 的 $p - 1$ 步 Warm-up 直接注入 Actor 的 $p - 1$ 步 Cool-down 空槽，两份气泡合并为单份 $(p - 1) t_{\text{mb}}$：</li>
+</ol>
+<p>\[T_{\text{fused-pp}} = \big(M_A + M_C + (p - 1)\big) t_{\text{mb}}, \qquad f_{\text{bubble}}^{\text{fused}} = \frac{p - 1}{M_A + M_C + (p - 1)}\]</p>
+<p>气泡绝对时间直接<strong>削减 $50\%$</strong>。例如 $p = 8,\; M_A = M_C = 8$ 时，气泡占比从 $\frac{14}{30} = 46.7\%$ 降至 $\frac{7}{23} = 30.4\%$，纯训练阶段提速 $1.30\times$。</p>
+<ol start="3">
+<li><strong>联合显存与计算均衡约束</strong>：交错执行会在过渡窗口短暂叠加 Actor 尚未释放的反向激活与 Critic 新注入的前向激活。RLHFuse 通过整数/启发式联合调度器协调微批注入节奏与选择性激活重计算（Activation Checkpointing），严格满足每张 GPU 的峰值 HBM 约束 $M_{\text{act}}^{\text{Actor}}(t) + M_{\text{act}}^{\text{Critic}}(t) \le M_{\text{HBM,avail}}$。</li>
 </ol>
 </div>
+<h3 id="36-实证收益与后-deepseek-r1-时代的架构分化">3.6 实证收益与后 DeepSeek-R1 时代的架构分化</h3>
+<ul>
+<li><strong>实证表现</strong>：在多规模模型与真实长尾长度分布的 RLHF 基准测试中，RLHFuse 叠加“跨阶段样本迁移融合 + 长度排序微批 + 阶段内双模型 1F1B 融合”后，相比当时 SOTA RLHF 训练框架实现<strong>最高 3.7× 的端到端吞吐提升</strong>。</li>
+<li><strong>向 Critic-Free GRPO 演进时的分化效应</strong>：
+<ol>
+<li><strong>阶段内 Actor + Critic 融合适用面收窄</strong>：GRPO 移除 Critic 后，若无额外神经奖励模型训练，双模型 PP 交错不再直接触发（但在多模型联合蒸馏或带辅助价值头训练中仍有价值）；</li>
+<li><strong>跨阶段融合价值成倍放大，但暴露同步天花板</strong>：在 $L_{\text{cap}} = 16\text{K–}32\text{K}$ 的长 CoT GRPO 中，空闲 DP 卡提前消化已完成样本的 <code>ref_log_prob</code>、<code>old_log_prob</code> 以及耗时漫长的代码沙箱单测至关重要；但当 $\beta_{\text{bubble}} > 90\%$ 且无 Critic / 无神经 RM 时，可重叠的推理任务量 $T_{\text{inf}}$ 远小于拖尾空窗 $T_{\text{idle}}$（$T_{\text{inf}} \ll T_{\text{idle}}$），这直接催生了新一代<strong>异步分离式部分回放</strong>（Disaggregated Async / Partial Rollout）架构。</li>
+</ol>
+</li>
+</ul>
 <hr>
-<h2 id="step-4-架构全景对比图解hybridengine-vs-rlhfuse-vs-分离式异步-rollout"><span class="step-badge">Step 4</span> 架构全景对比图解：HybridEngine vs RLHFuse vs 分离式异步 Rollout</h2>
-<p>下面通过硬件级时间线与内存拓扑图，直观对比当前 AI 基础设施演进中的三大主流 RL 架构路线：</p>
-<pre><code class="hljs">=====================================================================================
+<h2 id="四架构全景对比同置重切分-vs-阶段融合-vs-异步分离式部分回放">四、架构全景对比：同置重切分 vs 阶段融合 vs 异步分离式部分回放</h2>
+<p>将 HybridFlow、RLHFuse 与后 DeepSeek-R1 超大规模集群演进的异步分离式部分回放置于同一硬件时间轴下，可以清晰看到 AI 基础设施在<strong>显存冗余、同步气泡、通信带宽与 RL 策略一致性</strong>四维空间中的帕累托演进：</p>
+<pre><code class="hljs language-text">=====================================================================================
 [路线 1] Colocated Single-Pool 3D-HybridEngine (veRL 同步基线)
-  物理拓扑：全部 N 张 GPU 共池；训练与推理共享权重内存池（零双副本冗余）
+  物理拓扑：全部 N 张 GPU 共池；零双副本权重冗余（单卡仅常驻训练分片）
   -----------------------------------------------------------------------------------
   GPU 0..k-1: [Reshard]══[Gen: 短样本完成]───────(空闲等待拖尾)───────[Ref/RM]═[Train]
   GPU k     : [Reshard]══[Gen: 极长 CoT 拖尾序列解码至 L_max ........][Ref/RM]═[Train]
-              ▲ 0.1~0.6s           ▲ 同步屏障气泡: β = 1 - L_bar/L_max (可达 80%~93%)
+              ▲ 0.07~0.6s          ▲ 同步屏障气泡: β = 1 - L_bar/L_max (可达 80%~93%)
 =====================================================================================
 
-[路线 2] RLHFuse 两级阶段融合 (在同置/共池下击穿拖尾与流水线气泡)
-  物理拓扑：动态细粒度调度器，拆解样本级 (Inter-Stage) 与微批级 (Intra-Stage) 子任务
+[路线 2] RLHFuse 两级阶段融合 (在同步 On-Policy 语义下击穿拖尾与流水线气泡)
+  物理拓扑：细粒度动态调度器，拆解样本级 (Inter-Stage) 与微批级 (Intra-Stage) 子任务
   -----------------------------------------------------------------------------------
   (A) 跨阶段融合 (Inter-Stage):
-  GPU 0..k-1: [Gen短样完成]──▶ 迁移残余长尾至 GPU k ──▶ [提前执行已完成样本的 Ref/RM 推理!]
-  GPU k     : [Gen 长尾样本 + 迁入的长尾序列集中解码 ..............][剩余 Ref/RM]
-              └─────────────── 原拖尾空闲窗口被 Ref/RM 有效计算填满 ───────────────┘
+  GPU 0..k-1: [Gen短样完成]──▶ 迁移残余长尾至 GPU k ──▶ [提前执行已完成样本的 Ref/RM!]
+  GPU k     : [Gen 长尾样本 + 迁入长尾集中解码 ......................][剩余 Ref/RM]
+              └─────────────── 原拖尾空闲窗口被 Ref/RM 有效计算填满 ──────────────┘
 
   (B) 阶段内融合 (Intra-Stage, PPO 双模型 PP):
   传统分离 1F1B: [Actor Warmup|1F1B|Cooldown] + [Critic Warmup|1F1B|Cooldown] (双倍气泡)
-  RLHFuse 融合 : [Actor Warmup|1F1B| Actor Cooldown ◄── 交错注入 Critic Warmup! ──|1F1B|Cool]
+  RLHFuse 融合 : [Actor Warmup|1F1B| Actor Cooldown ◄── 注入 Critic Warmup! ──|1F1B|Cool]
 =====================================================================================
 
-[路线 3] Disaggregated Async / Partial Rollout (后 DeepSeek-R1 超大规模集群演进)
-  物理拓扑：池 A (N_gen 卡专职 vLLM/SGLang 推理) ──[IB/RDMA 权重广播]── 池 B (N_train 卡专职训练)
+[路线 3] Disaggregated Async / Partial Rollout (千卡~万卡级超长 CoT RLVR 演进)
+  物理拓扑：推理池 A (N_gen 卡专职 vLLM/SGLang) ──[RDMA 异步广播]── 训练池 B (N_train 卡)
   -----------------------------------------------------------------------------------
-  推理池 A (连续流式): [Seq1 v_t][Seq2 v_t][长尾未完 Seq3 截断保留 KV, 结转至 v_{t+1} 继续解码!]
-                          │ (达成目标样本数立即发送至经验池，无需等长尾)
+  推理池 A (连续流式): [Seq1 v_t][Seq2 v_t][未完长尾 Seq3 截断挂起前缀, 结转 v_{t+1} 续写!]
+                          │ (收满目标样本数立即送入经验回放池，彻底取消同步屏障)
                           ▼
-  训练池 B (持续计算): [异步消费完整样本执行 Update v_t -&gt; v_{t+1}] ──(周期 RDMA 异步刷新池 A 权重)──▶
-              ▲ 彻底消除同步长尾气泡 (≈0%)，但引入 bounded-staleness Off-Policy 策略滞后!
+  训练池 B (持续计算): [异步消费完整样本执行 Update v_t -&gt; v_{t+1}] ──(周期 RDMA 刷权)──▶
+              ▲ 拖尾气泡压至 ≈0%，但引入有界策略滞后 (Bounded-Staleness Off-Policy)!
 =====================================================================================
 </code></pre>
-<p>三类架构的定量系统指标对照如下：</p>
+<h3 id="41-三大-rl-基础设施架构路线定量对照">4.1 三大 RL 基础设施架构路线定量对照</h3>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">架构维度</th>
-<th style="text-align:left">路线 1：Colocated 3D-HybridEngine (<code>veRL</code>)</th>
+<th style="text-align:left">路线 1：Colocated 3D-HybridEngine（<code>veRL</code>）</th>
 <th style="text-align:left">路线 2：RLHFuse（Stage Fusion）</th>
 <th style="text-align:left">路线 3：Disaggregated Async / Partial Rollout</th>
 </tr>
@@ -337,180 +587,312 @@
 <tr>
 <td style="text-align:left"><strong>物理显存冗余</strong></td>
 <td style="text-align:left"><strong>极低</strong>（每卡仅 1 份训练权重 + 瞬态切分缓冲）</td>
-<td style="text-align:left"><strong>中低</strong>（跨阶段重叠期需按需容纳 Ref/RM 权重）</td>
-<td style="text-align:left"><strong>存在冗余</strong>（推理池与训练池各自常驻独立模型权重）</td>
+<td style="text-align:left"><strong>中低</strong>（跨阶段重叠期需在部分卡容纳 Ref/RM 权重）</td>
+<td style="text-align:left"><strong>存在冗余</strong>（推理池与训练池各自常驻独立完整权重）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>权重同步机制与开销</strong></td>
-<td style="text-align:left">组内 NVLink/IB 原位 AllGather（0.07s–0.6s），零跨池冗余拷贝</td>
-<td style="text-align:left">同置下复用权重切换；结合样本迁移动态调整角色负载</td>
-<td style="text-align:left">跨节点 RDMA 异步广播 $2\Psi$ 参数（可与训练/推理部分重叠）</td>
+<td style="text-align:left">微组内 NVLink / IB 原位 AllGather（0.07s–0.6s），零跨池拷贝</td>
+<td style="text-align:left">同置下复用切换；叠加轻量级样本 KV 迁移动态调度</td>
+<td style="text-align:left">跨节点 RDMA 异步广播 $2\Psi$ 参数（可与计算流水重叠）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>Rollout 长尾气泡</strong></td>
-<td style="text-align:left">高（同步屏障下 $\beta = 1 - \bar{L}/L_{\max}$）</td>
-<td style="text-align:left"><strong>显著压低</strong>（空闲卡提前消化 Ref/RM，配合长度排序微批）</td>
-<td style="text-align:left"><strong>趋近于 0%</strong>（Partial Rollout 将未完长尾结转下一策略步）</td>
+<td style="text-align:left">高（同步屏障下 $\beta = 1 - \bar{L}/L_{\max}$，重尾可达 93%）</td>
+<td style="text-align:left"><strong>显著压低</strong>（空闲卡提前消化 Ref/RM，受限于 $T_{\text{inf}}$ 上限）</td>
+<td style="text-align:left"><strong>趋近于 0%</strong>（Partial Rollout 将未完长尾结转至下代策略）</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>策略同步性（RL 数学特性）</strong></td>
-<td style="text-align:left"><strong>严格 On-Policy</strong>（零策略滞后，收敛最稳）</td>
-<td style="text-align:left"><strong>严格 On-Policy</strong>（仅重排阶段内与跨阶段时序，不改算法语义）</td>
-<td style="text-align:left"><strong>轻度 Off-Policy</strong>（存在 1–$k$ 步策略滞后 Staleness，依赖 Clip）</td>
+<td style="text-align:left"><strong>RL 数学策略一致性</strong></td>
+<td style="text-align:left"><strong>严格 On-Policy</strong>（零策略滞后，梯度方差最小）</td>
+<td style="text-align:left"><strong>严格 On-Policy</strong>（仅重排执行时序，不改变数学等价性）</td>
+<td style="text-align:left"><strong>有界 Off-Policy</strong>（存在 $1\text{–}k$ 步策略滞后，依赖 IS / Clip）</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>典型适用场景</strong></td>
-<td style="text-align:left">中小规模集群（8–512 卡）、对严格 On-Policy 敏感的高难推理训练</td>
-<td style="text-align:left">长尾分布显著且仍包含多个前向/训练阶段（如带 RM/Critic）的 RLHF</td>
-<td style="text-align:left">千卡至万卡级超大集群、$L_{\text{cap}} \ge 32\text{K}$ 极重尾 RLVR 连续生产训练</td>
+<td style="text-align:left"><strong>集群伸缩与配比难点</strong></td>
+<td style="text-align:left">单池自均衡，无需静态切分 $N_{\text{gen}} : N_{\text{train}}$</td>
+<td style="text-align:left">需协同规划重叠期显存峰值与动态迁移阈值</td>
+<td style="text-align:left">推理池与训练池配比 $N_{\text{gen}} : N_{\text{train}}$ 随平均 CoT 长度漂移</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>最佳工程适用域</strong></td>
+<td style="text-align:left">8–512 卡集群、HBM 紧张、对严格 On-Policy 高度敏感的研究与生产</td>
+<td style="text-align:left">含多推理/训练阶段（Ref/RM/Critic）且长尾显著的同步 RLHF</td>
+<td style="text-align:left">千卡至万卡级超大集群、$L_{\text{cap}} \ge 32\text{K}$ 极重尾 RLVR 连续生产</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="42-lecture-17-三篇核心文献系统级总览">4.2 Lecture 17 三篇核心文献系统级总览</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">对比维度</th>
+<th style="text-align:left">DeepSeek-R1（<code>2501.12948</code>，选读）</th>
+<th style="text-align:left">HybridFlow / veRL（<code>2409.19256</code>，必读）</th>
+<th style="text-align:left">RLHFuse（<code>2409.13221</code>，必读）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>核心定位</strong></td>
+<td style="text-align:left">推理模型 RL 算法范式与长 CoT 负载画像定义者</td>
+<td style="text-align:left">灵活编排、零冗余引擎切换的通用 RLHF/RL 框架</td>
+<td style="text-align:left">消除跨阶段拖尾与阶段内流水线气泡的细粒度调度器</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>直击的核心痛点</strong></td>
+<td style="text-align:left">Critic 显存翻倍、神经 RM 奖励黑客；激发长 CoT 推理涌现</td>
+<td style="text-align:left">Single vs Multi-Controller 两难；训练/推理并行布局冲突与双副本冗余</td>
+<td style="text-align:left">Bulk-Synchronous 下高达 90% 的拖尾空等与 Actor/Critic 双倍 PP 气泡</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>关键技术机制</strong></td>
+<td style="text-align:left">GRPO 组内相对优势（去 Critic）+ $k_3$ KL + 规则可验证奖励 RLVR</td>
+<td style="text-align:left">节点间 Single + 节点内 Multi-Controller；<strong>3D-HybridEngine</strong> 微组 AllGather</td>
+<td style="text-align:left"><strong>跨阶段融合</strong>（样本迁移 + 提前推理 + 长度排序微批）；<strong>阶段内融合</strong>（1F1B 交错）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>与推理引擎的耦合</strong></td>
+<td style="text-align:left">Rollout 占总耗时 70%–85%+，高度依赖长上下文高吞吐推理与 Prefix Cache</td>
+<td style="text-align:left"><code>WorkerGroup</code> 原生封装 vLLM / SGLang，全量释放节省 HBM 给 KV Pool</td>
+<td style="text-align:left">监控 DP 活跃度并动态迁移长尾序列 KV 状态，打破生成与推理同步墙</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>核心量化收益</strong></td>
+<td style="text-align:left">移除 Critic 静态显存减半（$36\Psi \to 18\Psi$）；自发涌现万级 Token 反思链</td>
+<td style="text-align:left">相对基线实现 <strong>1.53×–20.57×</strong> 吞吐加速；70B 每卡释放 <strong>35 GB</strong> HBM</td>
+<td style="text-align:left">相对当时 SOTA RLHF 训练系统实现<strong>最高 3.7×</strong> 端到端吞吐加速</td>
 </tr>
 </tbody>
 </table></div>
 <hr>
-<h2 id="step-5-研讨课深度推导与自测思考题"><span class="step-badge">Step 5</span> 研讨课深度推导与自测思考题</h2>
-<details class="problem-details"><summary>思考题 1：3D-HybridEngine 显存释放、KV Cache 扩容与 NVLink vs IB 重切分延迟定量测算</summary><div class="details-body"><p><strong>题目</strong>：
-在 $N = 64$ 张 H100-80GB GPU（机内 8 卡 NVLink 单向有效带宽 $B_{\text{NVLink}} = 450\text{ GB/s}$；跨机 InfiniBand 单卡有效带宽 $B_{\text{IB}} = 50\text{ GB/s}$）上运行 70B 模型（BF16 参数权重 $2\Psi = 140\text{ GB}$，GQA 配置下每 Token 全模型 BF16 KV Cache 约为 $320\text{ KB/token}$）的同步 GRPO 训练。
-Actor 训练采用 Megatron 3D 并行 $(T_t = 8, P_t = 4, D_t = 2)$，Rollout 推理采用 vLLM $(T_g = 4, P_g = 1, D_g = 16)$。</p>
+<h2 id="五与-cs349d-miniengine-的底层映射与单机复现路径">五、与 <code>CS349D-MiniEngine</code> 的底层映射与单机复现路径</h2>
+<p>百卡级 RL 后训练集群的每一项核心瓶颈，都与课程实战项目 <code>CS349D-MiniEngine</code>（见 <a href="../milestone1-batching/">Milestone 1</a> 至 <a href="../milestone3-chunked-radix/">Milestone 3</a>）中的推理引擎原语一一对应：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">Lecture 17 前沿集群机制</th>
+<th style="text-align:left"><code>CS349D-MiniEngine</code> 对应模块与底层机理</th>
+<th style="text-align:left">可复现单机验证实验</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>DeepSeek-R1 GRPO $G$-路共享前缀 Rollout</strong></td>
+<td style="text-align:left"><strong>M3 <code>radix_cache.py</code></strong>（RadixAttention 前缀树）：同一 Prompt $q$ 的 $G$ 条轨迹在物理块表上 100% 共享前缀 KV 页，消除 $(G-1)/G$ 的 Prefill 计算与前缀 HBM 冗余</td>
+<td style="text-align:left">构造 $G = 16$ 条共享 2K Prompt 的并发请求，对比关闭与开启 RadixCache 的 TTFT 与峰值 KV 槽位占用</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>3D-HybridEngine 显存池与 KV 容量释放</strong></td>
+<td style="text-align:left"><strong>M2 <code>kv_memory_pool.py</code></strong>（预分配静态分页 KV 池）：KV 池容量直接决定最大并发批大小 $B$；每多释放 1 GB HBM，即可线性拉高 Decode 算术强度并推迟 M3 Retraction（显存抢占）</td>
+<td style="text-align:left">在 <code>engine.py</code> 中分别调低与调高 KV 池显存比例，观测长 CoT 负载下 Retraction 触发频率与吞吐断崖</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>RLHFuse 长尾拖尾气泡（$\beta = 1 - \bar{L}/L_{\max}$）</strong></td>
+<td style="text-align:left"><strong>M1 <code>scheduler.py</code> 连续批处理</strong> 与 <code>benchmark/bench_serving.py</code> 的 <code>--randomness</code> 参数：静态批处理强制全批等待最长序列，与块同步 Rollout 气泡完全同构</td>
+<td style="text-align:left">在 <code>bench_serving.py</code> 中对比 <code>--randomness 1.0</code>（等长）与 <code>--randomness 0.0</code>（宽方差长尾）在静态批与迭代级连续批下的吞吐落差</td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h2 id="六定量实战演练与研讨课深度自测">六、定量实战演练与研讨课深度自测</h2>
+<details class="problem-details"><summary>演练 1：3D-HybridEngine 64×H100 显存扩容、NVLink vs IB vs PCIe 瓶颈与 FP8 量化顺序</summary><div class="details-body"><p><strong>题目</strong>：在 $N = 64$ 张 H100-80GB GPU（机内 8 卡 NVLink 单向有效带宽 $B_{\text{NVLink}} = 450\text{ GB/s}$，跨机 InfiniBand 单卡有效带宽 $B_{\text{IB}} = 50\text{ GB/s}$，单卡 PCIe Gen5 $\times 16$ 有效卸载带宽 $B_{\text{PCIe}} = 50\text{ GB/s}$）上运行 70B 稠密模型（BF16 权重 $2\Psi = 140\text{ GB}$，GQA 全模型 BF16 KV Cache 占 $320\text{ KiB/token}$）的同步 GRPO 训练。
+Actor 训练态采用 Megatron 3D 并行 + ZeRO-1 分布式优化器 $(T_t = 8, P_t = 4, D_t = 2)$，Rollout 推理态采用 vLLM $(T_g = 4, P_g = 1, D_g = 16)$。</p>
 <ol>
-<li>分别计算训练态与推理态下，单张 GPU 必须持有的模型权重体积。</li>
-<li>相比“朴素同置双副本”架构，3D-HybridEngine 每卡净节省多少 HBM 显存？这部分显存可为全集群额外容纳多少个 KV Cache Tokens？</li>
-<li>计算从训练态切换至推理态时的微数据并行组大小 $m$ 与单卡通信量 $V_{\text{comm/GPU}}$。若通过拓扑重排使同一微组严格落入单台 8 卡节点内（走 NVLink）与不加优化跨越不同节点（受限于 IB），两者的权重重切分通信延迟分别是多少？</li>
+<li>分别计算训练态与推理态下，单张 GPU 持有的模型权重分片体积，以及训练态单卡 ZeRO-1 优化器状态体积；</li>
+<li>相比朴素同置双副本架构，3D-HybridEngine 每张卡净释放多少 HBM 显存？这部分显存可为全集群额外容纳多少个 KV Cache Tokens？</li>
+<li>计算微数据并行组大小 $m$ 与单卡 AllGather 接收字节数 $V_{\text{comm/GPU}}$。对比“微组严格落入单机 8 卡 NVLink 内”、“微组跨机走 IB”以及“单卡卸载 ZeRO-1 优化器至 Host CPU DRAM”三项耗时，指出真正的切换瓶颈；</li>
+<li>若 Rollout 推理端启用 FP8 权重量化，比较“先 BF16 AllGather 再本地量化为 FP8”与“先在训练分片本地量化为 FP8 再 AllGather”的通信量与量化缩放因子约束。</li>
 </ol>
-<p><strong>深度解析</strong>：</p>
+<p><strong>完整解答</strong>：</p>
 <ol>
-<li>
-<p><strong>单卡模型权重体积</strong>：</p>
+<li><strong>权重分片与优化器状态体积</strong>：
 <ul>
-<li>
-<p>训练态模型并行总度数为 $T_t \cdot P_t = 8 \times 4 = 32$，因此每卡持有的训练权重分片为：</p>
+<li>训练态模型并行度 $T_t \cdot P_t = 8 \times 4 = 32$，单卡训练权重分片：</li>
+</ul>
+</li>
+</ol>
 <p>\[M_{w,\text{train}} = \frac{140\text{ GB}}{32} = 4.375\text{ GB}\]</p>
-</li>
-<li>
-<p>推理态模型并行总度数为 $T_g \cdot P_g = 4 \times 1 = 4$，因此每卡在 Rollout 时需持有：</p>
+<ul>
+<li>推理态模型并行度 $T_g \cdot P_g = 4 \times 1 = 4$，单卡推理权重分片：</li>
+</ul>
 <p>\[M_{w,\text{gen}} = \frac{140\text{ GB}}{4} = 35\text{ GB}\]</p>
-</li>
+<ul>
+<li>训练态 AdamW 混合精度优化器状态总量 $12\Psi = 840\text{ GB}$，经 ZeRO-1 沿全部 $T_t P_t D_t = 64$ 卡切分，单卡占存：</li>
+</ul>
+<p>\[M_{\text{opt/GPU}} = \frac{840\text{ GB}}{64} = 13.125\text{ GB}\]</p>
+<ol start="2">
+<li><strong>显存释放与全集群 KV Cache 扩容上限</strong>：
+<ul>
+<li>相比朴素同置双副本永久保留推理引擎权重副本，3D-HybridEngine 在训练/推理态交替中每卡净释放权重冗余显存：</li>
 </ul>
 </li>
-<li>
-<p><strong>显存节省与 KV Cache 扩容上限</strong>：</p>
+</ol>
+<p>\[\Delta M_{\text{saved/GPU}} = \frac{2\Psi}{T_g} = 35\text{ GB}\;\text{（按 GiB 计约 } 35\text{ GiB）}\]</p>
 <ul>
-<li>
-<p>朴素同置双副本需常驻训练与推理两份引擎权重，而 3D-HybridEngine 在推理前销毁梯度/激活并原位拼装推理分片，每张 GPU 净释放冗余权重显存：</p>
-<p>\[\Delta M_{\text{saved/GPU}} = \frac{2\Psi}{T_g} = 35\text{ GB}\]</p>
-</li>
-<li>
-<p>在 $T_g = 4$ 的张量并行切分下，单个 Token 的 KV Cache 均摊到每张卡为 $320\text{ KB} / 4 = 80\text{ KB/token}$。单卡多出的 $35\text{ GB}$ HBM 可额外容纳：</p>
-<p>\[\frac{35 \times 1024^2\text{ KB}}{80\text{ KB/token}} = 458{,}752\text{ tokens/GPU}\]</p>
-</li>
-<li>
-<p>整个集群共 $D_g = 16$ 个 Rollout DP 副本（每副本 4 卡共分摊同一组请求的 KV），全集群总计额外扩容了 $16 \times 458{,}752 \approx 7.34 \times 10^6$（约 <strong>734 万 Tokens</strong>）的 KV 缓存空间，直接支撑大批量长 CoT 并发解码而不发生显存换出（Swap/Preemption）。</p>
-</li>
+<li>在 $T_g = 4$ 切分下，单卡分摊的每 Token KV Cache 为 $320\text{ KiB} / 4 = 80\text{ KiB/token}$。单卡多出的 $35\text{ GiB}$ HBM 可额外容纳：</li>
+</ul>
+<p>\[\frac{35 \times 1{,}024^2\text{ KiB}}{80\text{ KiB/token}} = 458{,}752\text{ tokens/GPU}\]</p>
+<ul>
+<li>全集群共 $D_g = 16$ 个 Rollout DP 副本（每副本 4 卡协同保存同组请求的 KV 分片），全集群总计额外扩容 $16 \times 458{,}752 = 7{,}340{,}032$（约 <strong>734 万 Tokens</strong>）并发 KV 缓冲空间。</li>
+</ul>
+<ol start="3">
+<li><strong>微组重切分与 PCIe 卸载三重延迟对比</strong>：
+<ul>
+<li>微组大小与单卡 AllGather 接收字节数：</li>
 </ul>
 </li>
-<li>
-<p><strong>微组重切分通信量与拓扑延迟对比</strong>：</p>
+</ol>
+<p>\[m = \frac{T_t \cdot P_t}{T_g} = \frac{8 \times 4}{4} = 8, \qquad V_{\text{comm/GPU}} = \frac{m - 1}{m} \cdot \frac{2\Psi}{T_g} = \frac{7}{8} \times 35\text{ GB} = 30.625\text{ GB}\]</p>
 <ul>
-<li>
-<p>微组大小：</p>
-<p>\[m = \frac{T_t \cdot P_t}{T_g} = \frac{8 \times 4}{4} = 8\]</p>
-</li>
-<li>
-<p>单卡 AllGather 接收字节数：</p>
-<p>\[V_{\text{comm/GPU}} = \frac{m - 1}{m} \cdot \frac{2\Psi}{T_g} = \frac{7}{8} \times 35\text{ GB} = 30.625\text{ GB}\]</p>
-</li>
-<li>
-<p><strong>场景 A（拓扑对齐，微组全部位于单机 8 卡 NVLink 内）</strong>：</p>
-<p>\[T_{\text{NVLink}} \approx \frac{30.625\text{ GB}}{450\text{ GB/s}} \approx 0.068\text{ s}\text{（68 毫秒）}\]</p>
-</li>
-<li>
-<p><strong>场景 B（跨机拓扑未对齐，微组跨越不同节点受限于 IB）</strong>：</p>
-<p>\[T_{\text{IB}} \approx \frac{30.625\text{ GB}}{50\text{ GB/s}} \approx 0.6125\text{ s}\text{（612.5 毫秒）}\]</p>
-</li>
-<li>
-<p><strong>工程结论</strong>：只要通过合理的 Rank 映射让 $m \le 8$ 的微组绑定在单机 NVLink 域内，70B 模型每次权重重切分仅耗时 <strong>68 毫秒</strong>——即便在 60 秒的 Rollout 循环中，通信占比也仅为 <strong>0.11%</strong>，几乎完全零开销！</p>
-</li>
+<li><strong>机内 NVLink 拓扑对齐（$m = 8$ 位于同节点）</strong>：</li>
+</ul>
+<p>\[T_{\text{NVLink}} \approx \frac{30.625\text{ GB}}{450\text{ GB/s}} \approx 0.068\text{ s}\;\text{（68 毫秒）}\]</p>
+<ul>
+<li><strong>未做拓扑对齐（微组跨机受限于 IB）</strong>：</li>
+</ul>
+<p>\[T_{\text{IB}} \approx \frac{30.625\text{ GB}}{50\text{ GB/s}} = 0.6125\text{ s}\;\text{（612.5 毫秒，慢 } 9\times\text{）}\]</p>
+<ul>
+<li><strong>PCIe Gen5 单程卸载 ZeRO-1 优化器</strong>：</li>
+</ul>
+<p>\[T_{\text{offload}} \approx \frac{13.125\text{ GB}}{50\text{ GB/s}} = 0.2625\text{ s}\;\text{（262.5 毫秒）}\]</p>
+<ul>
+<li><strong>工程结论</strong>：一旦微组对齐单机 NVLink，权重重切分仅耗时 <strong>68 ms</strong>（在 60 s Rollout 循环中仅占 <strong>0.11%</strong>）；此时 <strong>PCIe 优化器卸载（262.5 ms 单程，往返 525 ms）反而成为比权重重切分慢近 $4\times$ 的隐藏瓶颈</strong>，应尽量用 CUDA 异步流与梯度清零/通信重叠，或在 HBM 充裕时保留部分优化器常驻。</li>
+</ul>
+<ol start="4">
+<li><strong>FP8 量化与 AllGather 顺序权衡</strong>：
+<ul>
+<li><strong>先量化再 AllGather</strong>：通信量立减 $50\%$（$30.625\text{ GB} \to 15.3125\text{ GB}$），但前提是量化缩放因子（Scaling Factor）的统计归约维度<strong>不能被训练态 TP 切断</strong>。对于 Per-Block（如 $128 \times 128$ 块量化，且块大小整除训练分片维度）或沿未切分轴的 Per-Channel 量化，可安全先量化再通信；若采用 Per-Tensor 或跨训练 TP 轴的 Per-Channel 量化，则需先额外同步局部最大值 <code>amax</code>（一次轻量级 AllReduce）再本地量化，或退回“先 BF16 AllGather 再量化”。</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>思考题 2：Rollout 长尾拖尾气泡 $1 - \bar{L}/L_{\max}$ 与 RLHFuse 跨阶段融合 / KV 迁移收益边界分析</summary><div class="details-body"><p><strong>题目</strong>：
-某同步 RL 迭代的 Rollout 批大小共包含 $B = 128$ 条生成序列（分配在 $D_g = 16$ 个 DP 实例上，每实例初始并发 8 条），最大截断长度为 $L_{\text{cap}} = 16{,}384$ tokens。</p>
+<details class="problem-details"><summary>演练 2：重尾 CoT 触顶概率、RLHFuse 跨阶段融合加速界与 KV 迁移 vs 重算盈亏点</summary><div class="details-body"><p><strong>题目</strong>：某同步 RL 迭代的 Rollout 批次包含 $B = 128$ 条独立序列（分布在 $D_g = 16$ 个 DP 实例上，每实例 4 卡 $T_g = 4$，初始并发 8 条），最大截断长度 $L_{\text{cap}} = 16{,}384$ tokens。</p>
 <ol>
-<li>若输出长度服从均值 $\bar{L} = 1{,}024$ 的重尾分布，其中 95% 的样本平均长度仅 $600$ tokens，而 5% 的极难推理样本会触及或接近截断上限 $L_{\text{cap}} = 16{,}384$ tokens。计算至少有一条样本触顶 $L_{\text{cap}}$ 的概率 $P(L_{\max} = L_{\text{cap}})$，以及同步屏障下的 Rollout 拖尾气泡率 $\beta_{\text{bubble}}$。</li>
-<li>假设所有生成完毕后，原本的 Reference + Reward Model 前向推理需要消耗 $T_{\text{inf}} = 18\text{ s}$，而整个 Rollout 阶段的墙钟耗时为 $T_{\text{gen}} = 100\text{ s}$。如果 RLHFuse 采用跨阶段融合（在检测到大量 DP 实例空闲后，将最后剩余的少量长尾生成序列迁移合并至 2 个 DP 实例，并立即释放其余 14 个 DP 实例提前处理已完成样本的 Ref/RM 推理），不计迁移开销时“生成 + 推理”联合阶段的理论最大加速比是多少？</li>
-<li>RLHFuse 将 1 条长达 $L_{\text{cur}} = 8{,}192$ tokens 的长尾序列从空闲 DP 节点迁移至目标 DP 节点继续解码（模型为 70B GQA，$320\text{ KB/token}$，跨机 IB 带宽 $50\text{ GB/s}$）。计算迁移该序列完整 KV Cache 所需时间，并与直接继续留在原 DP 节点占用一个独立 DP 槽位相比，说明何时迁移划算。</li>
+<li>若序列长度服从均值 $\bar{L} = 1{,}024$ 的重尾分布，其中 95% 样本较短，而 5% 极端难题会触及上限 $L_{\text{cap}} = 16{,}384$。计算至少出现一条触顶长尾的概率 $P(L_{\max} = L_{\text{cap}})$ 及同步屏障气泡率 $\beta_{\text{bubble}}$；</li>
+<li>设整个 Rollout 墙钟耗时 $T_{\text{gen}} = 100\text{ s}$，后续 Reference + Reward 前向推理满载总耗时 $T_{\text{inf}} = 48\text{ s}$。若 RLHFuse 在长尾期将残余样本迁移集中到 2 个 DP 实例，释放其余 14 个 DP 实例提前处理已完工样本的 Ref/RM 推理，估算联合阶段的理论耗时与加速比；</li>
+<li>将 1 条已生成 $L_{\text{cur}} = 8{,}192$ tokens 的长尾序列（70B GQA，$320\text{ KiB/token}$）从空闲 DP 实例迁移至目标 DP 实例（$T_g = 4$，4 条 IB 链路各 $50\text{ GB/s}$），对比迁移 KV Cache 耗时与在目标节点重新 Prefill 计算该前缀的耗时（4×H100 有效 BF16 算力 $2{,}000\text{ TFLOPS}$）。</li>
 </ol>
-<p><strong>深度解析</strong>：</p>
+<p><strong>完整解答</strong>：</p>
 <ol>
-<li>
-<p><strong>触顶概率与拖尾气泡率</strong>：</p>
+<li><strong>触顶概率与拖尾气泡率</strong>：
 <ul>
-<li>
-<p>128 条独立轨迹全部避开 5% 极长尾的概率为 $(1 - 0.05)^{128} = 0.95^{128} \approx 0.00141$，因此至少一条触顶的概率为：</p>
+<li>128 条轨迹全部避开 5% 极长尾的概率为 $0.95^{128} \approx 0.00141$，故至少一条触顶的概率高达：</li>
+</ul>
+</li>
+</ol>
 <p>\[P(L_{\max} = L_{\text{cap}}) = 1 - 0.95^{128} \approx 99.86\%\]</p>
-</li>
-<li>
-<p>由于几乎必然出现 $L_{\max} = 16{,}384$，同步 Rollout 气泡率高达：</p>
+<ul>
+<li>在几乎必然出现 $L_{\max} = 16{,}384$ 的同步屏障下，气泡率为：</li>
+</ul>
 <p>\[\beta_{\text{bubble}} = 1 - \frac{\bar{L}}{L_{\max}} = 1 - \frac{1{,}024}{16{,}384} = 1 - \frac{1}{16} = 93.75\%\]</p>
-</li>
+<ol start="2">
+<li>
+<p><strong>RLHFuse 跨阶段融合收益界</strong>：</p>
+<ul>
+<li>传统块同步总耗时：$T_{\text{sync}} = T_{\text{gen}} + T_{\text{inf}} = 100 + 48 = 148\text{ s}$。</li>
+<li>在 $100\text{ s}$ 生成窗口内，全集群有效满载生成工作量仅折合 $T_{\text{gen}}^{\text{eff}} = (1 - 0.9375) \times 100 = 6.25\text{ s}$，拖尾空闲窗口高达 $T_{\text{idle}} = 93.75\text{ s} > T_{\text{inf}} = 48\text{ s}$。</li>
+<li>释放出的 14 个 DP 实例足以在长尾解码结束前消化完绝大部分已完工样本的 Ref/RM 推理，仅剩最后 2 个 DP 实例上长尾样本自身的收尾推理（约占总推理量 $2/16$，折算全集群耗时约 $\delta_{\text{tail}} \approx 48 \times \frac{2}{16} \times \frac{1}{1} \approx 3\text{–}6\text{ s}$，视最后 2 个实例收尾并行度而定；按全集群 16 实例收尾长尾 6% 样本、占总 token 约 $50\%$ 计约需 $\sim 3\text{–}4\text{ s}$）。</li>
+<li>取乐观下界 $T_{\text{fused}} \approx 100 + 3 = 103\text{ s}$，仅跨阶段融合一项即可带来 $148 / 103 \approx \mathbf{1.44\times}$ 加速；若再叠加长度排序微批消除填充与阶段内 1F1B 融合，即可迈向论文报告的最高 <strong>3.7×</strong> 端到端加速。</li>
 </ul>
 </li>
 <li>
-<p><strong>RLHFuse 跨阶段融合的理论加速比</strong>：</p>
+<p><strong>KV 迁移 vs 重算 Prefill 耗时对比</strong>：</p>
 <ul>
-<li><strong>传统块同步总耗时</strong>：$T_{\text{sync}} = T_{\text{gen}} + T_{\text{inf}} = 100 + 18 = 118\text{ s}$。</li>
-<li><strong>RLHFuse 跨阶段融合</strong>：在 $100\text{ s}$ 的生成窗口中，有效生成折算满载计算时间仅约 $(1 - 0.9375) \times 100 = 6.25\text{ s}$，其余 $93.75\text{ s}$ 的全局算力空闲槽位足够提前容纳 $18\text{ s}$ 的 Ref/RM 推理任务。只要最后少数拖尾样本自身的 Ref/RM（约占 $18/16 \approx 1.1\text{ s}$）在长尾结束瞬间快速收尾，整个联合耗时被压缩至 $T_{\text{fused}} \approx 100 + 1.1 = 101.1\text{ s}$。</li>
-<li>当 Reference/Reward 本身规模更大或包含多个模型（如经典 PPO 含 Ref + RM + Actor-init，若 $T_{\text{inf}} = 60\text{ s}$），则传统耗时 $160\text{ s}$ 可压至 $\approx 103.75\text{ s}$，联合加速比达 $160 / 103.75 \approx 1.54\times$（再叠加阶段内 Actor/Critic 1F1B 融合与长度排序微批，整体可达论文报告的最高 <strong>3.7×</strong>）。</li>
+<li>已生成 $8{,}192$ tokens 的全模型 KV Cache 体积：</li>
 </ul>
 </li>
-<li>
-<p><strong>长尾样本 KV Cache 迁移开销与收益边界</strong>：</p>
+</ol>
+<p>\[M_{\text{KV}} = 8{,}192 \times 320\text{ KiB} = 2{,}621{,}440\text{ KiB} = 2.5\text{ GiB} \approx 2.684\text{ GB}\]</p>
 <ul>
-<li>
-<p>该序列已生成的 $8{,}192$ tokens 对应的 KV Cache 体积为：</p>
-<p>\[M_{\text{KV}} = 8{,}192 \times 320\text{ KB} = 2{,}621{,}440\text{ KB} = 2.5\text{ GB}\]</p>
+<li>经 4 条并行 $50\text{ GB/s}$ IB 链路（单卡传输 $0.671\text{ GB}$，聚合带宽 $200\text{ GB/s}$）迁移纯传输耗时：</li>
+</ul>
+<p>\[t_{\text{migrate}} = \frac{2.684\text{ GB}}{200\text{ GB/s}} \approx 0.0134\text{ s}\;\text{（13.4 毫秒）}\]</p>
+<ul>
+<li>若不传 KV 而在目标 4×H100 上重算 $8{,}192$ tokens 的 Prefill（线性层 $2\Psi L_{\text{cur}} = 1.4 \times 10^{11} \times 8{,}192 \approx 1.147 \times 10^{15}\text{ FLOPs}$，加 80 层 $d=8{,}192$ 因果注意力约 $2 n_L d L_{\text{cur}}^2 \approx 8.8 \times 10^{13}\text{ FLOPs}$，合计约 $1.235 \times 10^{15}\text{ FLOPs}$）：</li>
+</ul>
+<p>\[t_{\text{recomp}} \approx \frac{1.235 \times 10^{15}\text{ FLOPs}}{2{,}000 \times 10^{12}\text{ FLOP/s}} \approx 0.618\text{ s}\;\text{（618 毫秒）}\]</p>
+<ul>
+<li><strong>决策结论</strong>：点对点迁移 KV Cache（13.4 ms）比丢弃重算（618 ms）快约 <strong>$46\times$</strong>；只要剩余长尾解码时间超过数十毫秒，迁移整合长尾并立刻释放 4 张 H100 去执行 Ref/RM 就具有压倒性收益。</li>
+</ul>
+</div></details>
+<details class="problem-details"><summary>演练 3：RLHFuse 阶段内融合——Actor + Critic 1F1B 流水线气泡定量压缩</summary><div class="details-body"><p><strong>题目</strong>：某 PPO 训练集群在多机上采用 $p = 8$ 级流水线并行（1F1B 调度），Actor 与 Critic 均为同规模 70B 模型（单微批前向+反向耗时均为 $t_{\text{mb}} = 120\text{ ms}$）。每步策略更新包含 $M_A = 16$ 个 Actor 微批与 $M_C = 16$ 个 Critic 微批。</p>
+<ol>
+<li>分别计算传统分离串行 1F1B 与 RLHFuse 阶段内融合 1F1B 的训练阶段总墙钟耗时、气泡总时间与气泡占比；</li>
+<li>若在更大规模数据并行下，单 DP 副本分得的微批数缩减至 $M_A = M_C = 8$，气泡占比的改善幅度如何变化？为什么融合调度必须引入显存感知的微批注入节流？</li>
+</ol>
+<p><strong>完整解答</strong>：</p>
+<ol>
+<li><strong>$M_A = M_C = 16,\; p = 8$ 时的定量对比</strong>：
+<ul>
+<li><strong>传统分离 1F1B</strong>：Actor 与 Critic 各自支付 $(p - 1) = 7$ 个微批槽位的气泡：</li>
+</ul>
 </li>
-<li>
-<p>在 $T_g = 4$ 与单卡 $50\text{ GB/s}$ IB 下（等效 4 条链路并行点对点发送或按 $0.625\text{ GB/card}$），迁移耗时仅为：</p>
-<p>\[t_{\text{migrate}} = \frac{2.5\text{ GB}}{4 \times 50\text{ GB/s}} = 0.0125\text{ s}\text{（12.5 毫秒）}\]</p>
-</li>
-<li>
-<p><strong>决策边界</strong>：仅需花费 <strong>12.5 毫秒</strong> 迁移 KV 状态（也可采用异步流水线传输或先传后切），就能让源 DP 实例上的 4 张 H100 提前数秒至数十秒释放出来去服务 Ref/RM 推理或新一轮请求。因此只要预期剩余解码时间 $t_{\text{rem}} \gg t_{\text{migrate}}$（几十毫秒以上），迁移长尾 KV 整合到少数 DP 实例就远比整组 GPU 陪跑空等划算得多。</p>
-</li>
+</ol>
+<p>\[T_{\text{sep}} = \big(16 + 16 + 2 \times 7\big) \times 120\text{ ms} = 46 \times 120\text{ ms} = 5{,}520\text{ ms}\]</p>
+<p>\[\text{气泡总时间} = 14 \times 120 = 1{,}680\text{ ms}, \qquad f_{\text{bubble}}^{\text{sep}} = \frac{14}{46} \approx 30.4\%\]</p>
+<ul>
+<li><strong>RLHFuse 阶段内融合 1F1B</strong>：Critic 的 7 步 Warm-up 直接填入 Actor 的 7 步 Cool-down 空槽，仅支付一次气泡：</li>
+</ul>
+<p>\[T_{\text{fused-pp}} = \big(16 + 16 + 7\big) \times 120\text{ ms} = 39 \times 120\text{ ms} = 4{,}680\text{ ms}\]</p>
+<p>\[\text{气泡总时间} = 7 \times 120 = 840\text{ ms}\;\text{（减半）}, \qquad f_{\text{bubble}}^{\text{fused}} = \frac{7}{39} \approx 17.9\%\]</p>
+<ul>
+<li>纯训练阶段提速 $5{,}520 / 4{,}680 \approx \mathbf{1.18\times}$。</li>
+</ul>
+<ol start="2">
+<li><strong>小微批数（$M_A = M_C = 8$）下的放大效应与显存约束</strong>：
+<ul>
+<li>当 $M_A = M_C = 8$ 时，分离 1F1B 总耗时 $30 \, t_{\text{mb}}$（气泡占比 $14 / 30 = \mathbf{46.7\%}$），而融合 1F1B 压缩至 $23 \, t_{\text{mb}}$（气泡占比降至 $7 / 23 = \mathbf{30.4\%}$），纯训练阶段提速升至 $30 / 23 \approx \mathbf{1.30\times}$。可见在集群扩大 DP 导致每卡微批数 $M$ 变小时，阶段内融合的价值愈发关键。</li>
+<li><strong>显存节流必要性</strong>：标准 1F1B 的峰值在途（in-flight）激活数为 $p$ 份（对应 Stage 0）。交错注入过渡期间，Stage 0 上 Actor 末尾微批的反向释放尚未全部完成，Critic 的前向微批已开始累积激活；若不施加显存预算感知的节流与激活重计算协调，峰值激活显存可能短暂冲破单卡 HBM 上限触发 OOM。</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>思考题 3：从同步 Colocated HybridEngine 到异步 Disaggregated Partial Rollout —— On-Policy 一致性与吞吐权衡</summary><div class="details-body"><p><strong>题目</strong>：
-在思考题 2 的极限场景中（$\beta_{\text{bubble}} = 93.75\%$，且在无 Critic、无神经 RM 的 DeepSeek-R1 式 GRPO 中仅剩短暂的 <code>ref_log_prob</code> 计算），即使 RLHFuse 将 <code>ref_log_prob</code> 全部重叠进长尾空窗，由于 $T_{\text{inf}} \ll T_{\text{idle}}$，集群依然有超过 <strong>70%</strong> 的算力浪费在等待那几条 $16\text{K}$ 长度的极端拖尾上。</p>
+<details class="problem-details"><summary>演练 4：同步融合的天花板 vs 异步分离式部分回放（Partial Rollout）帕累托选型</summary><div class="details-body"><p><strong>题目</strong>：回到演练 2 的极限场景：$\beta_{\text{bubble}} = 93.75\%$，但算法已从传统 PPO 切换为 DeepSeek-R1 式 <strong>无 Critic、无神经 RM 的纯规则验证 GRPO</strong>，此时每步需要 GPU 执行的推理阶段仅剩 <code>ref_log_prob</code> 计算（耗时 $T_{\text{inf}} = 12\text{ s}$，而 $T_{\text{gen}} = 100\text{ s}$）。</p>
 <ol>
-<li>为什么 RLHFuse 的纯粹“同步跨阶段融合”无法消除上述剩余的 70% 空泡？</li>
-<li>解释 <strong>异步分离式部分回放（Disaggregated Async + Partial Rollout）</strong> 如何打破这一瓶颈，以及它在系统层面引入了哪两项新代价？</li>
-<li>在什么集群规模与任务特征下，应坚持 <strong>Colocated 3D-HybridEngine</strong>；何时应转向 <strong>Disaggregated Partial Rollout</strong>？</li>
+<li>计算即使 RLHFuse 完美隐藏全部 <code>ref_log_prob</code>，集群在整个 Rollout 窗口内仍有多大比例的 GPU 算力空耗在拖尾等待中？为什么纯粹的同步跨阶段融合无法突破该天花板？</li>
+<li>阐明 <strong>Disaggregated Async + Partial Rollout</strong> 打破该天花板的机制，以及它引入的两项核心系统与算法代价；</li>
+<li>给出 <strong>Colocated 3D-HybridEngine</strong> 与 <strong>Disaggregated Async + Partial Rollout</strong> 的生产级架构选型准则。</li>
 </ol>
-<p><strong>深度解析</strong>：</p>
+<p><strong>完整解答</strong>：</p>
 <ol>
-<li><strong>同步融合的天花板</strong>：
-RLHFuse 的跨阶段融合本质是<strong>用下一阶段（Ref/RM）的任务填补本阶段（Rollout）的空闲气泡</strong>。当 GRPO 移除 Critic 和神经 RM 后，下一步（Ref 前向）与训练步（Compute-Bound）的耗时总和往往只有 Rollout 耗时的 15%–25%。这意味着待重叠的“有效工作量”本身远远小于长达 90% 的“拖尾空闲容量”（$T_{\text{inf}} \ll T_{\text{idle}}$），因此在严格同步 On-Policy 屏障下，气泡不可能被完全消除。</li>
-<li><strong>Disaggregated Partial Rollout 破局机制与新代价</strong>：
+<li>
+<p><strong>同步跨阶段融合的硬天花板</strong>：</p>
 <ul>
-<li><strong>破局机制</strong>：将集群划分为推理池与训练池。推理池持续不断生成轨迹；一旦本轮已收集够 $B_{\text{target}}$ 条完整轨迹（或到达预设时间墙），立刻将未完成的长尾序列<strong>截断挂起并保留其已生成前缀（Partial Rollout）</strong>，先将已完工轨迹送入训练池更新为 $\pi_{\theta_{t+1}}$；随后推理池异步刷新权重，直接从挂起前缀继续生成这些长尾序列的后半段（仅需以新策略重算前缀 <code>log_prob</code> 并按版本分段做 Importance Sampling 修正）。由于长尾序列不再阻塞当前训练步，Rollout 有效利用率可拉升至 <strong>95%+</strong>。</li>
+<li>在 $100\text{ s}$ 的生成窗口中，有效满载生成工作量仅 $6.25\text{ s}$，完美重叠进来的 <code>ref_log_prob</code> 工作量仅 $12\text{ s}$，两者合计有效满载算力时间仅 $18.25\text{ s}$；集群仍有高达 <strong>$81.75\%$</strong> 的算力空耗在等待最后几条 $16\text{K}$ 长度的极端拖尾上。</li>
+<li>根因在于：跨阶段融合的本质是<strong>用下一阶段的 GPU 计算填补本阶段的空闲气泡</strong>。当 GRPO 剥离 Critic 与神经 RM 后，待重叠的下一阶段计算量远小于拖尾空闲容量（$T_{\text{inf}} \ll T_{\text{idle}}$），只要坚持全局 On-Policy 同步屏障，剩余空泡在数学上不可消除。</li>
+</ul>
+</li>
+<li>
+<p><strong>Disaggregated Async + Partial Rollout 的破局机制与双重代价</strong>：</p>
+<ul>
+<li><strong>破局机制</strong>：物理拆分推理池（$N_{\text{gen}}$）与训练池（$N_{\text{train}}$）。推理池持续流式生成；一旦收集够目标批大小的完整轨迹（或触达步时间预算），立即将未完成的长尾序列<strong>截断挂起并保留已生成前缀</strong>，先送出完整样本令训练池更新至 $\pi_{\theta_{t+1}}$；随后推理池经 RDMA 异步刷新权重，直接从挂起前缀续写这些长尾序列的后半段（按版本分段计算重要性采样比率并施加 PPO/GRPO Clip 修正）。长尾序列不再阻塞当前训练步，Rollout 池有效利用率可拉升至 <strong>95%+</strong>。</li>
 <li><strong>两项新代价</strong>：
 <ol>
-<li><strong>策略滞后（Policy Staleness / Off-Policy 偏差）</strong>：单条跨步续写轨迹的前半段由 $\pi_{\theta_t}$ 生成，后半段由 $\pi_{\theta_{t+1}}$ 生成，可能增大重要性采样比率的方差；若滞后步数 $k$ 过大，PPO/GRPO 裁剪机制（Clip）会大量丢弃偏离过远的 Token 梯度，降低样本效率（Sample Efficiency）。</li>
-<li><strong>分池资源静默与跨池带宽</strong>：推理池与训练池各自常驻模型权重，失去 3D-HybridEngine 零冗余共享 HBM 的优势，且两池配比 $N_{\text{gen}} : N_{\text{train}}$ 若不能精准匹配长 CoT 长度变化，仍会出现某一池短暂背压排队。</li>
+<li><strong>策略滞后（Policy Staleness / Off-Policy 偏差）</strong>：单条跨步续写轨迹的前半段由 $\pi_{\theta_t}$ 采样、后半段由 $\pi_{\theta_{t+1}}$ 采样，放大重要性采样比率 $\rho_{i,t}$ 方差；若滞后步数 $k$ 过大，裁剪区 $\text{clip}(\rho_{i,t}, 1-\varepsilon, 1+\varepsilon)$ 会令大量 Token 梯度归零，降低样本效率甚至诱发训练不稳定。</li>
+<li><strong>权重显存冗余与动态配比漂移</strong>：两池各自常驻模型权重，放弃了 3D-HybridEngine 的零冗余共享 HBM 红利；且随着长 CoT 训练中平均输出长度 $\bar{L}$ 从 $1\text{K}$ 演化至 $16\text{K}$，静态池配比 $N_{\text{gen}} : N_{\text{train}}$ 会周期性失衡，需要弹性重分配或动态调节训练池消费速率。</li>
 </ol>
 </li>
 </ul>
 </li>
-<li><strong>架构选型准则</strong>：
+<li>
+<p><strong>工程架构选型准则</strong>：</p>
 <ul>
-<li><strong>优先选择 Colocated 3D-HybridEngine（veRL 同步模式）</strong>：中小规模集群（8–256 卡）、显存极其受限（如单机/少机跑 70B+ 模型需要 3D-HybridEngine 挤出最大 KV 空间）、或对严格 On-Policy 收敛精度极度敏感的算法研究阶段。</li>
-<li><strong>优先选择 Disaggregated Async + Partial Rollout</strong>：千卡级以上超大集群、最大生成长度 $L_{\text{cap}} \ge 32\text{K}$ 导致同步气泡长期超过 70%、且模型训练容忍 $\le 1\text{–}2$ 步有界策略滞后（Bounded Staleness）的工业级规模化后训练流水线。</li>
+<li><strong>首选 Colocated 3D-HybridEngine（<code>veRL</code> 同步模式，按需叠加 RLHFuse 跨阶段重叠）</strong>：8–512 卡中小规模集群、显存高度紧张（亟需释放 $2\Psi/T_g$ HBM 扩大并发批）、或对严格 On-Policy 收敛精度敏感的算法探索阶段；</li>
+<li><strong>首选 Disaggregated Async + Partial Rollout</strong>：千卡至万卡级超大集群、$L_{\text{cap}} \ge 32\text{K}$ 导致同步拖尾气泡长期突破 70%–85%、且训练配方已验证可稳定容忍 $\le 1\text{–}2$ 步有界策略滞后（Bounded Staleness）的大规模工业级 RLVR 持续后训练。</li>
 </ul>
 </li>
 </ol>
 </div></details>
+<hr>
+<div class="takeaway">
+<p><strong>本讲核心工程法则（Key Takeaways）</strong></p>
+<ol>
+<li><strong>负载反转的 Roofline 定律</strong>：DeepSeek-R1 的 GRPO + RLVR 将静态训练显存立减 50%（$36\Psi \to 18\Psi$），但 $G$ 倍组采样与万级长 CoT 把 70%–85% 的墙钟时间推入 Memory-Bound 自回归 Rollout。推理引擎的吞吐、Prefix Cache 复用率与 KV 池容量直接决定了 RL 集群的端到端训练速度。</li>
+<li><strong>控制平面正交解耦与零冗余重切分</strong>：<strong>HybridFlow（<code>veRL</code>）</strong> 证明了“节点间 Single-Controller + 节点内 Multi-Controller”可兼得算法拓扑灵活性与 SPMD 零开销执行；<strong>3D-HybridEngine</strong> 通过微组 $m = (T_t P_t)/T_g$ 的机内 NVLink 局部 AllGather，同时绕开了同步分池 $\le 50\%\text{–}56\%$ 的利用率魔咒与朴素同置双副本 $2\Psi/T_g$ 的显存浪费。</li>
+<li><strong>重尾拖尾气泡的阶梯式治理</strong>：在重尾帕累托分布下，同步 Rollout 气泡 $\beta = 1 - \bar{L}/L_{\max}$ 极易飙升至 85%–94%。<strong>RLHFuse</strong> 在严格 On-Policy 语义下以样本级 KV 迁移提前执行 Ref/RM 与微批级 1F1B 融合填泡将利用率大幅拉升（最高 3.7×）；而当无 Critic GRPO 令 $T_{\text{inf}} \ll T_{\text{idle}}$ 撞上同步重叠天花板时，千卡以上集群则进一步跨越到 <strong>Disaggregated Async + Partial Rollout</strong>，以有界策略滞后换取近 100% 的连续硬件利用率。</li>
+</ol>
+</div>
 </article>
       
       <nav class="chapter-pager" aria-label="章节导航">
@@ -518,7 +900,7 @@ RLHFuse 的跨阶段融合本质是<strong>用下一阶段（Ref/RM）的任务�
         <a class="pager-card next" href="../lec18-multitenancy/"><span class="pager-dir">下一章 (Lec 18) →</span><span class="pager-title">L18 GPU 多租户：LithOS/Prism</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#step-1-deepseek-r1-与负载结构反转为什么-rollout-占据-7085-墙钟时间">Step 1 DeepSeek-R1 与负载结构反转：为什么 Rollout 占据 70%–85% 墙钟时间？</a></li><li class="toc-h3"><a href="#11-算法去-critic-化ppo-vs-grpo-显存与算力账本">1.1 算法去 Critic 化：PPO vs GRPO 显存与算力账本</a></li><li class="toc-h3"><a href="#12-算术强度剖析为何-rollout-独占-7085-墙钟时间">1.2 算术强度剖析：为何 Rollout 独占 70%–85% 墙钟时间</a></li><li class="toc-h2"><a href="#step-2-量化-rollout-长尾拖尾气泡顺序统计量与重尾模型">Step 2 量化 Rollout 长尾拖尾气泡：顺序统计量与重尾模型</a></li><li class="toc-h2"><a href="#step-3-hybridflow-verl混合控制流与-3d-hybridengine-显存通信数学">Step 3 HybridFlow (veRL)：混合控制流与 3D-HybridEngine 显存/通信数学</a></li><li class="toc-h3"><a href="#31-分层混合控制流与-dataproto-调度流">3.1 分层混合控制流与 DataProto 调度流</a></li><li class="toc-h3"><a href="#32-3d-hybridengine-显存账本与重切分通信公式">3.2 3D-HybridEngine 显存账本与重切分通信公式</a></li><li class="toc-h2"><a href="#step-4-架构全景对比图解hybridengine-vs-rlhfuse-vs-分离式异步-rollout">Step 4 架构全景对比图解：HybridEngine vs RLHFuse vs 分离式异步 Rollout</a></li><li class="toc-h2"><a href="#step-5-研讨课深度推导与自测思考题">Step 5 研讨课深度推导与自测思考题</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一选读基石deepseek-r1grpo-与-rl-负载结构反转">一、选读基石：DeepSeek-R1、GRPO 与 RL 负载结构反转</a></li><li class="toc-h3"><a href="#11-rlvr-规则奖励与-grpo-去-critic-化显存账本">1.1 RLVR 规则奖励与 GRPO 去 Critic 化显存账本</a></li><li class="toc-h3"><a href="#12-grpo-目标函数与无偏非负-kl-估计器推导">1.2 GRPO 目标函数与无偏非负 KL 估计器推导</a></li><li class="toc-h3"><a href="#13-第一性原理推导为何-rollout-独占-7085-墙钟时间">1.3 第一性原理推导：为何 Rollout 独占 70%–85% 墙钟时间？</a></li><li class="toc-h2"><a href="#二必读论文一hybridflowverl分层混合控制流与-3d-hybridengine">二、必读论文一：HybridFlow（veRL）——分层混合控制流与 3D-HybridEngine</a></li><li class="toc-h3"><a href="#21-问题诊断多模型数据流图的控制与并行双重困境">2.1 问题诊断：多模型数据流图的控制与并行双重困境</a></li><li class="toc-h3"><a href="#22-分层混合编程模型与解耦抽象">2.2 分层混合编程模型与解耦抽象</a></li><li class="toc-h3"><a href="#23-3d-hybridengine-显存账本与微组重切分通信推导">2.3 3D-HybridEngine 显存账本与微组重切分通信推导</a></li><li class="toc-h3"><a href="#24-交互实验rl-rollout-并发波动下的最优推理并行拓扑相变">2.4 交互实验：RL Rollout 并发波动下的最优推理并行拓扑相变</a></li><li class="toc-h3"><a href="#25-实证表现与-3d-hybridengine-生产级三大隐蔽陷阱">2.5 实证表现与 3D-HybridEngine 生产级三大隐蔽陷阱</a></li><li class="toc-h2"><a href="#三必读论文二rlhfuse顺序统计量拖尾模型与两级阶段融合">三、必读论文二：RLHFuse——顺序统计量拖尾模型与两级阶段融合</a></li><li class="toc-h3"><a href="#31-问题诊断块同步串行执行下的两大结构性气泡">3.1 问题诊断：块同步串行执行下的两大结构性气泡</a></li><li class="toc-h3"><a href="#32-数学推导rollout-长尾拖尾气泡的顺序统计量模型">3.2 数学推导：Rollout 长尾拖尾气泡的顺序统计量模型</a></li><li class="toc-h3"><a href="#33-机制一跨阶段样本级融合inter-stage-fusion与-kv-迁移收益界">3.3 机制一：跨阶段样本级融合（Inter-Stage Fusion）与 KV 迁移收益界</a></li><li class="toc-h3"><a href="#34-交互实验70b-长尾序列-kv-迁移延迟与互联带宽边界测算">3.4 交互实验：70B 长尾序列 KV 迁移延迟与互联带宽边界测算</a></li><li class="toc-h3"><a href="#35-机制二阶段内微批级融合intra-stage-fusion与-1f1b-填泡数学">3.5 机制二：阶段内微批级融合（Intra-Stage Fusion）与 1F1B 填泡数学</a></li><li class="toc-h3"><a href="#36-实证收益与后-deepseek-r1-时代的架构分化">3.6 实证收益与后 DeepSeek-R1 时代的架构分化</a></li><li class="toc-h2"><a href="#四架构全景对比同置重切分-vs-阶段融合-vs-异步分离式部分回放">四、架构全景对比：同置重切分 vs 阶段融合 vs 异步分离式部分回放</a></li><li class="toc-h3"><a href="#41-三大-rl-基础设施架构路线定量对照">4.1 三大 RL 基础设施架构路线定量对照</a></li><li class="toc-h3"><a href="#42-lecture-17-三篇核心文献系统级总览">4.2 Lecture 17 三篇核心文献系统级总览</a></li><li class="toc-h2"><a href="#五与-cs349d-miniengine-的底层映射与单机复现路径">五、与 CS349D-MiniEngine 的底层映射与单机复现路径</a></li><li class="toc-h2"><a href="#六定量实战演练与研讨课深度自测">六、定量实战演练与研讨课深度自测</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>

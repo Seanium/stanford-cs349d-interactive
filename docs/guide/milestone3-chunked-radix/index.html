@@ -76,237 +76,609 @@
           <a href="../../milestone3-chunked-radix/">切换至完整精译版 →</a>
         </div>
       </header>
-      <article class="prose"><p>本精学指南结合 <strong>Stanford CS349D Lecture 13（PA Meeting 2）</strong> 与 <strong>MiniEngine Milestone 3</strong> 的真实代码路径（<code>engine.py</code>、<code>scheduler.py</code>、<code>kv_memory_pool.py</code>、<code>model.py</code>、<code>radix_cache.py</code>、<code>server.py</code>），逐层拆解 <strong>Chunked Prefill 激活显存数学模型</strong>、<strong>页对齐 Radix Tree 与并发防驱逐状态机</strong>，以及 <strong>Decode Retraction 抢占回退的零泄漏页回收协议</strong>。</p>
-<h2 id="1-系统演化定位与核心瓶颈地图">1. 系统演化定位与核心瓶颈地图</h2>
-<p>在 Milestone 2 中，我们构建了静态预分配的 <code>KVMemoryPool</code> 与无填充打包预填充（Packed Varlen Prefill），消除了动态拷贝并跑通了 <code>torch.compile</code> / CUDA Graph。但在 <strong>NVIDIA L4 (24 GB VRAM)</strong> 上部署 <strong><code>Qwen/Qwen3-8B</code></strong> 时，M2 引擎仍暴露出三大阻塞生产化的系统级死穴：</p>
-<ol>
-<li><strong>Prefill 激活显存爆炸与 Decode 停顿（Sarathi-Serve 问题）</strong>：M2 在单步前向中将所有准入请求的完整提示词展平为 <code>(1, T)</code> 送入模型。长提示词与高并发叠加时，SwiGLU 中间层与 FP32 RMSNorm 临时张量瞬间突破 L4 仅剩的约 3.6 GB 激活余量导致 <strong>CUDA OOM</strong>；即便未 OOM，超长 Prefill 也会阻塞正在进行的 Decode 步数百毫秒。</li>
-<li><strong>跨请求重叠前缀的重复算力浪费（SGLang RadixAttention 问题）</strong>：在 RAG（长检索文档 + 不同提问）、Few-Shot（共享示例块）和多轮对话（每轮重传历史与上一轮回复）中，80%–95% 的前缀 Token 完全相同，M2 却对每个请求从零重算一遍 Prefill。</li>
-<li><strong>Decode 阶段不可预测的渐进式 OOM</strong>：请求在 Decode 阶段每跨过 32 个 Token 就会按需申请新页。当多个长生成请求并发推进、耗尽空闲页与可驱逐缓存页时，<code>KVMemoryPool.allocate(1)</code> 失败将直接杀死进程。</li>
-</ol>
-<pre><code class="hljs language-text">                ┌─────────────────────────────────────────────────────────────┐
-                │            Milestone 3 在 MiniEngine 中的协同闭环            │
-                └─────────────────────────────────────────────────────────────┘
-请求到达 ──▶ RadixCache.match_prefix(input_ids)
-                │  命中页对齐前缀 [0, matched_tokens)
-                ▼
-         inc_lock_ref(last_node) ──▶ 锁定借用页，防止执行期被 LRU 驱逐
-                │
-                ▼
-         Chunked Prefill 循环 (每次最多推进 --prefill-chunk-size 个未命中 Token)
-                │  Chunk 1..k: 读取 [缓存前缀 + 已算分块] 的 KV，仅向新槽位写入并推进游标
-                │  若池空闲页不足 ──▶ KVMemoryPool.allocate() 自动触发 radix_cache.evict()
-                ▼
-         Paged Batched Decode (每步 +1 token；若池+可驱逐页全耗尽 ──▶ Retraction 抢占回退)
-                │
-                ▼
-请求完成 ──▶ dec_lock_ref(last_node) ──▶ insert_and_return(input_ids + output_ids, page_table)
-                                              └── 释放冗余重复页 redundant_pages 回池
-</code></pre>
+      <article class="prose"><p>本精学指南对应 <strong>Stanford CS349D（Spring 2026）Lecture 13（Programming Assignment Meeting 2）</strong> 与 <strong>CS349D-MiniEngine Milestone 3</strong> 官方实验规范，立足 <code>miniengine/</code> 全栈源码（<code>core.py</code>、<code>model.py</code>、<code>engine.py</code>、<code>kv_memory_pool.py</code>、<code>scheduler.py</code>、<code>server.py</code>、<code>radix_cache.py</code>、<code>__main__.py</code>）与评测套件（<code>bench_serving.py</code>、<code>bench_accuracy.py</code>、<code>bench_cache.py</code>）。在 <a href="../milestone2-paged-kv/">Milestone 2</a> 构建的静态分页 KV 池底座之上，本里程碑按严格依赖顺序叠加两项正交优化——<strong>Part A：分块预填充（Chunked Prefill）</strong> 与 <strong>Part B：Radix 前缀缓存（Radix Prefix Cache）</strong>，并进一步攻克 <strong>Bonus：解码期抢占回退（Decode Retraction）</strong>，将理论课程中的 Sarathi-Serve（<a href="../lec06-disaggregation/">Lecture 06</a>）与 SGLang RadixAttention（<a href="../lec03-serving-engines/">Lecture 03</a>、<a href="../lec08-sglang-guest/">Lecture 08</a>）转化为可在 NVIDIA L4 上跑满指标的生产级代码。</p>
+<div class="guide-hero-grid">
+  <div class="guide-card accent-blue">
+    <div class="guide-card-title">Part 1 · 系统演进与 L4 显存账本</div>
+    <p>精确核算 <code>Qwen/Qwen3-8B</code> 在 L4（24 GB）与 <code>--mem-fraction-static 0.85</code> 下的 846 页 KV 池边界与 ~3.0 GB 动态激活红线。</p>
+  </div>
+  <div class="guide-card accent-amber">
+    <div class="guide-card-title">Part 2 · Chunked Prefill 第一性原理</div>
+    <p>逐算子推导激活峰控公式、L4 Roofline 临界分块 <code>C* ≈ 403</code> 选型证明，以及 FlashInfer / FlashAttention 不对称 Q/K 跨块元数据对齐。</p>
+  </div>
+  <div class="guide-card accent-green">
+    <div class="guide-card-title">Part 3 · 页对齐 Radix Tree 与并发状态机</div>
+    <p>剖析半页共享的 HBM 写写覆写灾难、<code>match_prefix</code> 页边界分裂、<code>inc/dec_lock_ref</code> 防驱逐锁、<code>KVMemoryPool.allocate</code> 级联 LRU 驱逐与吞吐加速闭式律。</p>
+  </div>
+  <div class="guide-card accent-red">
+    <div class="guide-card-title">Part 4–5 · Retraction 协议与完整验收</div>
+    <p>拆解 Decode 期渐进式 OOM 根因、牺牲者选择策略、零双释零泄漏状态机，以及 9 项 Gradescope 报告交付与参考实现自测。</p>
+  </div>
+</div>
 <hr>
-<h2 id="2-part-a-深度推导chunked-prefill-激活显存数学与跨块注意力机制">2. Part A 深度推导：Chunked Prefill 激活显存数学与跨块注意力机制</h2>
-<h3 id="21-为什么未分块-packed-prefill-会在-l4-上击穿显存">2.1 为什么未分块 Packed Prefill 会在 L4 上击穿显存？</h3>
-<p>先核定 <code>Qwen/Qwen3-8B</code> 在 <strong>NVIDIA L4 (24 GB)</strong> 上启用 <code>--mem-fraction-static 0.85 --page-size 32</code> 时的静态显存切分（对应 <code>engine.py</code> 中的 <code>_compute_kv_pool_bytes</code>）：</p>
-<ul>
-<li><strong>模型结构参数</strong>：层数 $L = 36$，隐藏维 $H = 4096$，SwiGLU 中间维 $d_{\text{inter}} = 12288$，$H_q = 32$，$H_{kv} = 8$（GQA 4:1），$d_h = 128$，词表 $V = 151936$，精度 BF16（2 Bytes）。</li>
-<li><strong>静态权重与 KV 池</strong>：8.19B 参数 BF16 权重占约 $16.4\text{ GB}$；<code>0.85 × 24 GB ≈ 20.4 GB</code> 扣除权重后留给 <code>KVMemoryPool</code> 约 $4.0\text{ GB}$。单 Token 全层 KV 体积为 $2 \times 36 \times 8 \times 128 \times 2 = 144\text{ KiB}$，<code>page_size=32</code> 时每页 $4.5\text{ MiB}$，全池约 $847$ 页（扣去 <code>SCRATCH_PAGE = 0</code> 后剩 <strong>846 个可用页 ≈ 27,072 tokens</strong>）。</li>
-<li><strong>激活显存红线</strong>：24 GB 总显存减去 20.4 GB 静态分配，仅余 <strong>~3.6 GB</strong>，且其中还必须扣除 PyTorch CUDA 上下文、FlashInfer 工作区（默认 <code>128 MB</code>）与 CUDA 缓存分配器碎片，实际可供单步前向瞬时激活张量使用的安全余量通常只有 <strong>~2.5–3.0 GB</strong>。</li>
-</ul>
-<p>现在考察 <code>miniengine/model.py</code> 在未分块（<code>--prefill-chunk-size 0</code>）时，一次打包 $T = \sum_{i} L_i$ 个 Token 的峰值瞬时激活占用：</p>
-<div class="formula-card"><div class="box-label">Qwen3-8B 单步 Packed Prefill 峰值激活显存推导</div>
-<p>即使 FlashInfer / FlashAttention 内核将注意力本身的空间复杂度从 $O(H_q T^2)$ 压缩到 $O(T)$，Transformer 块内的线性投影、归一化与门控激活仍严格随 $T$ 线性膨胀：</p>
-<ol>
-<li><strong>SwiGLU MLP 中间张量（<code>MLP.forward</code>）</strong>：执行 <code>self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))</code> 时，在完成逐元素乘之前，<code>gate</code>、<code>up</code>、<code>F.silu(gate)</code> 与乘积结果四个形状为 $(T, d_{\text{inter}}) = (T, 12288)$ 的 BF16 张量必须同时存活：
-\[\text{Bytes}_{\text{MLP}}(T) = 4 \times T \times 12288 \times 2\text{ B} = 98{,}304\,T\text{ B} = 96\,T\text{ KiB}\]</li>
-<li><strong>Attention 投影与 FP32 <code>RMSNorm</code>（<code>Attention.forward</code>）</strong>：<code>q</code> 形状为 $(1, 32, T, 128)$（即 $T \times 4096$）。<code>q_norm(q)</code> 内部执行 <code>x.to(torch.float32)</code> 以避免 BF16 平方均值精度坍塌，瞬间分配 FP32 张量；叠加 <code>apply_rotary_emb</code> 中 <code>_rotate_half</code> 的切分拼接临时张量及 <code>q_v = q[0].transpose(0, 1).contiguous()</code>：
-\[\text{Bytes}_{\text{Attn-tmp}}(T) \approx (4 + 2 + 2) \times T \times 4096 \times 2\text{ B} \approx 64\,T\text{ KiB}\]</li>
-<li><strong>残差流与隐藏状态</strong>：<code>residual</code> 与 <code>hidden</code>（含 <code>input_layernorm</code> FP32 升维）再占约 $32\,T\text{ KiB}$。</li>
-</ol>
-<p>当并发 16 个长度为 4096 的提示词同时打包前向（或单条超长上下文叠加多并发），总 Token 数 $T = 65{,}536$（注意：由于总 KV 池上限约 27K tokens，真实触发时通常是多条 4K–8K 提示词如 4 × 6000 = 24,000 tokens，或调大 <code>--mem-fraction-static</code> / 减少池配额后提高 $T$）：</p>
-<ul>
-<li>仅当 $T = 32{,}768$ 时，上述瞬时激活已高达 $\approx (96 + 64 + 32)\text{ KiB} \times 32{,}768 \approx \mathbf{6.0\text{ GiB}}$（若 $T = 65{,}536$ 则翻倍至 <strong>12.0 GiB</strong>），远远击穿 L4 约 3.0 GB 的激活余量，直接触发 <code>torch.OutOfMemoryError: CUDA out of memory</code>！</li>
-<li>启用 <code>--prefill-chunk-size 512</code> 将每步上界锁死在 $T \le C = 512$ 后，MLP 峰值从数 GB 骤降至 $96\text{ KiB} \times 512 = \mathbf{48\text{ MiB}}$，全步峰值激活控制在 <strong>&lt; 200 MB</strong>，<strong>彻底与 Prompt 总长 $L$ 及并发数解耦</strong>。</li>
-</ul>
-</div>
-<h3 id="22-跨块注意力与页表协作chunk-2-到底读取了哪些-kv-页">2.2 跨块注意力与页表协作：Chunk 2 到底读取了哪些 KV 页？</h3>
-<p>实现 Chunked Prefill 绝不是把提示词简单切片后各自独立做 <code>prefill</code>——第 2 块（Chunk 2）的 Query 必须能够关注到 <strong>已命中缓存的前缀 + 第 1 块（Chunk 1）+ 第 2 块自身</strong> 的全部 Key/Value！</p>
-<p>假设某请求有 $L = 1024$ 个提示词 Token，通过 RadixCache 命中了前 <code>matched_tokens = 256</code>（即 <code>page_size = 32</code> 下的前 8 个物理页 <code>P0..P7</code>），当前设置 <code>--prefill-chunk-size 512</code>：</p>
-<pre><code class="hljs language-text">Prompt Token 范围:  [0 .......... 255] [256 ................. 767] [768 ........ 1023]
-                    |&lt;─ Radix 命中 ─&gt;| |&lt;─────── Chunk 1 ───────&gt;| |&lt;─── Chunk 2 ───&gt;|
-物理页分配时机:     借用树中 P0..P7     Chunk 1 前申请 P8..P23        Chunk 2 前申请 P24..P31
-                    (已写入有效 KV)     (本步写入 512 个新 KV 槽)     (本步写入 256 个新 KV 槽)
-
-──▶ 执行 Chunk 1 (offset=256, chunk_len=512):
-    • input_ids    = req.input_ids[256 : 768]          (q_len = 512)
-    • position_ids = [256, 257, ..., 767]              (绝不能从 0 开始！)
-    • 写入位置     = slot 256 .. 767 (位于 P8 .. P23)
-    • 注意力读取   = P0..P23 全部 768 个 KV (kv_len = 768 &gt; q_len = 512)
-    • 因果掩码     = 右下对齐 causal=True (query i 在全局位置 256+i，可见 keys 0..256+i)
-    • 采样决策     = offset + chunk_len (768) &lt; 1024 ──▶ 不进 logits_indices，不采样！
-
-──▶ 执行 Chunk 2 (offset=768, chunk_len=256):
-    • input_ids    = req.input_ids[768 : 1024]         (q_len = 256)
-    • position_ids = [768, 769, ..., 1023]
-    • 写入位置     = slot 768 .. 1023 (位于 P24 .. P31)
-    • 注意力读取   = P0..P31 全部 1024 个 KV (kv_len = 1024 &gt; q_len = 256)
-    • 采样决策     = offset + chunk_len == 1024 ──▶ 末位入 logits_indices，采样首 Token！
-</code></pre>
-<div class="callout"><p><strong>工程实现关键：<code>FlashInfer</code> 与 <code>flash_attn_varlen_func</code> 的不对称 Q/K 元数据对齐</strong></p>
-<p>在 M2 的 <code>_fi_kwargs_prefill</code> 与 <code>_fa_kwargs_prefill</code> 中，<code>q_len</code> 与 <code>kv_len</code> 均等于 <code>len(r.input_ids)</code>，而在 M3 中必须严格区分 <strong><code>q_len = chunk_len</code></strong> 与 <strong><code>kv_len = prefill_offset + chunk_len</code></strong>：</p>
-<ol>
-<li><strong>RoPE 坐标与 KV 写入坐标</strong>：<code>position_ids</code> 与 FlashInfer <code>append_paged_kv_cache</code> 的 <code>positions</code> 参数都必须取全局偏移 <code>range(offset, offset + chunk_len)</code>，而非 <code>range(chunk_len)</code>；<code>flash_attn</code> 路径的 <code>slot_mapping</code> 同样按全局偏移 <code>pos</code> 计算 <code>page_table[pos // ps] * ps + pos % ps</code>。</li>
-<li><strong>KV 读表范围</strong>：<code>kv_indptr</code> / <code>kv_indices</code> / <code>kv_last_page_len</code>（及 <code>cu_seqlens_k</code> / <code>block_table</code>）必须描述从 <code>0</code> 到 <code>kv_len = offset + chunk_len</code> 的<strong>完整已填充页前缀</strong>，即使前 <code>offset</code> 个 Token 的 KV 并非本步写入。</li>
-<li><strong>右下角因果对齐（Bottom-Right Causal Alignment）</strong>：当 <code>causal=True</code> 且 $L_q < L_k$ 时，FlashInfer <code>BatchPrefillWithPagedKVCacheWrapper</code> 与 <code>flash_attn_varlen_func</code> 默认将 Query 矩阵的最后一行对齐 Key 矩阵的最后一行（即第 $i$ 个 Query 对齐全局第 $L_k - L_q + i = \text{offset} + i$ 个 Key），恰好与自回归前缀因果语义严丝合缝。</li>
-<li><strong>调度器按 Chunk 预算切分</strong>：调度器在同一 <code>step()</code> 内维护剩余预算 <code>budget = prefill_chunk_size</code>。若上一条处于半途 Prefill 的请求消耗了 300 预算，下一条等待请求可以紧接着切出 <code>min(remaining, budget - 300)</code> 个 Token 拼进<strong>同一个 packed batch</strong>，或者先优先推进尚未完成 Prefill 的在途请求（注意：<strong>按块准入新页时只需 <code>pool.pages_needed(offset + chunk_len) - len(page_table)</code> 个增量页</strong>，这正是文档所说的“显存压力兜底机制”）。</li>
-</ol>
-</div>
-<h3 id="23---prefill-chunk-size-的定量权衡分析">2.3 <code>--prefill-chunk-size</code> 的定量权衡分析</h3>
-<p>为什么报告要求明确论证 <code>chunk_size</code> 的选型逻辑？因为分块大小在两个相反方向上存在刚性代价：</p>
+<h2 id="part-1-系统定位代码底座与-nvidia-l4-显存红线"><span class="step-badge">Part 1</span> 系统定位、代码底座与 NVIDIA L4 显存红线</h2>
+<h3 id="11-milestone-2-分页引擎的三项结构性死穴">1.1 Milestone 2 分页引擎的三项结构性死穴</h3>
+<p>在 <a href="../milestone2-paged-kv/">Milestone 2</a> 中，<code>MiniEngine</code> 通过预分配的 <code>KVMemoryPool</code> 与无填充打包预填充（<code>paged_batched_prefill</code>）消除了动态拷贝并打通了 <code>torch.compile</code> 与 <code>CudaGraphRunner</code>。但在 <strong>NVIDIA L4（24 GB GDDR6，300 GB/s，121 TFLOPS BF16）</strong> 上部署 <strong><code>Qwen/Qwen3-8B</code></strong> 时，M2 架构仍存在三个无法靠分页本身解决的系统级瓶颈：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left"><code>chunk_size</code> 取值区间</th>
-<th style="text-align:left">激活显存峰值</th>
-<th style="text-align:left">Kernel 启动与调度开销</th>
-<th style="text-align:left">KV Cache 重复读取放大（Prefix Re-read）</th>
-<th style="text-align:left">对并发 Decode 的 TPOT 影响</th>
+<th style="text-align:left">瓶颈维度</th>
+<th style="text-align:left">Milestone 2 现行路径与根因</th>
+<th style="text-align:left">线上故障现象</th>
+<th style="text-align:left">Milestone 3 解决原语</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>过小（如 <code>64</code> / <code>128</code>）</strong></td>
-<td style="text-align:left">极低（&lt; 50 MB）</td>
-<td style="text-align:left">长序列被切分为 30–60 步，Python 元数据构造与 FlashInfer <code>plan()</code> 次数暴增</td>
-<td style="text-align:left"><strong>严重放大</strong>：第 $k$ 块需重读前 $(k-1)C$ 个 KV；总 KV 读量从 $O(L)$ 恶化为 $\sum_{k=1}^{L/C} kC \approx \frac{L^2}{2C}$</td>
-<td style="text-align:left">步间切片极细，Decode 响应极平滑，但端到端 TTFT 显著劣化</td>
+<td style="text-align:left"><strong>Prefill 激活显存峰值</strong></td>
+<td style="text-align:left"><code>paged_batched_prefill</code> 将所有准入请求的完整 Prompt 拼成 <code>(1, T)</code> 一次前向，瞬时激活随 $T = \sum_i L_i$ 线性暴涨</td>
+<td style="text-align:left">长 Prompt 或高并发下击穿 ~3 GB 激活余量，服务端抛 <strong>CUDA OOM</strong>、客户端收 HTTP 5xx；未 OOM 时长 Prefill 亦阻塞在途 Decode 造成 TPOT 毛刺</td>
+<td style="text-align:left"><strong>Part A：Chunked Prefill</strong>（<code>--prefill-chunk-size N</code>），将单步 q-token 锁死在预算 $C$ 内，并作为 Part B 的增量准入显存兜底</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>甜点区（如 <code>512</code> / <code>1024</code>）</strong></td>
-<td style="text-align:left">安全可控（~150–350 MB，远低于 L4 3 GB 红线）</td>
-<td style="text-align:left">4K prompt 仅切 4–8 块，启动开销可忽略</td>
-<td style="text-align:left">KV 重读倍率有限，与 M2 不分块吞吐、TTFT 持平（噪声内）</td>
-<td style="text-align:left">单步时长可控，兼顾 TTFT 与高并发公平性</td>
+<td style="text-align:left"><strong>跨请求重叠前缀重算</strong></td>
+<td style="text-align:left">每条新请求从 <code>cache_seq_len = 0</code> 重新计算完整 Prompt 的 KV，忽略 RAG 文档、Few-shot 示例块与多轮对话历史的高度重叠</td>
+<td style="text-align:left">80%–95% 的前缀 Token 在不同请求或轮次间被反复执行 $O(L + L^2)$ Prefill，吞吐与 TTFT 严重受限</td>
+<td style="text-align:left"><strong>Part B：Radix Prefix Cache</strong>（<code>radix_cache.py</code>，默认开启、<code>--disable-radix-cache</code> 关闭），页粒度零拷贝复用 Prompt 与生成输出的 KV</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>过大（如 <code>4096+</code> 或 <code>0</code>）</strong></td>
-<td style="text-align:left">随高并发 $T$ 线性飙升至数 GB，触发 <strong>CUDA OOM</strong></td>
-<td style="text-align:left">最小</td>
-<td style="text-align:left">无重复读取（1 次算完）</td>
-<td style="text-align:left">单步 Prefill 独占 GPU 数百毫秒，引发在途 Decode 严重卡顿（TPOT p99 飙升）</td>
+<td style="text-align:left"><strong>Decode 渐进式池耗尽</strong></td>
+<td style="text-align:left">准入阶段只检查 Prompt 所需页数，无法预知每条请求最终生成多少 Token；运行期每跨过 32-token 页边界按需调用 <code>pool.allocate(1)</code></td>
+<td style="text-align:left">多条长生成请求并发推进耗尽空闲页与可驱逐缓存页，<code>allocate</code> 抛出 <code>RuntimeError</code> 直接杀死请求或进程</td>
+<td style="text-align:left"><strong>Bonus：Decode Retraction</strong>，池耗尽时按策略抢占牺牲者、安全释放其私有页并保留已流式输出，待容量恢复后重新准入</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="12-miniengine-端到端数据流与-milestone-3-协同闭环">1.2 MiniEngine 端到端数据流与 Milestone 3 协同闭环</h3>
+<p>对照 <code>README.md</code> 与 <code>miniengine/</code> 全模块代码，请求沿 <code>Client → FastAPI Server → Scheduler 后台线程 → Engine (CausalLM + KVMemoryPool + RadixCache)</code> 流转。Milestone 3 的实施顺序严格为 <strong>先实现 Part A，再在其上叠加 Part B</strong>，完整闭环如下：</p>
+<pre><code class="hljs language-text">┌──────────────────────────────────────────────────────────────────────────────┐
+│                 MiniEngine Milestone 3 全链路协同闭环                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+Client POST /v1/chat/completions
+  │
+  ▼  server.py: tokenize_messages() → Request(input_ids, cache_hit_tokens=0)
+Scheduler.waiting (FCFS deque)
+  │
+  ▼  [Part B] RadixCache.match_prefix(req.input_ids)
+  │     ├─ 命中页对齐前缀 [0, matched_tokens) ──▶ 记录 req.cache_hit_tokens
+  │     └─ inc_lock_ref(last_node)            ──▶ 锁定根到 last_node 路径，防 LRU 驱逐
+  │
+  ▼  [Part A] Chunked Prefill 循环（每步总 q-token ≤ --prefill-chunk-size）
+  │     ├─ 仅按需申请当前分块增量页：pages_needed(offset + chunk) - len(page_table)
+  │     ├─ 若 pool._free 不足 ──▶ KVMemoryPool.allocate() 自动触发 radix_cache.evict()
+  │     ├─ 注意力读 [0, offset + chunk)，写入 [offset, offset + chunk)
+  │     └─ 仅当 offset + chunk == len(input_ids) 时送入 logits_indices 采样首 Token
+  │
+  ▼  Paged Batched Decode（每步每请求 +1 token，命中分桶 CUDA Graph 或 Eager）
+  │     └─ [Bonus] 若 allocate(1) 经 evict() 后仍失败 ──▶ Retraction 抢占回退
+  │
+  ▼  请求结束 (_finish_request)
+        ├─ dec_lock_ref(last_node)            ──▶ 释放前缀锁并刷新 last_access
+        ├─ insert_and_return(input_ids + output_ids, page_table)
+        │     └─ 仅将树中已存在且物理页号不同的 redundant_pages 归还 pool.free()
+        └─ SSE 末帧 / JSON 响应返回 usage.cache_hit_tokens；/cache_stats 实时汇总
+</code></pre>
+<h3 id="13-精确核定-qwenqwen3-8b-在-nvidia-l4-上的静态显存切分">1.3 精确核定 <code>Qwen/Qwen3-8B</code> 在 NVIDIA L4 上的静态显存切分</h3>
+<p>在 <code>miniengine/engine.py</code> 的 <code>Engine.__init__</code> 中，系统先在 <code>meta</code> 设备构建 <code>CausalLM(config)</code> 并用 <code>load_weights()</code> 将 safetensors 直接加载至 GPU，随后由 <code>_compute_kv_pool_bytes()</code> 按三级优先级解析 KV 池字节预算（<code>--kv-pool-gb</code> 优先，其次 <code>--mem-fraction-static</code>，最后回退至 <code>free - activation_reserve_gb</code>），再交由 <code>KVMemoryPool.from_budget()</code> 切分物理页。</p>
+<div class="formula-card">
+<div class="box-label">基准显存账本 · Qwen/Qwen3-8B @ NVIDIA L4 (24 GB)，`--mem-fraction-static 0.85 --page-size 32`</div>
+<ol>
+<li>
+<p><strong>模型架构超参数</strong>（BF16 精度，单元素 $b = 2\text{ B}$）：</p>
+<ul>
+<li>层数 $L = 36$，隐藏维 $H = 4096$，SwiGLU 中间维 $d_{\text{inter}} = 12288$；</li>
+<li>Query 头数 $H_q = 32$，KV 头数 $H_{\text{kv}} = 8$（GQA 分组比 $4:1$），单头维 $d_h = 128$，词表 $V = 151{,}936$。</li>
+</ul>
+</li>
+<li>
+<p><strong>单 Token 与单页 KV 字节数</strong>（对应 <code>KVMemoryPool.from_budget</code> 第 175–177 行）：
+\[m_{\text{KV}} = 2 \cdot L \cdot H_{\text{kv}} \cdot d_h \cdot b = 2 \times 36 \times 8 \times 128 \times 2 = 147{,}456\text{ B} = \mathbf{144\text{ KiB}}\]
+\[\text{Bytes}_{\text{page}}(P = 32) = 32 \times 147{,}456\text{ B} = 4{,}718{,}592\text{ B} = \mathbf{4.5\text{ MiB}}\]</p>
+</li>
+<li>
+<p><strong>静态 KV 池容量与可用页数</strong>（与 <code>engine.py</code> 按十进制 $1\text{ GB} = 10^9\text{ B}$ 口径一致）：</p>
+<ul>
+<li>静态总配额：$24.0\text{ GB} \times 0.85 = 20.4\text{ GB}$；</li>
+<li><code>Qwen/Qwen3-8B</code> 约 $8.19\text{B}$ 参数，BF16 权重及基础 CUDA 上下文占 <code>used = total - free ≈ 16.4 GB</code>；</li>
+<li>分配给 <code>KVMemoryPool</code> 的字节预算：$\text{Bytes}_{\text{budget}} = 20.4 - 16.4 = \mathbf{4.0\text{ GB}}$；</li>
+<li>物理页总数：
+\[N_{\text{pages}} = \left\lfloor \frac{4.0 \times 10^9}{4{,}718{,}592} \right\rfloor = 847\text{ 页}\]</li>
+<li>扣除 <code>KVMemoryPool.SCRATCH_PAGE = 0</code>（专用于 CUDA Graph 填充写入的保留页），实际可用池容量为：
+\[N_{\text{usable}} = 847 - 1 = \mathbf{846\text{ 页}}, \qquad C_{\text{tokens}} = 846 \times 32 = \mathbf{27{,}072\text{ tokens}}\]</li>
+</ul>
+</li>
+<li>
+<p><strong>动态激活显存红线</strong>：</p>
+<ul>
+<li>$24.0\text{ GB} - 20.4\text{ GB} = \mathbf{3.6\text{ GB}}$ 为全部非静态显存余量；</li>
+<li>扣除 FlashInfer 工作区（<code>--flashinfer-workspace-mb 128</code>，即 $128\text{ MB}$）、CUDA Graph 捕获池与 PyTorch 缓存分配器碎片后，可供单步前向瞬时激活使用的安全上限仅约 <strong>$2.5\text{–}3.0\text{ GB}$</strong>。</li>
+</ul>
+</li>
+</ol>
+</div>
+<hr>
+<h2 id="part-2-part-achunked-prefill-数学推导与跨块内核实现"><span class="step-badge">Part 2</span> Part A：Chunked Prefill 数学推导与跨块内核实现</h2>
+<h3 id="21-逐算子推导为什么未分块-packed-prefill-会直接击穿-l4-显存">2.1 逐算子推导：为什么未分块 Packed Prefill 会直接击穿 L4 显存？</h3>
+<p>在 Milestone 2 中，<code>engine.py</code> 的 <code>paged_batched_prefill</code> 将所有准入请求拼成单个打包张量 <code>input_ids</code>（形状 <code>(1, T)</code>，其中 $T = \sum_{i=1}^{B} L_i$）送入 <code>CausalLM.forward</code>。即便 FlashInfer 与 FlashAttention 通过分块 Online Softmax 将注意力分数矩阵的空间复杂度从 $O(H_q T^2)$ 压至 $O(T)$，逐层检查 <code>miniengine/model.py</code> 即可发现，<strong>Transformer 块内的线性投影、FP32 RMSNorm 与 SwiGLU 中间激活仍严格随 $T$ 线性膨胀</strong>。</p>
+<div class="formula-card">
+<div class="box-label">推导 1 · `miniengine/model.py` 单步 Packed Prefill 峰值激活显存与 OOM 阈值</div>
+<p>考察 <code>TransformerBlock.forward</code> 在处理打包长度 $T$（<code>bsz = 1, seq_len = T</code>）时同时存活的瞬时张量（<code>Qwen3-8B</code>，$H = 4096, d_{\text{inter}} = 12288, H_q = 32, d_h = 128$，BF16 $b = 2\text{ B}$）：</p>
+<ol>
+<li>
+<p><strong>SwiGLU MLP 峰值（<code>MLP.forward</code> 第 422 行）</strong>：
+执行 <code>self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))</code> 时，Python 在求值乘法运算符 <code>*</code> 之前必须同时持有 <code>gate_proj(x)</code>、<code>F.silu(...)</code>、<code>up_proj(x)</code> 及乘积输出共 <strong>4 个</strong>形状为 $(1, T, d_{\text{inter}})$ 的 BF16 张量：
+\[\text{Bytes}_{\text{MLP}}(T) = 4 \times T \times 12{,}288 \times 2\text{ B} = 98{,}304\,T\text{ B} = \mathbf{96\,T\text{ KiB}}\]</p>
+</li>
+<li>
+<p><strong>Attention 投影、FP32 QK-Norm 与 RoPE 临时拷贝（<code>Attention.forward</code> 第 299–330 行）</strong>：</p>
+<ul>
+<li><code>q</code> 占 $T \times 4096 \times 2\text{ B} = 8\,T\text{ KiB}$；<code>k</code> 与 <code>v</code> 各占 $T \times 1024 \times 2\text{ B} = 2\,T\text{ KiB}$；</li>
+<li><code>RMSNorm.forward</code>（第 108 行）为防 BF16 平方均值精度坍塌，强制执行 <code>x = x.to(torch.float32)</code>，<code>q_norm(q)</code> 瞬间分配 FP32 张量及平方中间态，占 $2 \times T \times 4096 \times 4\text{ B} = 32\,T\text{ KiB}$；</li>
+<li><code>apply_rotary_emb</code> 内的 <code>_rotate_half(x)</code> 切分拼接以及 <code>q_v = q[0].transpose(0, 1).contiguous()</code> 再分配约 $20\,T\text{ KiB}$ 临时缓冲：
+\[\text{Bytes}_{\text{Attn-tmp}}(T) \approx \mathbf{64\,T\text{ KiB}}\]</li>
+</ul>
+</li>
+<li>
+<p><strong>残差流与 Pre-Norm FP32 升维（<code>TransformerBlock.forward</code> 第 449–459 行）</strong>：
+<code>residual</code> 与 <code>hidden</code> 各占 $8\,T\text{ KiB}$，<code>input_layernorm</code> / <code>post_attention_layernorm</code> 的 FP32 转换再占 $16\,T\text{ KiB}$：
+\[\text{Bytes}_{\text{resid}}(T) \approx \mathbf{32\,T\text{ KiB}}\]</p>
+</li>
+<li>
+<p><strong>LM Head 显存豁免验证（<code>CausalLM.forward</code> 第 587–593 行）</strong>：
+由于 <code>engine.py</code> 传入了 <code>logits_indices = (cu[1:] - 1).long()</code>，模型在 <code>lm_head</code> 之前先用 <code>hidden[0].index_select(0, logits_indices)</code> 仅抽取每条序列的末位隐状态，避免了实例化形状为 $(1, T, 151936)$ 的巨型 Logits 张量（否则单这一步就要额外吞掉 $296.75\,T\text{ KiB}$，在 $T = 32768$ 时高达 $9.7\text{ GiB}$）。</p>
+</li>
+</ol>
+<p><strong>合计单步峰值瞬时激活占用</strong>：
+\[\text{Bytes}_{\text{act}}^{\text{peak}}(T) \approx (96 + 64 + 32)\,T\text{ KiB} = \mathbf{192\,T\text{ KiB}} \approx 0.1875\,T\text{ MiB}\]</p>
+<p>由此立即得到 <strong>NVIDIA L4（可用激活余量 $M_{\text{act}} \approx 2.5\text{–}3.0\text{ GiB}$）的临界 OOM 打包 Token 数</strong>：
+\[T_{\text{OOM}} = \frac{M_{\text{act}}}{192\text{ KiB}} \approx \frac{2.5\text{–}3.0 \times 1024^2\text{ KiB}}{192\text{ KiB}} \approx \mathbf{13{,}650\text{–}16{,}384\text{ tokens}}\]</p>
+<ul>
+<li>当未分块（<code>--prefill-chunk-size 0</code>）且同时准入如 4 条 4096-token 或 8 条 2048-token 以上提示词（$T \ge 16{,}384$，峰值激活 $\ge 3.0\text{ GiB}$；若 $T = 24{,}576$ 则达 $4.5\text{ GiB}$），PyTorch CUDA 分配器瞬间崩溃抛出 <code>torch.OutOfMemoryError</code>；</li>
+<li>启用 <code>--prefill-chunk-size 512</code> 锁死 $T \le C = 512$ 后，MLP 峰值跌至 $48\text{ MiB}$，整步瞬时激活仅 <strong>$96\text{ MiB}$</strong>（含碎片与工作区 $< 220\text{ MiB}$），<strong>彻底与 Prompt 长度 $L$ 及并发度 $B$ 解耦</strong>。</li>
+</ul>
+</div>
+<h3 id="22-roofline-第一性原理严格证明---prefill-chunk-size-的甜点区选型">2.2 Roofline 第一性原理：严格证明 <code>--prefill-chunk-size</code> 的甜点区选型</h3>
+<p><code>milestone3.md</code> 明确要求在报告中给出选择 <code>chunk_size</code> 与 <code>input_len</code> 的工程推理。仅定性说“太小启动开销大、太大 OOM”远远不够——借助 GPU Roofline 模型与跨块 KV 重读方程，可以精确算出 NVIDIA L4 上 <code>chunk_size</code> 的理论下界与上界。</p>
+<div class="formula-card">
+<div class="box-label">推导 2 · 分块大小 $C$ 的双重下界（L4 Roofline 拐点）与 KV 重读放大律</div>
+<p>设单条 Prompt 长度为 $L$，按分块预算 $C$ 切分为 $K = \lceil L / C \rceil$ 个连续块（第 $k$ 块包含 $C$ 个新 Query Token，上下文总 KV 长度为 $kC$）：</p>
+<ol>
+<li>
+<p><strong>线性层权重重读与 Roofline 拐点约束（决定 $C$ 的硬下界）</strong>：
+每一次分块前向都必须将全部 $P$ 个模型参数（BF16 下 $2P$ 字节）从 GDDR6 完整读入片上计算单元一次，同时执行 $2 P C$ 次浮点运算。因此单块线性层的算术强度恰好等于分块大小 $C$：
+\[I_{\text{chunk}}(C) = \frac{2 P C}{2 P} = C\text{ FLOPs/Byte}\]
+核对 <strong>NVIDIA L4</strong> 硬件算术强度拐点（Ridge Point）：
+\[I_{\text{ridge}}^{\text{L4}} = \frac{F_{\text{peak}}^{\text{L4}}}{B_{\text{mem}}^{\text{L4}}} = \frac{121 \times 10^{12}\text{ FLOP/s}}{300 \times 10^{9}\text{ B/s}} \approx \mathbf{403.3\text{ FLOPs/Byte}}\]</p>
+<ul>
+<li><strong>当 $C < 403$</strong>（例如 $C = 64$ 或 $128$）：Prefill 被迫从计算受限区<strong>跌落回显存带宽受限区</strong>！单条 4096-token Prompt 被切成 32–64 块，每块都要重读一遍 $16.4\text{ GB}$ 权重（总权重流量高达 $0.5\text{–}1.0\text{ TB}$），叠加数十次 Python 元数据构建与 FlashInfer <code>plan()</code> 发射，TTFT 与总吞吐急剧劣化。</li>
+<li><strong>当 $C \ge 512 > 403.3$</strong>：每一块均稳居 Tensor Core 计算受限区，权重读取耗时被矩阵乘算力完全掩盖，且 $K$ 次前向的总计算量 $\sum_{k=1}^K 2PC = 2PL$ 与未分块完全相等！</li>
+</ul>
+</li>
+<li>
+<p><strong>跨块 Attention KV 重复读取放大（Prefix Re-read Amplification）</strong>：
+第 $k$ 块在计算 Attention 时，必须从池中重读前 $k-1$ 块及本块共 $kC$ 个 Token 的 KV。全 Prompt 累计从显存读取的 KV 总字节数为：
+\[\text{Bytes}_{\text{KV-read}}(L, C) = m_{\text{KV}} \sum_{k=1}^{K} k C = m_{\text{KV}} C \cdot \frac{K(K+1)}{2} \approx \frac{m_{\text{KV}} L^2}{2 C} + \frac{m_{\text{KV}} L}{2}\]
+对比 L4 上单块权重读量 $2P \approx 16.4\text{ GB}$：当 $L = 4096, C = 512$（$K = 8$）时，累计 KV 读量为 $144\text{ KiB} \times 512 \times 36 \approx 2.65\text{ GiB}$，在 300 GB/s 带宽下仅占 ~8.8 ms，相对 4096-token Prefill 总算力耗时（$\frac{2 \times 8.19\text{B} \times 4096}{121\text{T}} \approx 554\text{ ms}$）占比不足 $2\%$。</p>
+</li>
+<li>
+<p><strong>综合选型区间</strong>：
+\[\underbrace{I_{\text{ridge}}^{\text{L4}} \approx 403}_{\text{保持计算受限下界}} \;<\; C^* \;<\; \underbrace{\frac{M_{\text{act}}^{\text{safe}}}{192\text{ KiB}}}_{\text{单步安全激活上界}}\]
+<strong>结论</strong>：在 NVIDIA L4 + <code>Qwen/Qwen3-8B</code> 上，<strong>$C = 512$ 或 $1024$ 是严密推导出的甜点区</strong>——既高于 L4 的 403.3 Roofline 拐点实现无回归吞吐，又将峰值激活压制在 $100\text{–}200\text{ MiB}$ 内彻底杜绝 OOM，并使每步 Prefill 切片时长短到足以避免阻塞并发 Decode。</p>
+</li>
+</ol>
+</div>
+<p>下表汇总不同 <code>chunk_size</code> 区间的定量表现，可直接作为报告分析框架：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left"><code>--prefill-chunk-size</code></th>
+<th style="text-align:left">L4 算术强度状态</th>
+<th style="text-align:left">激活显存峰值</th>
+<th style="text-align:center">4K Prompt 分块数 $K$</th>
+<th style="text-align:left">累计 KV 重读量（$L=4096$）</th>
+<th style="text-align:left">吞吐 / TTFT / TPOT 表现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong><code>64</code> / <code>128</code></strong>（过小）</td>
+<td style="text-align:left">严重带宽受限（$C \ll 403$）</td>
+<td style="text-align:left">~12–24 MiB</td>
+<td style="text-align:center">64 / 32</td>
+<td style="text-align:left">19.2 / 9.7 GiB</td>
+<td style="text-align:left">权重重读与 <code>plan()</code> 开销剧增，TTFT 与吞吐显著回归</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong><code>512</code> / <code>1024</code></strong>（甜点区）</td>
+<td style="text-align:left">计算受限（$C > 403$）</td>
+<td style="text-align:left">~96–192 MiB</td>
+<td style="text-align:center">8 / 4</td>
+<td style="text-align:left">2.65 / 1.47 GiB</td>
+<td style="text-align:left"><strong>无回归</strong>：吞吐、TTFT 与未分块基线持平，且完全防 OOM</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong><code>4096+</code> 或 <code>0</code></strong>（过大/关闭）</td>
+<td style="text-align:left">计算受限，无分块</td>
+<td style="text-align:left">高并发 $T \ge 16\text{K}$ 时 $\ge 3\text{ GiB}$</td>
+<td style="text-align:center">1</td>
+<td style="text-align:left">0.59 GiB（单次）</td>
+<td style="text-align:left">长输入高并发直接触发 <strong>CUDA OOM</strong>；长步阻塞在途 Decode 推高 TPOT p99</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="23-跨块注意力与不对称-qk-元数据精确对齐">2.3 跨块注意力与不对称 Q/K 元数据精确对齐</h3>
+<p>实现 Chunked Prefill 绝不是对切片各自独立做前向——<strong>第 $k$ 块的 Query 必须能够关注到「Radix 命中前缀 + 前 $k-1$ 块 + 第 $k$ 块自身」的全部 KV</strong>。下面以一条 $L = 1024$ 的 Prompt（Radix 命中前 $256$ tokens = 8 页 <code>P0..P7</code>，设置 <code>--prefill-chunk-size 512</code>，<code>page_size = 32</code>）为例，追踪完整坐标映射：</p>
+<pre><code class="hljs language-text">全局 Token 区间:   [0 .......... 255]  [256 ................ 767]  [768 ........ 1023]
+                   |◀── Radix 命中 ──▶|  |◀─────── Chunk 1 ───────▶|  |◀─── Chunk 2 ───▶|
+物理页分配动作:     借用 P0..P7 (已锁)    增量申请 P8..P23 (16 页)     增量申请 P24..P31 (8 页)
+
+▶ Step 1 · Chunk 1 (offset = 256, chunk_len = 512, kv_len = 768):
+  • input_ids      = req.input_ids[256 : 768]              (q_len = 512)
+  • position_ids   = [256, 257, ..., 767]                  (全局坐标，严禁归零!)
+  • KV 写入坐标    = slot 256 .. 767 (落入 P8 .. P23)
+  • Attention 读表 = P0 .. P23 全长 768 个 KV              (kv_len = 768 &gt; q_len = 512)
+  • 因果掩码语义   = 右下角对齐 (query i 位于全局 256+i，可见 keys 0 .. 256+i)
+  • 采样与状态更新 = 768 &lt; 1024 → 不进 logits_indices，不采样；s.cache_seq_len = 768
+
+▶ Step 2 · Chunk 2 (offset = 768, chunk_len = 256, kv_len = 1024):
+  • input_ids      = req.input_ids[768 : 1024]             (q_len = 256)
+  • position_ids   = [768, 769, ..., 1023]
+  • KV 写入坐标    = slot 768 .. 1023 (落入 P24 .. P31)
+  • Attention 读表 = P0 .. P31 全长 1024 个 KV             (kv_len = 1024 &gt; q_len = 256)
+  • 采样与状态更新 = 1024 == 1024 → 末位入 logits_indices，采样首 Token；进入 running 队列!
+</code></pre>
+<div class="intuition-box">
+<div class="box-label">源码改造清单 · 从 M2 对称 Prefill 到 M3 不对称 Chunked Prefill</div>
+<p>对比 <code>miniengine/engine.py</code> 现有代码（第 520–647 行），Part A 需精确重构以下 5 处不变量：</p>
+<ol>
+<li><strong>区分 <code>q_len</code> 与 <code>kv_len</code></strong>：在 M2 中每个请求满足 <code>q_len == kv_len == len(r.input_ids)</code>。在 M3 中，对每个参与本步分块的请求 $i$，令 <code>offset_i = s.cache_seq_len</code>（初始为 <code>matched_tokens</code>），<code>q_len_i = chunk_len_i</code>，则 <strong><code>kv_len_i = offset_i + q_len_i</code></strong>。</li>
+<li><strong>增量页分配（显存压力兜底）</strong>：每次分块前仅按 <code>need = pool.pages_needed(kv_len_i) - len(s.page_table)</code> 增量申请新页并 <code>extend</code> 至 <code>s.page_table</code>，而非一次索要完整 Prompt 页数。这使多个长 Prompt 能够在有限池内交替推进，并配合 Part B 的 LRU 驱逐和已完结请求释放逐步回收页面。</li>
+<li><strong>FlashInfer 后端（<code>_fi_kwargs_prefill</code>）不对称构造</strong>：
+<ul>
+<li><code>qo_indptr = _to_int32_cumsum(q_lens, device)</code>（基于 <strong>Query 块长</strong> <code>q_lens</code>）；</li>
+<li><code>batch_indices = [b for b, qn in enumerate(q_lens) for _ in range(qn)]</code>，<code>positions = [off + p for off, qn in zip(offsets, q_lens) for p in range(qn)]</code>（<code>append_paged_kv_cache</code> 必须按<strong>全局位置偏移</strong>写入新 KV）；</li>
+<li><code>page_counts = [pool.pages_needed(kvl) for kvl in kv_lens]</code>，<code>kv_indices</code> 取每个请求 <code>s.page_table[:pc]</code>，<code>kv_last_page_len = [((kvl - 1) % ps) + 1 for kvl in kv_lens]</code>（基于 <strong>总 KV 长度</strong> <code>kv_lens</code>）；</li>
+<li><code>wrapper.plan(..., causal=True)</code> 在 $L_q < L_k$ 时自动采用<strong>右下角因果对齐（Bottom-Right Causal Alignment）</strong>，第 $j$ 个 Query 精准关注 $0 \dots (L_k - L_q + j) = 0 \dots (\text{offset} + j)$。</li>
+</ul>
+</li>
+<li><strong>FlashAttention 后端（<code>_fa_kwargs_prefill</code>）不对称构造</strong>：
+<ul>
+<li><code>cu_seqlens_q = _cu_seqlens(q_lens, device)</code>，但 <strong><code>cu_seqlens_k = _cu_seqlens(kv_lens, device)</code></strong>（不再复用同一个 <code>cu</code>！）；</li>
+<li><code>slot_mapping</code> 按全局位置 <code>pos ∈ range(offset, offset + q_len)</code> 计算 <code>page_table[pos // ps] * ps + pos % ps</code>；<code>flash_attn_varlen_func(..., causal=True)</code> 同样默认右下角因果对齐。</li>
+</ul>
+</li>
+<li><strong>选择性 <code>logits_indices</code> 与调度器预算切分</strong>：
+<ul>
+<li>仅当某请求在本步完成最后一个分块（<code>offset_i + q_len_i == len(req.input_ids)</code>）时，才将其末位打包下标 <code>cu_q[i+1] - 1</code> 加入 <code>logits_indices</code> 并执行 <code>sample_token</code>；若本步所有请求均为中间分块，可跳过 <code>lm_head</code>（<code>logits_indices</code> 为空）直接返回！</li>
+<li><strong>附带修复 M2 调度器隐性 Bug</strong>：观察 <code>scheduler.py</code> 第 199–206 行，M2 的准入循环检查 <code>pool.num_free &lt; pool.pages_needed(...)</code> 时<strong>未累加本轮已准入请求的预留页数 <code>reserved_pages</code></strong>，并发准入多条请求可能超发导致 <code>allocate</code> 报错。M3 调度器中必须维护 <code>avail = pool.num_free + evictable_pages - reserved_pages</code> 与单步剩余令牌预算 <code>budget = prefill_chunk_size</code>。</li>
+</ul>
+</li>
+</ol>
+</div>
+<div class="interactive-widget" data-widget="cs349d-attn-matrix"></div>
+<div class="intuition-box">
+<div class="box-label">Hands-On Guide · 对照内核差异理解 MiniEngine 双后端</div>
+<p>在上方交互图谱中切换 <strong>FlashInfer</strong> 与 <strong>FlashAttention-4</strong> 标签页：</p>
+<ul>
+<li>点击 <strong>FlashInfer</strong>：观察其如何通过统一 Block-Sparse 元数据（<code>qo_indptr</code> + <code>kv_indptr/kv_indices/kv_last_page_len</code>）同时表达变长 Ragged Prefill、Paged KV 以及小页（<code>page_size = 16 / 32</code>）与共享前缀树，这正是 <code>miniengine</code> 将 <code>--attention-backend</code> 默认设为 <code>flashinfer</code> 且在 L4 选用 <code>--page-size 32</code> 的底层原因（而标准 <code>flash_attn</code> 2.x 二进制包要求 <code>page_size % 256 == 0</code>，在小序列下碎片过大）。</li>
+<li>顺带点击 <strong>Marconi</strong>：对比纯 Transformer KV 页可任意按页切片复用（Part B RadixCache）与 Mamba/SSM 线性状态原地覆写不可切片的本质差异（<a href="../lec11-hybrid-llms/">Lecture 11</a>）。</li>
+</ul>
+</div>
+<h3 id="24-part-a-验收目标与实验设计规范">2.4 Part A 验收目标与实验设计规范</h3>
+<p>根据 <code>milestones/milestone3.md</code>，Part A 需在 L4 + <code>Qwen/Qwen3-8B</code> 上完成三项验证：</p>
+<ol>
+<li><strong>CLI 标志</strong>：新增 <code>--prefill-chunk-size N</code>（<code>N = 0</code> 表示禁用分块，走 Milestone 2 单次全量打包路径）。</li>
+<li><strong>OOM 规避实证</strong>：构造一组在 <code>--prefill-chunk-size 0</code> 下触发 CUDA OOM（例如增大 <code>--input-len 4096</code> 或 <code>6144</code> 并提高 <code>--concurrencies 8</code> / <code>16</code>，使单步打包 $T > T_{\text{OOM}} \approx 16{,}000$）、而启用 <code>--prefill-chunk-size 512</code> 后完整跑通的 <code>bench_serving</code> 配置；同时截取服务端 <code>CUDA out of memory</code> 异常日志、客户端 HTTP 5xx / 流式断连报错，以及分块成功输出的对照截图。</li>
+<li><strong>无回归验证（吞吐、延迟与精度）</strong>：选择<strong>真正触发多分块且未分块基线尚不 OOM</strong> 的配置（例如 <code>--prefill-chunk-size 512</code> 搭配 <code>--input-len 4096</code>，每请求切约 8 块；以及默认 WildChat 负载 <code>1024 in / 512 out</code>），在并发度 <code>1 / 4 / 16</code> 下对比 <code>--prefill-chunk-size 0</code> 与 <code>512</code> 的吞吐量、TTFT p50/p99、TPOT p50/p99，并运行 <code>bench_accuracy --dataset mmlu</code> 验证准确率在噪声误差范围内完全一致。</li>
+</ol>
+<hr>
+<h2 id="part-3-part-b页对齐-radix-prefix-cache-与并发防驱逐状态机"><span class="step-badge">Part 3</span> Part B：页对齐 Radix Prefix Cache 与并发防驱逐状态机</h2>
+<h3 id="31-四项核心架构约束与页对齐硬件铁律">3.1 四项核心架构约束与“页对齐”硬件铁律</h3>
+<p><code>miniengine/radix_cache.py</code> 给出了官方骨架，Part B 要求实现「Token 前缀 → 物理 KV 页」映射并满足四项不可违背的约束：</p>
+<ol>
+<li><strong>强制页粒度对齐（Page-Granular Matching）</strong>：绝不允许半页共享；</li>
+<li><strong>同时缓存 Prompt 与生成输出（Prompt + Generation）</strong>：请求完成后将 <code>input_ids + output_ids</code> 的完整页对齐前缀写回缓存树，使多轮对话的下一轮能够直接命中上一轮的助手回复；</li>
+<li><strong>与空闲池协同驱逐（Eviction-on-Allocate）</strong>：缓存树持有的物理页不在 <code>pool._free</code> 中；<code>KVMemoryPool.allocate()</code> 在空闲页不足时先触发 <code>radix_cache.evict()</code>，仅在驱逐后仍不足时才抛出 <code>RuntimeError</code>；</li>
+<li><strong>锁定在途借用页（Pin In-Flight Matches）</strong>：通过 <code>inc_lock_ref</code> / <code>dec_lock_ref</code> 保护运行期请求借用的整条路径，杜绝执行中被 LRU 驱逐。</li>
+</ol>
+<p>为什么 <code>radix_cache.py</code> 强制要求每个 <code>RadixNode</code> 满足以下不变量？</p>
+<p>\[\text{len}(\text{node.key}) \bmod \text{page\_size} == 0, \qquad \text{len}(\text{node.pages}) == \frac{\text{len}(\text{node.key})}{\text{page\_size}}\]</p>
+<p>从 HBM 物理寻址与写操作语义可以一眼看穿<strong>半页共享的硬件级灾难</strong>：
+设 <code>page_size = 32</code>，请求 A 的 Prompt 长 50 tokens，填满整页 <code>P5</code>（Token 0–31）和半满尾页 <code>P9</code>（Token 32–49，剩余 12 个空槽）。若允许请求 B 共享半满的 <code>P9</code>：</p>
+<ul>
+<li><strong>静默写写覆写（Silent HBM Data Corruption）</strong>：当请求 B 在位置 50 之后分叉出不同提问或进入 Decode 追加新 Token 时，它在内核中计算出的写入槽位是 <code>slot = P9 * 32 + 50 % 32 = P9 * 32 + 18</code>。与此同时，请求 A 在 Decode 首步同样向 <code>P9</code> 的第 18 号槽位写入它的生成 Token！两路并发的 <code>append_paged_kv_cache</code> / <code>index_copy_</code> 会直接在 HBM 物理地址上互相覆盖 K/V 向量，模型输出瞬间乱码，却<strong>不会抛出任何 CUDA 报错</strong>。</li>
+<li><strong>页回收与内核元数据冲突</strong>：<code>KVMemoryPool.free()</code> 只能以整页粒度回收，FlashInfer 的 <code>kv_last_page_len</code> 也要求每条运行中序列独占自身尾页的可写尾巴。</li>
+</ul>
+<p>因此，<code>match_prefix</code> 与 <code>insert_and_return</code> 均只操作整页倍数 $\lfloor L / P \rfloor P$。请求尾部不足一整页的余数（至多 $P - 1 = 31$ 个 Token）永远留在请求自己的私有尾页中重算，换取 100% 写入安全与零拷贝共享。</p>
+<h3 id="32-页边界节点分裂锁传播与并发重复页消歧">3.2 页边界节点分裂、锁传播与并发重复页消歧</h3>
+<p>在 <code>RadixNode</code> 中，子节点字典 <code>children</code> 以<strong>首完整页的 Token 元组 <code>tuple(key[:page_size])</code></strong> 为键（因为所有节点边长均为 <code>page_size</code> 的正整数倍，任何公共前缀比较都以整页为原子步长）。追踪以下包含 <strong>分裂 → 加锁 → 局部驱逐 → 并发插入消歧</strong> 的完整状态机（设 <code>page_size = 32</code>）：</p>
+<pre><code class="hljs language-text">[状态 1 · 初始树] 请求 R1 完成（96 tokens = 3 页 [P5, P9, P12]），已插入树中：
+  root
+   └── Node A: key=[t0..t95] (3 页), pages=[P5, P9, P12], ref_count=0, last_access=10.1
+
+[状态 2 · 节点中部失配触发分裂] 请求 R2 到达，Prompt 为 [t0..t63, u64..u80]（命中前 64 tok = 2 页）：
+  1. match_prefix 发现 R2 与 Node A 的公共页对齐前缀 common = 64 &lt; len(Node A.key) = 96。
+  2. 立即在 offset = 64 处执行 _split_node(Node A, 64)，拆成父节点 A1（2 页）+ 子节点 A2（1 页）！
+  3. match_prefix 返回 MatchResult(matched_pages=[P5, P9], matched_tokens=64, last_node=A1)。
+  4. 调度器调用 inc_lock_ref(A1) 沿 parent 指针向上递增 ref_count：
+
+  root
+   └── Node A1: key=[t0..t63],  pages=[P5, P9], ref_count=1  ◀── R2 锁定（不可驱逐）
+         └── Node A2: key=[t64..t95], pages=[P12], ref_count=0, last_access=10.1  ◀── 未命中尾部，仍可驱逐！
+
+[状态 3 · 池空闲页耗尽，触发 evict(1)]
+  • 最小堆仅收集「叶子且 ref_count == 0」节点：Node A2 入堆，弹出后摘除并 pool.free([P12])。
+  • 检查父节点 A1：虽已成为新叶子，但 A1.ref_count == 1 &gt; 0 ──▶ 严禁入堆，R2 的借用页绝对安全！
+
+[状态 4 · R2 完成（总长 136 tok，对齐 128 tok = 4 页，page_table = [P5, P9, P21, P22, P23]）]
+  1. 调度器先调用 dec_lock_ref(A1)：A1.ref_count 降回 0，同时刷新路径上所有节点的 last_access = now。
+  2. 调用 insert_and_return(full_tokens[:128], page_table[:4])：
+     • 前 2 页匹配 Node A1：对比 tree_pg 与 caller_pg，均为 [P5, P9]（相等 → 这是借用页，非冗余页！）。
+     • 若此前有并发请求 R3 在冷启动期同时算了 [u64..u127] 并抢先插入了 [P30, P31]，则此处检测到
+       caller_pg (P21, P22) != tree_pg (P30, P31) → 保留树中原页 [P30, P31]，将 [P21, P22] 收入 redundant_pages！
+     • 若无并发冲突，则新建子节点 Node B(key=[u64..u127], pages=[P21, P22], ref_count=0)。
+  3. 调度器释放：pool.free(redundant_pages) + 释放未对齐的私有尾页 pool.free(page_table[4:])（即 P23）！
+</code></pre>
+<div class="callout">
+<p><strong>避坑指南 · 三个最容易导致生产级崩溃的工程细节</strong></p>
+<ol>
+<li><strong>为什么必须在 <code>match_prefix</code> 阶段就分裂节点（SGLang 标准设计）？</strong>
+若不在 <code>match_prefix</code> 中分裂而直接锁定原 3 页节点 <code>Node A</code>，则未命中的第 3 页 <code>P12</code> 也会被迫继承 <code>ref_count = 1</code>，导致大量根本没被借用的尾部页白白锁死不可驱逐，在 L4 仅 846 页的紧张池容量下迅速引发假 OOM。分裂后仅锁精准前缀 <code>A1</code>，尾节点 <code>A2</code> 立即可被 LRU 回收。</li>
+<li><strong>绝不能把借用页塞进 <code>redundant_pages</code> 释放！</strong>
+只有当某页在树中已有对应前缀且 <strong><code>caller_pg != tree_pg</code></strong>（并发冷启动请求重复计算了同一前缀，各自分配了不同物理页）时，才应将 <code>caller_pg</code> 放入 <code>redundant_pages</code> 交由调度器归还池中。若 <code>caller_pg == tree_pg</code>，说明该页正是请求起初从树中借来的，归还它会直接造成 <strong>Double Free 与跨请求数据破坏</strong>。</li>
+<li><strong>别忘了释放请求末端的未对齐尾页，并同步暴露 <code>pool.num_evictable</code>！</strong>
+<ul>
+<li>当请求结束时，<code>page_table</code> 总长度为 <code>ceil(L_total / ps)</code>，而 <code>insert_and_return</code> 只接管前 <code>n_aligned = L_total // ps</code> 个完整页。如果 <code>L_total % ps != 0</code>，最后一个半满私有页 <code>page_table[n_aligned:]</code> <strong>未被插入树中</strong>，必须显式调用 <code>pool.free(page_table[n_aligned:])</code>，否则每结束一条非对齐请求就永久泄漏 1 页！</li>
+<li>核对 <code>miniengine/server.py</code> 第 90 行：<code>/cache_stats</code> 端点会读取 <code>getattr(pool, &quot;num_evictable&quot;, 0)</code>。因此在 <code>KVMemoryPool</code> 中应实现 <code>@property def num_evictable(self) -&gt; int</code>，直接转发 <code>self.radix_cache.num_evictable_pages() if self.radix_cache else 0</code>，确保观测指标全部点亮。</li>
+</ul>
+</li>
+</ol>
+</div>
+<h3 id="33-kvmemorypool-与-radixcacheevict-的物理页守恒与级联驱逐">3.3 <code>KVMemoryPool</code> 与 <code>RadixCache.evict()</code> 的物理页守恒与级联驱逐</h3>
+<p>引入 RadixCache 后，<code>KVMemoryPool</code> 中全部 $N_{\text{pages}}$ 个物理页在任意时刻必须严格满足<strong>零泄漏、零重叠的集合划分不变量</strong>：</p>
+<p>\[N_{\text{pages}} = \underbrace{1}_{\text{SCRATCH\_PAGE}} + \underbrace{|\texttt{pool.\_free}|}_{\text{立即可分配}} + \underbrace{N_{\text{inflight\_priv}}}_{\text{在途请求私有页}} + \underbrace{N_{\text{cached\_locked}}}_{\text{树中 } \texttt{ref\_count}>0} + \underbrace{N_{\text{cached\_evictable}}}_{\text{树中 } \texttt{ref\_count}=0}\]</p>
+<ul>
+<li><strong>按需驱逐接入点</strong>：在 <code>KVMemoryPool.allocate(num_pages)</code> 中，当 <code>len(self._free) &lt; num_pages</code> 时计算缺口 <code>deficit = num_pages - len(self._free)</code>；若已挂载 <code>self.radix_cache</code>，先执行 <code>self.radix_cache.evict(deficit)</code> 将最久未用的页面还入 <code>_free</code>，随后再复核 <code>len(self._free) &lt; num_pages</code>，仍不足才抛出 <code>RuntimeError</code>。</li>
+<li><strong>最小堆级联 LRU 驱逐算法</strong>：<code>evict(n_pages_needed)</code> 使用按 <code>(last_access, tie_breaker, node)</code> 排序的最小堆，初始收集所有<strong>无子节点且 <code>ref_count == 0</code> 且非 <code>root</code></strong> 的叶节点。每弹出一个叶节点：
+<ol>
+<li>从 <code>parent.children</code> 摘除该节点；</li>
+<li>调用 <code>pool.free(leaf.pages)</code> 归还物理页，并递减 <code>_num_cached_pages</code>、累加 <code>metrics.total_evicted_pages</code>；</li>
+<li><strong>向上级联</strong>：若 <code>parent</code> 失去该子节点后满足 <code>parent is not root and not parent.children and parent.ref_count == 0</code>，立即将 <code>parent</code> 压入最小堆参与后续驱逐，直至累计释放 $\ge n_{\text{pages\_needed}}$ 页或堆空为止。</li>
+</ol>
+</li>
+<li><strong>为什么 <code>dec_lock_ref</code> 必须沿途刷新 <code>last_access</code>？</strong> 因为若一个热点前缀曾被长请求锁定，在解锁时将其整条路径的 <code>last_access</code> 更新为当前 <code>time.monotonic()</code>，可防止刚被高频复用过的前缀因为旧时间戳被 LRU 误杀。</li>
+</ul>
+<h3 id="34-benchcachepy-加速比的定量数学模型shared-与-multiturn">3.4 <code>bench_cache.py</code> 加速比的定量数学模型（<code>shared</code> 与 <code>multiturn</code>）</h3>
+<p>为了透彻理解 <code>milestone3.md</code> 中的两项性能硬指标（<code>shared</code> 吞吐与 TTFT $\ge 2\times$ 提升；<code>multiturn</code> 吞吐与 TTFT $\ge 50\%$ 提升），下面直接对 <code>benchmark/bench_cache.py</code> 的真实工作负载推导闭式加速律。</p>
+<div class="formula-card">
+<div class="box-label">推导 3 · RadixCache 端到端吞吐加速律（Prefill-Decode 阿姆达尔边界）与多轮 $O(M^2)$ 增长律</div>
+<p>记关闭缓存时整个工作负载的累计 Prefill 耗时为 $T_P$、累计 Decode 耗时为 $T_D$，Prefill 时间占比 $\alpha = \dfrac{T_P}{T_P + T_D}$；开启缓存后平均 Token 命中率为 $h \in [0, 1)$。由于 RadixCache 仅消除命中前缀的 Prefill 计算，不影响 Decode 耗时 $T_D$，系统端到端吞吐加速比为：</p>
+<p>\[S_{\text{throughput}} = \frac{T_P + T_D}{(1 - h) T_P + T_D} = \frac{1}{1 - \alpha h}\]</p>
+<p>展开两类官方工作负载的命中率 $h$ 与占比 $\alpha$：</p>
+<ol>
+<li>
+<p><strong><code>shared</code> 工作负载（$K$ 组 $\times$ $N$ 问，共享前缀 $L_p$，独立尾问 $L_q$，页大小 $P = 32$）</strong>：</p>
+<ul>
+<li>页对齐可命中前缀长为 $\tilde{L}_p = \lfloor L_p / P \rfloor P$。在并发度 $C$ 下，每组最先并发抵达的 $c_{\text{cold}} \in [1, \min(C, N)]$ 条请求会冷启动未命中，其余 $N - c_{\text{cold}}$ 条请求命中全前缀：
+\[h_{\text{shared}} = \frac{(N - c_{\text{cold}})\,\tilde{L}_p}{N (L_p + L_q)}\]</li>
+<li>代入推荐配置（$K = 10, N = 10, L_p = 2000, L_q = 10, P = 32$，预热后单冷启动 $c_{\text{cold}} = 1$）：$\tilde{L}_p = 1984$，$h_{\text{shared}} = \frac{9 \times 1984}{10 \times 2010} \approx \mathbf{88.8\%}$；即便在 <code>--concurrency 4</code> 下有 2–3 条同组冷启动并发，命中率仍可达 $69\%\text{–}79\%$。</li>
+<li><strong>TTFT 降幅</strong>：命中请求的未命中后缀仅剩 $(L_p - \tilde{L}_p) + L_q \approx 26$ tokens（vs 未开启时的 $2010$ tokens），单请求 Prefill 计算量骤降 $> 50\times$，考虑排队与框架调度开销后仍轻松突破 <strong>$\ge 2\times$（实测常达 $3\times\text{–}8\times$）TTFT 降幅</strong>。</li>
+<li><strong>吞吐 $\ge 2\times$ 充要条件</strong>：令 $S_{\text{throughput}} \ge 2 \iff \alpha h \ge 0.5$。当 $L_p = 2000$ 且 <code>--max-tokens 64</code> 时，Prefill 占比 $\alpha \approx 0.70\text{–}0.80$，配合 $h \approx 0.75\text{–}0.88$，$\alpha h \approx 0.55\text{–}0.70 \Rightarrow S_{\text{throughput}} \approx 2.2\times\text{–}3.3\times$；而扫描 <code>--shared-prefix-len</code> $\in \{200, 500, 2000, 4000\}$ 时，$\alpha$ 与 $h$ 同步单调攀升，加速比呈严格递增曲线。</li>
+</ul>
+</li>
+<li>
+<p><strong><code>multiturn</code> 工作负载（$S$ 个独立会话 $\times$ $M$ 轮，系统提示词 $L_0 \approx 100$，每轮用户提问 $L_u \approx 15$ + 模型生成 $L_a$）</strong>：</p>
+<ul>
+<li>第 $t$ 轮（$t = 0, 1, \dots, M-1$）的输入长度为 $L_t = L_0 + L_u + t(L_u + L_a)$。第 0 轮必冷启动（$h_0 = 0\%$）；第 $t \ge 1$ 轮直接命中前 $t-1$ 轮累计历史（含上一轮助手回复！），单轮命中率随 $t$ 严格爬升：
+\[h_t \approx \frac{\lfloor (L_0 + t(L_u + L_a)) / P \rfloor P}{L_0 + L_u + t(L_u + L_a)} \xrightarrow{t \text{ 增大}} 1 - \frac{L_u}{L_t}\]</li>
+<li><strong>为什么必须拉长轮数 $M$ 并控制 <code>--max-tokens</code>？</strong> 对全部 $M$ 轮求和，总 Prefill Token 数为：
+\[\sum_{t=0}^{M-1} L_t = M(L_0 + L_u) + \frac{M(M-1)}{2}(L_u + L_a) = \Theta(M^2)\]
+而总生成 Decode Token 数为 $M L_a = \Theta(M)$。因此 Prefill/Decode 比例 $T_P / T_D$ 随轮数 $M$ <strong>线性放大</strong>！在默认 <code>M = 5, max_tokens = 64</code> 下总上下文过短，Decode 占据主导导致 $\alpha$ 偏低；调大 <code>--turns-per-session</code>（如 <code>10–15</code>）并控制 <code>--max-tokens</code>（如 <code>32–64</code>）即可将 $\alpha$ 推过临界值，稳稳达成 <strong>$\ge 50\%$ 吞吐提升（$S \ge 1.5\times$）与 $\ge 50\%$ TTFT 降低</strong>。</li>
+<li><strong>容量天花板校验</strong>：并发活跃会话的工作集总长度必须满足 $C_{\text{sess}} \cdot L_{M-1} < 27{,}072$ tokens（L4 846 可用页），否则并发会话之间互相驱逐历史页，触发多轮 LRU 悬崖坍塌。</li>
+</ul>
+</li>
+</ol>
+</div>
+<div class="interactive-widget" data-widget="cs349d-hicache-tier"></div>
+<div class="intuition-box">
+<div class="box-label">Hands-On Guide · 从 M3 HBM RadixCache 延伸至 M4 HiCache 分层容量边界</div>
+<p>在上方交互面板中扫描上下文长度 $L$（<code>4 K → 32 K → 128 K</code>）：</p>
+<ul>
+<li><strong>观察零拷贝 HBM 命中的本质价值</strong>：随着共享前缀从 <code>4 K</code> 增长到 <code>32 K</code>，重算耗时因 $O(L^2)$ 注意力项急剧膨胀，而 M3 的 HBM RadixCache 命中后<strong>跳过全部重算且传输时间为 0 ms</strong>（仅复制物理页号列表）。</li>
+<li><strong>直视单卡 HBM 容量墙</strong>：在 L4 上总 KV 池仅能驻留约 <code>27 K</code> tokens；一旦多轮或 RAG 活跃前缀超出此阈值，单层 HBM RadixTree 将发生频繁 LRU 驱逐——这正是 <a href="../milestone4-advanced/">Milestone 4 Track 1 (HiCache)</a> 与 <a href="../lec09-context-management/">Lecture 09</a> 将淘汰页进一步下沉到 CPU DRAM（PCIe 拉取仍远快于重算）的直接工程动因。</li>
+</ul>
+</div>
+<h3 id="35-part-b-官方脚手架与接口契约核对">3.5 Part B 官方脚手架与接口契约核对</h3>
+<p>仓库已在以下文件中预置了观测脚手架，接线时必须保证字段名完全对齐：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">文件位置</th>
+<th style="text-align:left">已有脚手架</th>
+<th style="text-align:left">学生需要补全的接线动作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>miniengine/core.py</code></td>
+<td style="text-align:left"><code>Request.cache_hit_tokens: int = 0</code></td>
+<td style="text-align:left">调度器在 <code>match_prefix</code> 命中后写入 <code>req.cache_hit_tokens = result.matched_tokens</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/server.py</code></td>
+<td style="text-align:left"><code>GET /cache_stats</code> 与 <code>usage.cache_hit_tokens</code></td>
+<td style="text-align:left">在 <code>Engine</code> 上暴露 <code>self.radix_cache</code>（禁用时设为 <code>None</code>），在 <code>KVMemoryPool</code> 上暴露 <code>num_evictable</code> 属性</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/radix_cache.py</code></td>
+<td style="text-align:left"><code>CacheMetrics</code>、<code>RadixNode</code>、<code>MatchResult</code>、<code>RadixCache</code> 存根</td>
+<td style="text-align:left">补全全部 <code>TODO</code> 方法并实时维护 <code>CacheMetrics</code> 五项计数器</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/__main__.py</code></td>
+<td style="text-align:left">Milestone 2 CLI 参数</td>
+<td style="text-align:left">新增 <code>--prefill-chunk-size</code>（默认 <code>0</code> 或按需设置）与 <code>--disable-radix-cache</code>（<code>action=&quot;store_true&quot;</code>，默认开启缓存）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>benchmark/bench_cache.py</code></td>
+<td style="text-align:left"><code>shared</code> / <code>multiturn</code> 双工作负载与分组/分轮报表</td>
+<td style="text-align:left">运行 cache-on vs <code>--disable-radix-cache</code> 对比并记录全套指标</td>
 </tr>
 </tbody>
 </table></div>
 <hr>
-<h2 id="3-part-b-深度解析页对齐-radix-tree-与并发防驱逐状态机">3. Part B 深度解析：页对齐 Radix Tree 与并发防驱逐状态机</h2>
-<h3 id="31-为什么必须强制页对齐半页共享的硬件级灾难">3.1 为什么必须强制“页对齐”？半页共享的硬件级灾难</h3>
-<p>在 SGLang 原始论文的抽象模型中，Radix Tree 的边可以是任意长度的 Token 序列。但在 <code>miniengine</code> 的 <code>KVMemoryPool</code>（以及 <code>FlashInfer</code> / <code>flash_attn</code> 分页内核）中，<code>radix_cache.py</code> 强制要求一条铁律：</p>
-<p>\[\text{len}(\text{node.key}) \bmod \text{page\_size} == 0, \qquad \text{len}(\text{node.pages}) == \frac{\text{len}(\text{node.key})}{\text{page\_size}}\]</p>
-<p>原因在于物理页的<strong>显存布局与写入寻址机制</strong>：
-假设 <code>page_size = 32</code>，请求 A 的提示词长 50 个 Token，填满整页 <code>P5</code>（Token 0–31）和半页 <code>P9</code>（Token 32–49，剩余 12 个空槽位）。如果允许请求 B 共享半满的 <code>P9</code>：</p>
-<ol>
-<li><strong>写写竞争与静默覆写（Silent Data Corruption）</strong>：当请求 B 在第 50 个位置之后分叉出不同的文本，或进入 Decode 阶段追加新 Token 时，它在内核边界算出的写入槽位是 <code>slot = P9 * 32 + 50 % 32</code>。与此同时，请求 A 也在向同一个 <code>P9</code> 的第 18 号槽位写入它的生成 Token！两者的 <code>append_paged_kv_cache</code> / <code>index_copy_</code> 会直接在 HBM 上互相覆盖对方的 K/V 向量，模型输出瞬间崩坏却<strong>没有任何异常抛出</strong>。</li>
-<li><strong>元数据与池回收语义冲突</strong>：<code>KVMemoryPool.free()</code> 只能以整页为单位回收，<code>FlashInfer</code> 的 <code>kv_last_page_len</code> 也假定每条序列独占尾页的写入尾巴。因此，<strong>匹配（<code>match_prefix</code>）与插入（<code>insert_and_return</code>）均只处理完整页块</strong>：请求尾部不足 <code>page_size</code> 的余数（<code>len(tokens) % page_size</code>）永远保留在请求自己的私有页中重新计算（最多只重算 31 个 Token，代价微乎其微）。</li>
-</ol>
-<h3 id="32-页对齐节点分裂node-split与引用计数锁lock-ref图解">3.2 页对齐节点分裂（Node Split）与引用计数锁（Lock Ref）图解</h3>
-<p>为实现 $O(\text{匹配页数})$ 的快速查找与零拷贝子树分裂，建议采用<strong>按整页（<code>tuple(tokens[i : i + page_size])</code>）或首 Token 索引</strong>的字典组织 <code>node.children</code>（由于节点边长恒为 <code>page_size</code> 的整数倍，每次比较至少匹配一整页，若在内部页边界分叉，则沿着整页对齐位置把节点一分为二）。</p>
-<p>下面追踪一个完整的分裂与加锁场景（设 <code>page_size = 32</code>）：</p>
-<pre><code class="hljs language-text">[状态 1] 请求 R1 完成（共 96 tokens，占物理页 [P5, P9, P12]），插入 RadixCache：
-  root
-   └── Node A: key=[t0..t63] (64 tok), pages=[P5, P9], ref_count=0, last_access=10.1
-         (注：假设 R1 又与某早先请求共享或直接一整段 96 tok 形成单节点 [P5, P9, P12])
-  设初始树中已有 Node A: key=[t0..t95], pages=[P5, P9, P12], ref_count=0, last_access=10.1
-
-[状态 2] 请求 R2 到达，prompt 为 [t0..t63, t64&#x27;..t80&#x27;]（与 R1 共享前 64 tokens = 2 页！）：
-  1. match_prefix 发现 R2 在第 2 页末尾（offset=64）与 Node A 分叉！
-  2. 为保护正在读取或即将借用前缀的指针一致性，匹配过程可先对节点或将 Node A 在 offset=64 处分裂：
-     (注：若在 match_prefix 时分裂，或在 insert 时分裂——如果在 match_prefix 时即按 page 边界分裂，
-      match_prefix 就能直接返回精确的 last_node = Node A1，使 inc_lock_ref 只锁前 2 页而无需锁住第 3 页 P12！)
-
-  root
-   └── Node A1: key=[t0..t63],  pages=[P5, P9], ref_count=1  ◀── R2 调用 inc_lock_ref(A1) 锁定！
-         └── Node A2: key=[t64..t95], pages=[P12], ref_count=0, last_access=10.1  (叶子，可被 LRU 驱逐！)
-
-[状态 3] 此时 KV 池空闲页耗尽，需要驱逐 1 页 (evict(1))：
-  • 检查叶子节点：只有 Node A2 是叶子且 ref_count == 0 ──▶ 驱逐 Node A2，释放 P12 回 pool.free()！
-  • 检查 Node A1：现在 A1 变成了叶子，但 A1.ref_count == 1 &gt; 0 ──▶ 受 R2 保护，绝不驱逐！
-
-[状态 4] 请求 R2 完成（生成了 40 tokens，总长 136 tokens，对齐前缀 128 tokens = 4 页 [P5, P9, P21, P22]）：
-  1. R2 调用 dec_lock_ref(Node A1) ──▶ A1.ref_count 降为 0，并刷新 A1.last_access = now。
-  2. R2 调用 insert_and_return(tokens[:128], page_table[:4])：
-     • 前 64 tokens 命中 Node A1 ──▶ 树中已有 [P5, P9]（注意：P5, P9 本就是 R2 借来的页，不是重复新页！）。
-     • 若有并发请求 R3 期间提前插入了同路径但用了物理页 [P30, P31]，则 R2 插入时会保留树中原页，
-       将自己新算的多余物理页放进 redundant_pages 返回给调度器释放，防止页泄漏！
-     • 剩余 [t64&#x27;..t127&#x27;] 创建新子节点 Node B: pages=[P21, P22], ref_count=0。
-</code></pre>
-<div class="callout"><p><strong>极其关键的工程细节：为什么 <code>match_prefix</code> 遇节点中部失配时应触发分裂，以及为什么借用页不能进 <code>redundant_pages</code>？</strong></p>
-<ol>
-<li><strong>在 <code>match_prefix</code> 阶段分裂节点（SGLang 标准做法）</strong>：设节点边长为 4 页（128 tokens），新请求 R2 仅匹配前 2 页（64 tokens）。如果在 <code>match_prefix</code> 中顺手将节点分裂为「前 2 页父节点 A1 + 后 2 页子节点 A2」，<code>last_node</code> 就能精确指向 A1。这样 <code>inc_lock_ref(A1)</code> 只锁定 A1（和 root），<strong>未命中的后 2 页子节点 A2 依然保持 <code>ref_count == 0</code>，随时可以被 LRU 驱逐</strong>！如果不分裂而直接锁原节点，就会白白锁死 2 个根本没被借用的物理页。</li>
-<li><strong>借用页 vs 重复新页的区分</strong>：在调度器执行 <code>insert_and_return(aligned_tokens, req_pages)</code> 时，R2 的 <code>page_table</code> 中前 <code>matched_pages_count</code> 个页本来就是从树中借来的（即 <code>P5 == P5</code>）。只有当 <strong><code>tree_page != caller_page</code></strong>（说明并发请求在 R2 运行期间抢先插入了同一前缀的其他物理页，而 R2 自己当时未命中并新分配了页）时，才应把 <code>caller_page</code> 加入 <code>redundant_pages</code> 并调用 <code>pool.free()</code>。<strong>绝不能把借来的原树页（<code>tree_page == caller_page</code>）当成冗余页释放，否则树和在途请求持有的物理页会被直接双释破坏！</strong></li>
-</ol>
-</div>
-<h3 id="33-kvmemorypoolallocate-与-evict-的驱逐闭环">3.3 <code>KVMemoryPool.allocate()</code> 与 <code>evict()</code> 的驱逐闭环</h3>
-<p>在 Milestone 2 中，<code>KVMemoryPool</code> 拥有所有空闲页链表 <code>_free</code>；到了 Milestone 3，池中页面分为三类互不相交的集合：</p>
-<ol>
-<li><strong><code>SCRATCH_PAGE = 0</code></strong>：1 页，永不分配。</li>
-<li><strong>空闲页（<code>pool._free</code>）</strong>：立即可分配。</li>
-<li><strong>在途请求独占页 + RadixCache 缓存页</strong>：其中 RadixCache 中 <code>ref_count == 0</code> 的子树页面属于<strong>可驱逐页（<code>num_evictable</code>）</strong>。</li>
-</ol>
-<p>因此，在 <code>KVMemoryPool.allocate(num_pages)</code> 中必须接入按需驱逐逻辑（注意避免循环导入，可在 <code>KVMemoryPool</code> 上保存可选回调或 <code>self.radix_cache</code> 引用）：</p>
-<ol>
-<li>若 <code>len(self._free) &lt; num_pages</code>，先计算缺口 <code>deficit = num_pages - len(self._free)</code>。</li>
-<li>若绑定了 <code>radix_cache</code>，调用 <code>radix_cache.evict(deficit)</code>——<code>evict</code> 从最小堆（按 <code>last_access</code> 排序的所有<strong>叶节点且 <code>ref_count == 0</code></strong>）逐个摘除节点并调用 <code>pool.free(node.pages)</code>；当某个父节点的所有子节点都被摘光且自身 <code>ref_count == 0</code> 且不是 <code>root</code> 时，<strong>将该父节点压入堆中继续向上级联驱逐</strong>，直至累计释放 $\ge \text{deficit}$ 页或堆空为止。</li>
-<li>驱逐完成后再次检查 <code>len(self._free) &lt; num_pages</code>，若仍不足则抛出 <code>RuntimeError</code>（在实现了 Bonus Retraction 时，由调度器捕获该信号触发抢占回退）。</li>
-</ol>
-<hr>
-<h2 id="4-bonus-深度解析decode-retraction-抢占回退协议">4. Bonus 深度解析：Decode Retraction 抢占回退协议</h2>
-<h3 id="41-为什么开启了-chunked-prefill-radixcache-仍会-decode-oom">4.1 为什么开启了 Chunked Prefill + RadixCache 仍会 Decode OOM？</h3>
-<p>准入控制时，我们只能检查新请求<strong>当前 Prompt 所需的页数</strong>（或单个 Chunk 的增量页数）是否满足 <code>pool.num_free + radix_cache.num_evictable_pages() &gt;= needed</code>。然而一个请求在 <code>Decode</code> 阶段可能生成 10 个 Token，也可能生成 2048 个 Token（增耗 64 页）。假设同时有 16 个请求在 <code>running</code> 集合中并发 Decode，起初池中还有余量，但随着它们逐一跨越 32-token 页边界触发 <code>s.page_table.extend(pool.allocate(1))</code>，所有空闲页与可驱逐缓存页最终都会被耗尽。</p>
+<h2 id="part-4-bonusdecode-time-retraction抢占回退协议"><span class="step-badge">Part 4</span> Bonus：Decode-Time Retraction（抢占回退协议）</h2>
+<h3 id="41-为什么开启-chunked-prefill-radixcache-仍会发生-decode-oom">4.1 为什么开启 Chunked Prefill + RadixCache 仍会发生 Decode OOM？</h3>
+<p>准入控制时，调度器只能检查待准入请求<strong>当前 Prompt 或单个 Chunk</strong> 所需的增量页数。但 Decode 阶段的页面增长是<strong>运行时动态且不可预测的</strong>：</p>
+<ul>
+<li>一条请求可能在生成 12 个 Token 后遇到 <code>&lt;|im_end|&gt;</code> 结束，也可能一口气生成 2048 个 Token（额外消耗 64 页）；</li>
+<li>若准入阶段为每条请求保守预留 <code>max_new_tokens</code> 的最坏情况页数，并发度会被瞬间压垮（在 L4 846 页池上，1024+2048 = 96 页/请求，并发上限直接跌至 8 条）；</li>
+<li>因此现代推理引擎均采用<strong>乐观准入（Optimistic Admission）+ 运行期抢占（Preemption / Retraction）</strong>。当多条并发 Decode 请求同时跨过 32-token 页边界，调用 <code>pool.allocate(1)</code> 经 <code>radix_cache.evict()</code> 仍无法凑齐 1 页时，必须启动 <strong>Retraction</strong> 避免进程崩溃。</li>
+</ul>
 <h3 id="42-牺牲者选择策略victim-selection-policy">4.2 牺牲者选择策略（Victim Selection Policy）</h3>
-<p>当 <code>Decode</code>（或某个 <code>Chunked Prefill</code> 分块）因池耗尽无法分配新页时，需要在 <code>running</code> 队列中挑选牺牲者：</p>
+<p>当 <code>paged_batched_decode</code>（或半途 Chunked Prefill）捕获到 KV 池耗尽信号时，调度器从活跃集合中选择牺牲者，释放其页面直至缺口被填平：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">策略</th>
-<th style="text-align:left">挑选规则</th>
-<th style="text-align:left">优缺点与工程评价</th>
+<th style="text-align:left">选择准则</th>
+<th style="text-align:left">算力浪费与尾延迟特性</th>
+<th style="text-align:left">推荐场景</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:left"><strong>FIFO（最老请求）</strong></td>
-<td style="text-align:left">驱逐最早进入 <code>running</code> 的请求</td>
-<td style="text-align:left"><strong>最差</strong>：老请求已消耗大量 Prefill 与 Decode 算力且最接近完成，回退它会导致最大算力浪费与极端的尾延迟饿死</td>
+<td style="text-align:left">抢占最早进入 <code>running</code> 的请求</td>
+<td style="text-align:left"><strong>最差</strong>：老请求已投入最多 Prefill/Decode 算力且距完成仅一步之遥，抢占它浪费最大并制造极端长尾</td>
+<td style="text-align:left">严禁用于默认策略</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>LIFO / Youngest（最晚到达）</strong></td>
-<td style="text-align:left">优先驱逐刚加入 <code>running</code> 的最新请求（特别是尚处于半途 Chunked Prefill 阶段、尚未产出首 Token 的请求）</td>
-<td style="text-align:left"><strong>推荐默认策略</strong>：① 损失的已计算步数最少；② 未产出首 Token 时重算无需重构历史输出；③ 天然符合后进先出抢占直觉</td>
+<td style="text-align:left"><strong>LIFO / Youngest（最晚加入）</strong></td>
+<td style="text-align:left">优先抢占尚在半途 Chunked Prefill（0 生成 Token）的请求，其次选最新进入 <code>running</code> 的请求</td>
+<td style="text-align:left"><strong>推荐默认策略</strong>：① 损失的已算步数最少；② 0 输出请求无需拼接历史重算；③ 天然抑制新到达请求挤垮在途老请求</td>
+<td style="text-align:left">通用在线服务、L4 紧张显存池首选</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>Largest Remaining Work</strong></td>
 <td style="text-align:left">估算 <code>max_new_tokens - num_output_tokens</code> 最大者</td>
-<td style="text-align:left">在输出长度差异极大的负载上收益明显，但需注意防止同一请求被反复回退导致饥饿</td>
+<td style="text-align:left">在短/长生成混合负载下可让短请求尽快释放整批页，但需配合抢占次数上限防止长请求无限饥饿</td>
+<td style="text-align:left">输出长度高度异质负载</td>
 </tr>
 </tbody>
 </table></div>
-<h3 id="43-零泄漏零双释与输出一致性的回退状态机">4.3 零泄漏、零双释与输出一致性的回退状态机</h3>
-<p>抢占回退最容易写出的致命 Bug 是：<strong>把借用的 RadixCache 前缀页也传给了 <code>pool.free()</code>，或者丢弃了已经流式发给客户端的 <code>output_ids</code></strong>。标准回退步骤必须严格遵循以下顺序：</p>
+<h3 id="43-零泄漏零双释输出一致的五步回退状态机">4.3 零泄漏、零双释、输出一致的五步回退状态机</h3>
+<p>Decode Retraction 与 RadixCache 交互时极易触发隐蔽的内存破坏。严密的状态机必须按以下严格顺序执行：</p>
 <ol>
-<li><strong>解除前缀锁，绝不释放借用页</strong>：
-设牺牲者 <code>victim</code> 借用了 <code>matched_pages_count = victim.cache_hit_tokens // page_size</code> 个缓存页（对应 <code>state.cache_last_node</code>）。回退时必须调用 <code>radix_cache.dec_lock_ref(state.cache_last_node)</code> 解除锁定，然后<strong>仅切片释放请求私有分配的后半段页面</strong>：<pre><code class="hljs language-python">private_pages = state.page_table[matched_pages_count:]
+<li><strong>先解除前缀锁，严禁释放借用页</strong>：
+设牺牲者 <code>victim</code> 借用了 <code>matched_pages = victim.cache_hit_tokens // page_size</code> 个缓存页，对应锁节点 <code>state.cache_last_node</code>。必须<strong>先调用 <code>radix_cache.dec_lock_ref(state.cache_last_node)</code></strong>，随后<strong>仅释放请求私有分配的后半段页面</strong>：<pre><code class="hljs language-python">private_pages = state.page_table[matched_pages:]
 pool.free(private_pages)
 </code></pre>
-借用的前 <code>matched_pages_count</code> 页仍由 RadixTree 合法持有——如果内存依然吃紧，后续 <code>pool.allocate()</code> 触发的 <code>evict()</code> 会自然地按 LRU 把它们安全释放，绝对不会发生双释（Double Free）或破坏其他正在共享同前缀的请求！</li>
+前 <code>matched_pages</code> 个页仍由 RadixTree 合法托管；若内存缺口仍未填满，随后调用的 <code>pool.allocate()</code> 会自动经由 <code>radix_cache.evict()</code> 以 LRU 安全回收无锁缓存页，彻底杜绝双释（Double Free）或踩踏同前缀并发请求。</li>
+<li><strong>清理引擎内部页表状态</strong>：从 <code>engine._paged_state</code> 弹出 <code>victim.request_id</code>，防止脏状态残留。</li>
 <li><strong>保留已流式输出的上下文连续性</strong>：
-如果 <code>victim</code> 已经向客户端流式发送了 $g \ge 1$ 个 Token（即 <code>len(victim.output_ids) == g</code>），当它稍后重新准入调度时，<strong>必须将 <code>victim.input_ids + victim.output_ids</code> 作为完整提示词重新 Prefill</strong>（并更新已处理游标，采样第 $g+1$ 个 Token），而不能从原始 <code>input_ids</code> 重新采样（否则客户端前半句与后半句语义断裂）。若 <code>victim</code> 尚处于 Chunked Prefill 半途（<code>len(output_ids) == 0</code>），只需重置其 <code>prefill_offset = 0</code>、<code>cache_hit_tokens = 0</code> 并清理 <code>_paged_state</code>。</li>
-<li><strong>重入队列防抖</strong>：将 <code>victim</code> 置回 <code>RequestStatus.WAITING</code> 并重新放入 <code>waiting</code> 队列（建议 <code>appendleft</code> 保证相对公平性，但在极端高压下可在 <code>step()</code> 准入前检查自由+可驱逐页至少留有安全余量，避免刚回退又立刻被同一批重准入引发 <strong>Livelock 活锁抖动</strong>）。</li>
+<ul>
+<li><strong>情形 A（已产出 $g \ge 1$ 个 Token，即 <code>len(victim.output_ids) &gt; 0</code>）</strong>：客户端已经通过 SSE 收到了这 $g$ 个 Token！重新准入时，绝对不能丢弃 <code>output_ids</code> 重新从 <code>input_ids</code> 采样，而必须将 <strong><code>effective_prompt = victim.input_ids + victim.output_ids</code></strong> 整体作为待 Prefill 序列（甚至还能顺便命中 RadixCache 前缀！），重建全部 KV 后从末位采样第 $g + 1$ 个 Token 无缝接续流式输出，同时保持 <code>num_output_tokens</code> 计数不变以准确遵守 <code>max_new_tokens</code>。</li>
+<li><strong>情形 B（尚处于半途 Chunked Prefill，<code>len(victim.output_ids) == 0</code>）</strong>：直接重置其 <code>prefill_offset = 0</code>、<code>cache_hit_tokens = 0</code> 即可，无客户端输出一致性包袱。</li>
+</ul>
+</li>
+<li><strong>放回等待队列并抑制活锁抖动（Anti-Thrashing）</strong>：
+将 <code>victim.status</code> 重置为 <code>RequestStatus.WAITING</code> 并用 <code>self.waiting.appendleft(victim)</code> 插回队首以保障公平性。<strong>关键防抖措施</strong>：若本步刚发生过 Retraction，必须在当前步（乃至空闲+可驱逐页恢复到安全水位如 $\ge \text{safety\_margin}$ 页之前）<strong>暂停准入新请求</strong>，否则下一步刚释放出来的页面又立刻被重入的 <code>victim</code> 吃光并再次触发 Retraction，陷入死循环活锁（Livelock）。</li>
+<li><strong>复现与验证</strong>：构造高并发长生成负载（如调低 <code>--kv-pool-gb</code> 或在默认 <code>--mem-fraction-static 0.85</code> 下运行 <code>bench_serving --input-len 512 --output-len 1024 --randomness 1.0 --concurrencies 24</code> 且 <code>--max-running 32</code>），使总峰值 Token $24 \times 1536 = 36{,}864 > 27{,}072$（846 页），即可在无 Retraction 时 100% 复现 Decode 期 <code>KV pool exhausted</code>，并在启用 Retraction 后稳定 100% 完赛。</li>
 </ol>
 <hr>
-<h2 id="5-实战推导与参考代码自测含完整-radixcache-核心逻辑">5. 实战推导与参考代码自测（含完整 <code>RadixCache</code> 核心逻辑）</h2>
-<details class="problem-details"><summary>自测练习 1：写出页对齐 <code>RadixCache</code> 的核心参考实现（<code>match_prefix</code>、节点分裂、<code>insert_and_return</code>、<code>evict</code>）</summary><div class="details-body"><p><strong>参考实现与不变量剖析：</strong>
-为了清晰且无 Bug 地通过全部并发与驱逐边界测试，下面给出一套可直接嵌入 <code>miniengine/radix_cache.py</code> 骨架的参考实现（采用<strong>每条边存储一个或多个完整页、以首页 Token 元组或单页块组织子节点</strong>的简洁写法；此处展示以 <code>tuple(tokens[start : start + page_size])</code> 为边键键控或支持多页边分裂的通用 Radix 树逻辑）：</p>
+<h2 id="part-5-官方启动命令与-9-项-gradescope-验收清单"><span class="step-badge">Part 5</span> 官方启动命令与 9 项 Gradescope 验收清单</h2>
+<h3 id="51-标准启动命令nvidia-l4-qwenqwen3-8b">5.1 标准启动命令（NVIDIA L4 + <code>Qwen/Qwen3-8B</code>）</h3>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># Milestone 2 基线（用于 Part A 与 Part B 对照）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+  --mem-fraction-static 0.85 --page-size 32
+
+<span class="hljs-comment"># Milestone 3 完整模式（Part A 分块 512 + Part B RadixCache 默认开启）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+  --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512
+
+<span class="hljs-comment"># Milestone 3 仅关闭前缀缓存（Part B 对照基线）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+  --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512 \
+  --disable-radix-cache
+</code></pre>
+<h3 id="52-gradescope-pdf-报告交付逐项核对表">5.2 Gradescope PDF 报告交付逐项核对表</h3>
+<p>所有基准须统一在 <strong>NVIDIA L4</strong> 与 <strong><code>Qwen/Qwen3-8B</code></strong> 上运行，附终端截图与量化汇总表：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center">序号</th>
+<th style="text-align:left">所属模块</th>
+<th style="text-align:left">评测命令与对照配置</th>
+<th style="text-align:left">核心通过门槛与报告必写要点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center"><strong>1</strong></td>
+<td style="text-align:left">Part A</td>
+<td style="text-align:left"><code>bench_serving</code> 高输入/高并发 OOM 配置：<code>--prefill-chunk-size 0</code> vs <code>512</code></td>
+<td style="text-align:left">展示未分块的服务端 CUDA OOM 日志 + 客户端 HTTP 5xx/断连，以及分块后的成功完赛</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>2</strong></td>
+<td style="text-align:left">Part A</td>
+<td style="text-align:left"><code>bench_accuracy --dataset mmlu</code>：<code>--prefill-chunk-size 0</code> vs <code>512</code></td>
+<td style="text-align:left">MMLU 准确率在噪声范围内一致，证明跨块 <code>position_ids</code> 与因果掩码无精度回归</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>3</strong></td>
+<td style="text-align:left">Part A</td>
+<td style="text-align:left"><code>bench_serving</code>（含触发多分块的长输入与默认负载）在 conc <code>1 / 4 / 16</code>：<code>0</code> vs <code>512</code></td>
+<td style="text-align:left">吞吐、TTFT p50/p99、TPOT p50/p99 持平；<strong>显式论证 <code>chunk_size</code> 与 <code>input_len</code> 选型</strong>（Roofline 403 拐点 vs 3 GB 激活红线）</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>4</strong></td>
+<td style="text-align:left">Part B</td>
+<td style="text-align:left"><code>bench_cache.py --workload shared</code> 固定配置（如 <code>10×10</code>，<code>--shared-prefix-len 2000 --concurrency 4</code>）：cache-on vs <code>--disable-radix-cache</code></td>
+<td style="text-align:left">汇报 Wall time、吞吐、TTFT p50/p99 与命中率；<strong>吞吐提升 $\ge 2\times$ 且 TTFT 降低 $\ge 2\times$</strong></td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>5</strong></td>
+<td style="text-align:left">Part B</td>
+<td style="text-align:left"><code>bench_cache.py --workload shared</code> 扫描 <code>--shared-prefix-len</code> $\in \{200, 500, 2000, 4000\}$（cache-on）</td>
+<td style="text-align:left">证明加速比随共享前缀长度单调放大</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>6</strong></td>
+<td style="text-align:left">Part B</td>
+<td style="text-align:left"><code>bench_cache.py --workload multiturn</code>（cache-on vs off），含逐轮明细表</td>
+<td style="text-align:left">Turn 0 命中率 0% 且逐轮递增；长会话配置下<strong>整体吞吐提升 $\ge 50\%$ 且 TTFT 降低 $\ge 50\%$</strong></td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>7</strong></td>
+<td style="text-align:left">Part B</td>
+<td style="text-align:left"><code>bench_serving</code> 默认 WildChat 负载（低前缀共享），conc <code>1 / 4 / 16</code>：默认 vs <code>--disable-radix-cache</code></td>
+<td style="text-align:left">吞吐、TTFT、TPOT 均在噪声范围内无回归，证明前缀树查插与 LRU 开销可忽略</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>8</strong></td>
+<td style="text-align:left">Bonus</td>
+<td style="text-align:left">Decode 期 OOM 触发负载（无 Retraction）</td>
+<td style="text-align:left">截取无 Retraction 时的 <code>KV pool exhausted</code> 失败现场</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>9</strong></td>
+<td style="text-align:left">Bonus</td>
+<td style="text-align:left">相同负载（启用 Retraction）</td>
+<td style="text-align:left">展示成功完赛截图，并详述牺牲者选择策略及半途分块、锁定缓存页等边界处理设计</td>
+</tr>
+</tbody>
+</table></div>
+<div class="takeaway">
+<p><strong>Milestone 3 核心系统洞见</strong>：Chunked Prefill 与 Radix Prefix Cache 并非孤立补丁，而是共同围绕<strong>固定容量分页池</strong>（<code>KVMemoryPool</code>）构建的两大控制平面——前者通过限制单步 $q$-token 预算（在 L4 上取 $C \in [512, 1024]$，严格高于 403.3 的 Roofline 拐点且远低于 3 GB 激活红线）封死了前向激活峰值并实现增量准入；后者通过页对齐前缀树、节点分裂锁与按需 LRU 驱逐消除了 $O(L + L^2)$ 重复计算；叠加 Decode Retraction 后，引擎在物理显存紧约束下获得了完整的过载自愈能力。</p>
+</div>
+<hr>
+<h2 id="exercises-实战参考实现与工程排错自测"><span class="step-badge">Exercises</span> 实战参考实现与工程排错自测</h2>
+<details class="problem-details"><summary>自测练习 1：完整实现页对齐 <code>RadixCache</code>（含分裂、锁计数、并发重复页消歧与级联 LRU 驱逐）</summary><div class="details-body"><p>以下参考实现可直接填入 <code>miniengine/radix_cache.py</code> 骨架，完整满足页对齐不变量、<code>CacheMetrics</code> 统计埋点、节点中部失配分裂与级联 LRU 驱逐：</p>
 <pre><code class="hljs language-python"><span class="hljs-keyword">import</span> heapq
 <span class="hljs-keyword">import</span> time
+
 
 <span class="hljs-keyword">class</span> <span class="hljs-title class_">RadixCache</span>:
     <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, pool: <span class="hljs-string">&quot;KVMemoryPool&quot;</span></span>) -&gt; <span class="hljs-literal">None</span>:
@@ -348,12 +720,12 @@ pool.free(private_pages)
 
         node.key = node.key[:split_tok]
         node.pages = node.pages[:split_pg]
-        first_page_key = <span class="hljs-built_in">tuple</span>(new_child.key[:<span class="hljs-variable language_">self</span>.page_size])
+        first_page_key = <span class="hljs-built_in">tuple</span>(new_child.key[: <span class="hljs-variable language_">self</span>.page_size])
         node.children = {first_page_key: new_child}
         <span class="hljs-keyword">return</span> node
 
     <span class="hljs-keyword">def</span> <span class="hljs-title function_">_common_aligned_len</span>(<span class="hljs-params">self, a: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>], b: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>], start_b: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">int</span>:
-        <span class="hljs-string">&quot;&quot;&quot;返回从 page_size 粒度的最长公共前缀 Token 数。&quot;&quot;&quot;</span>
+        <span class="hljs-string">&quot;&quot;&quot;按 page_size 粒度返回最长公共前缀 Token 数。&quot;&quot;&quot;</span>
         ps = <span class="hljs-variable language_">self</span>.page_size
         max_pages = <span class="hljs-built_in">min</span>(<span class="hljs-built_in">len</span>(a), <span class="hljs-built_in">len</span>(b) - start_b) // ps
         matched_pages = <span class="hljs-number">0</span>
@@ -372,7 +744,8 @@ pool.free(private_pages)
         <span class="hljs-variable language_">self</span>.metrics.total_query_tokens += <span class="hljs-built_in">len</span>(tokens)
 
         node = <span class="hljs-variable language_">self</span>.root
-        node.last_access = time.monotonic()
+        now = time.monotonic()
+        node.last_access = now
         matched_pages: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = []
         pos = <span class="hljs-number">0</span>
 
@@ -383,17 +756,17 @@ pool.free(private_pages)
                 <span class="hljs-keyword">break</span>
             common = <span class="hljs-variable language_">self</span>._common_aligned_len(child.key, tokens, pos)
             <span class="hljs-keyword">if</span> common &lt; <span class="hljs-built_in">len</span>(child.key):
-                <span class="hljs-comment"># 在节点中部失配：在 common 处分裂，确保 last_node 精确指向已匹配前缀</span>
+                <span class="hljs-comment"># 中部页边界失配：立刻分裂，保证后续 inc_lock_ref 只锁命中前缀</span>
                 child = <span class="hljs-variable language_">self</span>._split_node(child, common)
                 matched_pages.extend(child.pages)
                 pos += common
                 node = child
-                node.last_access = time.monotonic()
+                node.last_access = now
                 <span class="hljs-keyword">break</span>
             matched_pages.extend(child.pages)
             pos += common
             node = child
-            node.last_access = time.monotonic()
+            node.last_access = now
 
         <span class="hljs-variable language_">self</span>.metrics.total_hit_tokens += pos
         <span class="hljs-keyword">return</span> MatchResult(
@@ -447,7 +820,7 @@ pool.free(private_pages)
             <span class="hljs-keyword">if</span> common &lt; <span class="hljs-built_in">len</span>(child.key):
                 child = <span class="hljs-variable language_">self</span>._split_node(child, common)
 
-            <span class="hljs-comment"># 检查这段已存在的公共前缀页是否与 caller 传入的页号不同（并发重复计算）</span>
+            <span class="hljs-comment"># 仅当并发请求重复分配了不同物理页 (caller_pg != tree_pg) 时才判为冗余页</span>
             start_pg = pos // ps
             end_pg = (pos + common) // ps
             <span class="hljs-keyword">for</span> tree_pg, caller_pg <span class="hljs-keyword">in</span> <span class="hljs-built_in">zip</span>(child.pages, pages[start_pg:end_pg]):
@@ -463,7 +836,6 @@ pool.free(private_pages)
     <span class="hljs-keyword">def</span> <span class="hljs-title function_">evict</span>(<span class="hljs-params">self, n_pages_needed: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">int</span>:
         <span class="hljs-keyword">if</span> n_pages_needed &lt;= <span class="hljs-number">0</span>:
             <span class="hljs-keyword">return</span> <span class="hljs-number">0</span>
-        <span class="hljs-comment"># 最小堆：(last_access, tie_breaker_id, node)</span>
         heap: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[<span class="hljs-built_in">float</span>, <span class="hljs-built_in">int</span>, RadixNode]] = []
         uid = <span class="hljs-number">0</span>
 
@@ -484,7 +856,7 @@ pool.free(private_pages)
             <span class="hljs-keyword">if</span> leaf.children <span class="hljs-keyword">or</span> leaf.ref_count &gt; <span class="hljs-number">0</span> <span class="hljs-keyword">or</span> leaf.parent <span class="hljs-keyword">is</span> <span class="hljs-literal">None</span>:
                 <span class="hljs-keyword">continue</span>
             parent = leaf.parent
-            edge_key = <span class="hljs-built_in">tuple</span>(leaf.key[:<span class="hljs-variable language_">self</span>.page_size])
+            edge_key = <span class="hljs-built_in">tuple</span>(leaf.key[: <span class="hljs-variable language_">self</span>.page_size])
             parent.children.pop(edge_key, <span class="hljs-literal">None</span>)
 
             <span class="hljs-keyword">if</span> leaf.pages:
@@ -494,7 +866,7 @@ pool.free(private_pages)
                 <span class="hljs-variable language_">self</span>._num_cached_pages -= n_freed
                 <span class="hljs-variable language_">self</span>.metrics.total_evicted_pages += n_freed
 
-            <span class="hljs-comment"># 若父节点变为无子且未锁定叶子，级联入堆</span>
+            <span class="hljs-comment"># 父节点变为无子且无锁叶节点时，级联入堆继续向上驱逐</span>
             <span class="hljs-keyword">if</span> parent <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-variable language_">self</span>.root <span class="hljs-keyword">and</span> <span class="hljs-keyword">not</span> parent.children <span class="hljs-keyword">and</span> parent.ref_count == <span class="hljs-number">0</span>:
                 heapq.heappush(heap, (parent.last_access, uid, parent))
                 uid += <span class="hljs-number">1</span>
@@ -513,39 +885,74 @@ pool.free(private_pages)
         <span class="hljs-variable language_">self</span>.root = RadixNode()
         <span class="hljs-variable language_">self</span>._num_cached_pages = <span class="hljs-number">0</span>
 </code></pre>
-<p><strong>细节核查</strong>：</p>
+<p><strong>接入检查清单</strong>：</p>
 <ul>
-<li><code>insert_and_return</code> 中用 <code>caller_pg != tree_pg</code> 精确剥离“并发请求重复计算的新页面”与“单请求从缓存树借用的页面”，既防双释又防泄漏。</li>
-<li>实际接入 <code>scheduler.py</code> 时，切记修复 M2 准入循环中未累加 <code>reserved_pages</code> 的隐患（同时准入多条请求时，第 $i$ 条的准入判断必须扣除前 $i-1$ 条已预留的页面需求）。</li>
+<li><code>KVMemoryPool.__init__</code> 增加可选 <code>self.radix_cache = None</code>；<code>allocate(n)</code> 在不足时先调 <code>self.radix_cache.evict(n - len(self._free))</code>；暴露 <code>@property def num_evictable(self) -&gt; int</code> 供 <code>/cache_stats</code> 使用。</li>
+<li><code>Engine.free_paged_state</code> 拆分为「正常完结回写（<code>dec_lock_ref</code> → <code>insert_and_return</code> → 释放 <code>redundant_pages</code> 与未对齐尾页）」和「抢占释放私有页（<code>dec_lock_ref</code> → 仅释放 <code>page_table[matched_pages:]</code>）」两条清晰路径。</li>
 </ul>
 </div></details>
-<details class="problem-details"><summary>自测练习 2：为什么 <code>bench_cache.py --workload multiturn</code> 想要稳定达成 +50% 吞吐与 +50% TTFT 收益，必须调大 <code>--turns-per-session</code> 并控制 <code>--max-tokens</code>？</summary><div class="details-body"><p><strong>定量分析：</strong>
-查看 <code>benchmark/bench_cache.py</code> 的核心逻辑（第 295–355 行与 455–493 行）：</p>
+<details class="problem-details"><summary>自测练习 2：定量计算 <code>bench_cache.py --workload multiturn</code> 的参数配置，如何在 L4 上稳定达标 +50% 吞吐且不触发 LRU 抖动？</summary><div class="details-body"><p><strong>问题</strong>：查看 <code>benchmark/bench_cache.py</code>，默认参数为 <code>--num-sessions 16 --turns-per-session 5 --concurrency 8 --max-tokens 64</code>。为什么直接跑默认参数往往达不到「整体吞吐提升 $\ge 50\%$」？应如何推导既达标又不超出 L4 容量上限的参数？</p>
+<p><strong>定量推导</strong>：</p>
 <ol>
-<li><strong>默认参数的限制</strong>：<code>bench_cache.py</code> 默认 <code>--turns-per-session 5</code>、<code>--max-tokens 64</code>，第 0 轮系统提示词仅约 80–110 tokens，用户问题每轮约 10–15 tokens。到第 4 轮结束时，累计上下文只有约 $100 + 4 \times (15 + 64) \approx 416$ tokens。在如此短的序列上，每轮新生成 64 个自回归 Decode 步耗时约 $64 \times 18\text{ ms} \approx 1.15\text{ s}$，而重算 400 tokens 的 Prefill 在 L4 上只需几十毫秒，<strong>Decode 耗时占绝对主导</strong>，Prefill 加速几乎被淹没。</li>
-<li><strong>提升累积前缀占比的数学条件</strong>：设总生成 Token 耗时为 $T_D$，未开启缓存时全轮总 Prefill 耗时为 $T_P$。RadixCache 只加速 $T_P$，因此整段吞吐加速比为：
-\[\text{Speedup} = \frac{T_P + T_D}{(1 - \text{hit\_rate}) T_P + T_D}\]
-欲使总吞吐提升 $\ge 50\%$（即 $\text{Speedup} \ge 1.5$），必须让 $T_P$ 占据不可忽视的比重——即增大 <code>--turns-per-session</code>（如 <code>10</code>–<code>15</code> 轮，使第 $k$ 轮需要重复发送的历史呈 $O(M^2)$ 增长）并把 <code>--max-tokens</code> 控制在较短范围（如 <code>32</code>–<code>64</code>，文档第 458 行注释已明确提示：“Lower values shift the bench toward prefill-dominated”），同时保持并发会话总工作集不超过 L4 上 846 页（~27K tokens）的容量上限以避免 LRU 发生驱逐抖动。</li>
+<li><strong>默认参数瓶颈核算</strong>：
+<ul>
+<li><code>session_system_prompt</code> 约 $L_0 \approx 100$ tokens，每轮用户提问 $L_u \approx 15$ tokens，回复上限 $L_a = 64$ tokens（每轮增长 $\Delta \approx 79$ tokens）。</li>
+<li>第 0 至第 4 轮的 Prompt 长度依次约为 <code>115, 194, 273, 352, 431</code> tokens，5 轮累计仅 $1{,}365$ 个 Prompt Token，而累计 Decode 生成 $5 \times 64 = 320$ 个 Token。</li>
+<li>在 L4（300 GB/s）上，8 并发 Decode 单步耗时约 $18\text{–}22\text{ ms}$，320 步耗时约 $6.0\text{ s}$；而总计 $1{,}365$ tokens 的 Prefill 耗时仅约 $0.2\text{ s}$。Prefill 占比 $\alpha < 5\%$，即便命中率 100%，总吞吐上限也仅为 $1 / (1 - 0.05) = 1.05\times$！</li>
+</ul>
+</li>
+<li><strong>调参求解 $\alpha h \ge 1/3$（即 $S \ge 1.5\times$）</strong>：
+<ul>
+<li>增大 <code>--turns-per-session</code> 至 $M = 16\text{–}20$，同时适当收紧 <code>--max-tokens</code> 至 <code>32</code>（<code>bench_cache.py</code> 第 458 行明确提示：“Lower values shift the bench toward prefill-dominated”），或增加轮数使单会话末轮长度达到 $L_{M-1} \approx 1200\text{–}1800$ tokens：
+<ul>
+<li>此时单会话总 Prompt Token 数 $\sum_{t=0}^{M-1} L_t \approx 12{,}000\text{–}18{,}000$ tokens，而总生成仅 $M \times 32 \approx 512\text{–}640$ tokens；</li>
+<li>在低/中并发（如 <code>--concurrency 4</code> 或 <code>8</code>）下，$T_P$ 占比大幅跃升至 $45\%\text{–}60\%$，配合后程超过 $85\%$ 的平均缓存命中率 $h$，$\alpha h \approx 0.40\text{–}0.50 \Rightarrow S \approx \mathbf{1.67\times\text{–}2.0\times}$，同时 TTFT p50 降幅轻松超过 <strong>65%</strong>。</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>验证 L4 工作集容量红线</strong>：
+<ul>
+<li>L4 可用池容量为 $846 \times 32 = 27{,}072$ tokens。</li>
+<li>当 <code>--concurrency 8</code> 且单会话末轮峰值 $L_{M-1} \approx 1{,}600$ tokens 时，全部 8 条并发活跃会话的常驻总工作集仅 $8 \times 1{,}600 = 12{,}800\text{ tokens} \approx 47\%$ 池容量，<strong>完全不会发生并发会话间的 LRU 驱逐抖动</strong>，保证逐轮命中率曲线从 Turn 0 的 <code>0.0%</code> 单调平滑爬升至 <code>90%+</code>。</li>
+</ul>
+</li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>自测练习 3：追踪一次包含共享前缀借用与多轮生成的 Decode Retraction 过程，排查 3 个致命 Bug</summary><div class="details-body"><p><strong>场景设定</strong>：<code>page_size = 32</code>。请求 R 在准入时通过 <code>match_prefix</code> 命中了 512 tokens（借用 RadixCache 的 <strong>16 个页</strong>：<code>[P10..P25]</code>，<code>last_node = N</code>），接着用 Chunked Prefill 算完了末尾未命中的 100 个 Prompt Token（新申请了 <strong>4 个私有页</strong>：<code>[P80, P81, P82, P83]</code>，尾页填满 4 个槽位）。随后 R 进入 Decode，顺利生成了 30 个 Token（共占用第 20 页的 $4 + 30 = 34 > 32$ 槽位，因此跨页又新申请了 <strong>1 个私有页</strong> <code>P95</code>），并将这 30 个 Token 实时流式发给了客户端。在第 31 个 Decode Token 尝试跨页申请新页时，KV 池与可驱逐缓存页全部耗尽，触发 Retraction 并选中 R 为牺牲者。</p>
-<p><strong>请排查以下 3 种错误实现分别会导致什么故障？</strong></p>
+<details class="problem-details"><summary>自测练习 3：逐字段验算半命中请求在 Chunk 2 的 FlashInfer 与 FlashAttention 元数据</summary><div class="details-body"><p><strong>场景</strong>：<code>page_size = 32</code>，batch 中同时打包了两条正在执行 Chunked Prefill 的请求：</p>
+<ul>
+<li><strong>Req 0</strong>：Prompt 总长 $1000$，Radix 命中 $128$ tokens（借用 4 页 <code>[P2, P3, P4, P5]</code>），已完成 Chunk 1（$512$ tokens，写入 16 页 <code>[P10..P25]</code>，故当前 <code>offset = 640</code>）。本步执行最后一个分块 Chunk 2：<code>chunk_len = 360</code>，完成后总 KV 长 <code>kv_len = 1000</code>，需增量申请 $\lceil 1000/32 \rceil - 20 = 32 - 20 = 12$ 页 <code>[P30..P41]</code>。</li>
+<li><strong>Req 1</strong>：Prompt 总长 $900$，无缓存命中（<code>offset = 0</code>）。本步分配剩余预算 <code>chunk_len = 152</code>（因为 <code>512 - 360 = 152</code>），完成后 <code>kv_len = 152</code>，需申请 $\lceil 152/32 \rceil = 5$ 页 <code>[P50..P54]</code>。</li>
+</ul>
+<p><strong>请核对本步前向传给模型与注意力内核的 7 个关键张量值</strong>：</p>
 <ol>
-<li><strong>错误 A</strong>：直接调用 <code>pool.free(state.page_table)</code> 释放全部 21 个页。
+<li>打包总长度 $T = 360 + 152 = 512$（精准卡死在 <code>--prefill-chunk-size 512</code> 预算上）。</li>
+<li><code>position_ids</code>：<code>[640, 641, ..., 999, 0, 1, ..., 151]</code>（两段各自从自身 <code>offset</code> 起算）。</li>
+<li><code>logits_indices</code>：<code>[359]</code>（<strong>只有 Req 0 完成全部 1000 个 Prompt Token，仅抽取 Req 0 末位隐状态采样首 Token</strong>；Req 1 尚余 $748$ 个未算 Token，绝不入 <code>logits_indices</code>！）。</li>
+<li>FlashInfer <code>qo_indptr</code>：<code>[0, 360, 512]</code>；<code>batch_indices</code>：<code>[0]*360 + [1]*152</code>；<code>positions</code> 与 <code>position_ids</code> 完全一致。</li>
+<li>FlashInfer <code>kv_indptr</code>：<code>[0, 32, 37]</code>（Req 0 共 32 页，Req 1 共 5 页）；<code>kv_indices</code>：<code>[P2..P5, P10..P25, P30..P41, P50..P54]</code>；<code>kv_last_page_len</code>：<code>[(1000-1)%32+1, (152-1)%32+1] = [8, 24]</code>。</li>
+<li>FlashAttention <code>cu_seqlens_q</code>：<code>[0, 360, 512]</code>；<code>cu_seqlens_k</code>：<code>[0, 1000, 1152]</code>（二者严格不等！）。</li>
+<li>状态更新：前向结束后，Req 0 的 <code>cache_seq_len = 1000</code> 并采样首 Token 进入 <code>running</code>；Req 1 的 <code>cache_seq_len = 152</code>，留驻半途 Prefill 队列等待下一轮继续推进 <code>[152, 664)</code>。</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>自测练习 4：排查一次 Decode Retraction 中的三大致命内存与一致性故障</summary><div class="details-body"><p><strong>场景</strong>：<code>page_size = 32</code>。请求 R 命中 512 tokens（借用 RadixCache 16 页 <code>[P10..P25]</code>，锁节点 <code>N</code>），随后通过 Chunked Prefill 算完尾部 100 个 Prompt Token（新申请 4 个私有页 <code>[P80..P83]</code>，尾页填 4 槽），再在 Decode 阶段生成 30 个 Token 并实时流式发给客户端（共跨过 1 次页边界新申请私有页 <code>P95</code>）。第 31 步 Decode 申请新页时池耗尽触发 Retraction，选中 R 为牺牲者。</p>
+<p><strong>排查以下 3 种错误实现的故障后果与正解</strong>：</p>
+<ol>
+<li><strong>错误 A：直接 <code>pool.free(state.page_table)</code> 释放全部 21 页</strong>。
 <ul>
-<li><strong>后果</strong>：前 16 个页 <code>[P10..P25]</code> 仍被 RadixNode <code>N</code> 及其祖先持有（甚至正被另一个并发请求 R2 借用读取！）。释放后新请求马上会分配到 <code>P10</code> 并覆写内容，造成<strong>跨请求 KV 踩踏与后续双释（Double Free）</strong>，在 <code>_free</code> 链表中出现重复页号！</li>
-<li><strong>正解</strong>：先调用 <code>radix_cache.dec_lock_ref(state.cache_last_node)</code> 解除锁，再仅释放私有页 <code>pool.free(state.page_table[16:])</code>（即只释放 5 个私有页 <code>[P80, P81, P82, P83, P95]</code>）。</li>
+<li><strong>故障</strong>：前 16 页 <code>[P10..P25]</code> 仍归 RadixNode <code>N</code> 及其祖先所有（且可能正被其他并发请求读取）。释放后这些页被重新分配并覆写，立刻引发<strong>跨请求 KV 污染与 <code>_free</code> 链表双释（Double Free）</strong>。</li>
+<li><strong>正解</strong>：先 <code>radix_cache.dec_lock_ref(N)</code>，再仅切片释放私有页 <code>pool.free(state.page_table[16:])</code>（即 <code>[P80, P81, P82, P83, P95]</code> 共 5 页）。</li>
 </ul>
 </li>
-<li><strong>错误 B</strong>：忘记调用 <code>dec_lock_ref(state.cache_last_node)</code>。
+<li><strong>错误 B：忘记调用 <code>dec_lock_ref(N)</code></strong>。
 <ul>
-<li><strong>后果</strong>：节点 <code>N</code> 的 <code>ref_count</code> 永远无法归零。随着运行时间增长，树中积累大量永久不可驱逐的“僵尸页（Zombie Pages）”，池的有效可用容量不断萎缩，最终导致不可恢复的真 OOM。</li>
+<li><strong>故障</strong>：节点 <code>N</code> 及其祖先的 <code>ref_count</code> 永久无法归零，形成不可驱逐的“僵尸页（Zombie Pages）”，池有效容量随运行持续萎缩直至不可恢复的真 OOM。</li>
 </ul>
 </li>
-<li><strong>错误 C</strong>：重置 R 重新入队等待时，没有保留 <code>R.output_ids</code>（或重新准入时只对 <code>R.input_ids</code> 做 Prefill）。
+<li><strong>错误 C：重入等待队列时清空 <code>R.output_ids</code>，或重准入时只对 <code>R.input_ids</code> 做 Prefill</strong>。
 <ul>
-<li><strong>后果</strong>：客户端已经收到了前 30 个生成的 Token。如果重入后丢弃 <code>output_ids</code>，重新生成的内容可能与前 30 个 Token 语义不连贯（尤其非贪婪采样下必然分叉）；如果保留 <code>output_ids</code> 却只对 <code>input_ids</code> 做 Prefill，则后续 Decode 的 <code>position_ids</code> 与 KV 内容直接缺失这 30 个 Token 的历史上下文！</li>
-<li><strong>正解</strong>：重新准入时，将 <code>full_prompt = R.input_ids + R.output_ids</code> 送入 Radix 查找与 Chunked Prefill，算出完整 KV 后再从最后一个位置采样第 31 个 Token 接续流式输出。</li>
+<li><strong>故障</strong>：客户端已经收到前 30 个生成 Token。清空 <code>output_ids</code> 会使后半段文本与已输出的前 30 个 Token 语义断裂；保留 <code>output_ids</code> 却只 Prefill <code>input_ids</code> 则导致后续 Decode 的 <code>position_ids</code> 与 KV 缺失这 30 个 Token 的历史。</li>
+<li><strong>正解</strong>：保留 <code>R.output_ids</code>，重准入时对完整序列 <code>R.input_ids + R.output_ids</code> 执行 Radix 查找与 Chunked Prefill，重建完整 KV 后再从末位采样第 31 个 Token 接续推送。</li>
 </ul>
 </li>
 </ol>
@@ -557,7 +964,7 @@ pool.free(private_pages)
         <a class="pager-card next" href="../milestone4-advanced/"><span class="pager-dir">下一章 (M4 · L19) →</span><span class="pager-title">M4 高阶三选一与 L19 展示</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-系统演化定位与核心瓶颈地图">1. 系统演化定位与核心瓶颈地图</a></li><li class="toc-h2"><a href="#2-part-a-深度推导chunked-prefill-激活显存数学与跨块注意力机制">2. Part A 深度推导：Chunked Prefill 激活显存数学与跨块注意力机制</a></li><li class="toc-h3"><a href="#21-为什么未分块-packed-prefill-会在-l4-上击穿显存">2.1 为什么未分块 Packed Prefill 会在 L4 上击穿显存？</a></li><li class="toc-h3"><a href="#22-跨块注意力与页表协作chunk-2-到底读取了哪些-kv-页">2.2 跨块注意力与页表协作：Chunk 2 到底读取了哪些 KV 页？</a></li><li class="toc-h3"><a href="#23---prefill-chunk-size-的定量权衡分析">2.3 --prefill-chunk-size 的定量权衡分析</a></li><li class="toc-h2"><a href="#3-part-b-深度解析页对齐-radix-tree-与并发防驱逐状态机">3. Part B 深度解析：页对齐 Radix Tree 与并发防驱逐状态机</a></li><li class="toc-h3"><a href="#31-为什么必须强制页对齐半页共享的硬件级灾难">3.1 为什么必须强制“页对齐”？半页共享的硬件级灾难</a></li><li class="toc-h3"><a href="#32-页对齐节点分裂node-split与引用计数锁lock-ref图解">3.2 页对齐节点分裂（Node Split）与引用计数锁（Lock Ref）图解</a></li><li class="toc-h3"><a href="#33-kvmemorypoolallocate-与-evict-的驱逐闭环">3.3 KVMemoryPool.allocate() 与 evict() 的驱逐闭环</a></li><li class="toc-h2"><a href="#4-bonus-深度解析decode-retraction-抢占回退协议">4. Bonus 深度解析：Decode Retraction 抢占回退协议</a></li><li class="toc-h3"><a href="#41-为什么开启了-chunked-prefill-radixcache-仍会-decode-oom">4.1 为什么开启了 Chunked Prefill + RadixCache 仍会 Decode OOM？</a></li><li class="toc-h3"><a href="#42-牺牲者选择策略victim-selection-policy">4.2 牺牲者选择策略（Victim Selection Policy）</a></li><li class="toc-h3"><a href="#43-零泄漏零双释与输出一致性的回退状态机">4.3 零泄漏、零双释与输出一致性的回退状态机</a></li><li class="toc-h2"><a href="#5-实战推导与参考代码自测含完整-radixcache-核心逻辑">5. 实战推导与参考代码自测（含完整 RadixCache 核心逻辑）</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#part-1-系统定位代码底座与-nvidia-l4-显存红线">Part 1 系统定位、代码底座与 NVIDIA L4 显存红线</a></li><li class="toc-h3"><a href="#11-milestone-2-分页引擎的三项结构性死穴">1.1 Milestone 2 分页引擎的三项结构性死穴</a></li><li class="toc-h3"><a href="#12-miniengine-端到端数据流与-milestone-3-协同闭环">1.2 MiniEngine 端到端数据流与 Milestone 3 协同闭环</a></li><li class="toc-h3"><a href="#13-精确核定-qwenqwen3-8b-在-nvidia-l4-上的静态显存切分">1.3 精确核定 Qwen/Qwen3-8B 在 NVIDIA L4 上的静态显存切分</a></li><li class="toc-h2"><a href="#part-2-part-achunked-prefill-数学推导与跨块内核实现">Part 2 Part A：Chunked Prefill 数学推导与跨块内核实现</a></li><li class="toc-h3"><a href="#21-逐算子推导为什么未分块-packed-prefill-会直接击穿-l4-显存">2.1 逐算子推导：为什么未分块 Packed Prefill 会直接击穿 L4 显存？</a></li><li class="toc-h3"><a href="#22-roofline-第一性原理严格证明---prefill-chunk-size-的甜点区选型">2.2 Roofline 第一性原理：严格证明 --prefill-chunk-size 的甜点区选型</a></li><li class="toc-h3"><a href="#23-跨块注意力与不对称-qk-元数据精确对齐">2.3 跨块注意力与不对称 Q/K 元数据精确对齐</a></li><li class="toc-h3"><a href="#24-part-a-验收目标与实验设计规范">2.4 Part A 验收目标与实验设计规范</a></li><li class="toc-h2"><a href="#part-3-part-b页对齐-radix-prefix-cache-与并发防驱逐状态机">Part 3 Part B：页对齐 Radix Prefix Cache 与并发防驱逐状态机</a></li><li class="toc-h3"><a href="#31-四项核心架构约束与页对齐硬件铁律">3.1 四项核心架构约束与“页对齐”硬件铁律</a></li><li class="toc-h3"><a href="#32-页边界节点分裂锁传播与并发重复页消歧">3.2 页边界节点分裂、锁传播与并发重复页消歧</a></li><li class="toc-h3"><a href="#33-kvmemorypool-与-radixcacheevict-的物理页守恒与级联驱逐">3.3 KVMemoryPool 与 RadixCache.evict() 的物理页守恒与级联驱逐</a></li><li class="toc-h3"><a href="#34-benchcachepy-加速比的定量数学模型shared-与-multiturn">3.4 bench_cache.py 加速比的定量数学模型（shared 与 multiturn）</a></li><li class="toc-h3"><a href="#35-part-b-官方脚手架与接口契约核对">3.5 Part B 官方脚手架与接口契约核对</a></li><li class="toc-h2"><a href="#part-4-bonusdecode-time-retraction抢占回退协议">Part 4 Bonus：Decode-Time Retraction（抢占回退协议）</a></li><li class="toc-h3"><a href="#41-为什么开启-chunked-prefill-radixcache-仍会发生-decode-oom">4.1 为什么开启 Chunked Prefill + RadixCache 仍会发生 Decode OOM？</a></li><li class="toc-h3"><a href="#42-牺牲者选择策略victim-selection-policy">4.2 牺牲者选择策略（Victim Selection Policy）</a></li><li class="toc-h3"><a href="#43-零泄漏零双释输出一致的五步回退状态机">4.3 零泄漏、零双释、输出一致的五步回退状态机</a></li><li class="toc-h2"><a href="#part-5-官方启动命令与-9-项-gradescope-验收清单">Part 5 官方启动命令与 9 项 Gradescope 验收清单</a></li><li class="toc-h3"><a href="#51-标准启动命令nvidia-l4-qwenqwen3-8b">5.1 标准启动命令（NVIDIA L4 + Qwen/Qwen3-8B）</a></li><li class="toc-h3"><a href="#52-gradescope-pdf-报告交付逐项核对表">5.2 Gradescope PDF 报告交付逐项核对表</a></li><li class="toc-h2"><a href="#exercises-实战参考实现与工程排错自测">Exercises 实战参考实现与工程排错自测</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>

@@ -76,14 +76,14 @@
           <a href="./guide/">切换至交互精学版 →</a>
         </div>
       </header>
-      <article class="prose"><p><strong>Stanford CS349D（Spring 2026）：AI Inference Infrastructure（AI 推理基础设施）</strong> 是斯坦福大学开设的研究生级前沿系统研讨与工程实战课程。随着大语言模型（LLM）与 Agentic AI 技术的快速普及，<strong>高效、低延迟且具成本效益的大规模推理服务（AI Inference at Scale）</strong> 已成为 AI 基础设施领域最核心的技术挑战。本课程围绕生产级 LLM 推理系统背后的核心算法、硬件架构协同设计与工程决策展开，通过 <strong>19 讲（共 48 篇前沿论文研讨、特邀报告与作业辅导）</strong> 与 <strong>CS349D-MiniEngine 四大递增式实战里程碑</strong>，系统打通从单卡算子内核到千卡集群调度的完整知识谱系。</p>
+      <article class="prose"><p><strong>Stanford CS349D</strong>（Spring 2026，<a href="https://web.stanford.edu/class/cs349d/">官方课程主页</a>）聚焦大语言模型（LLM）与智能体人工智能（Agentic AI）大规模部署中的<strong>推理基础设施与系统工程</strong>（AI Inference Infrastructure）。本研究生研讨与实战课程围绕生产环境中高效、低成本服务大语言模型所需的核心算法、系统架构与工程决策展开，由 19 讲论文研讨与专题课（涵盖 29 篇必读论文与 19 篇选读论文）以及递增式推理引擎工程项目 <a href="https://github.com/stanford-mast/CS349D-miniengine">CS349D-miniengine</a>（四大官方里程碑）构成。</p>
 <blockquote>
-<p><strong>独立分章导览</strong>：本课程总览页集中呈现课程理念、教学安排、全 19 讲 48 篇论文日程索引、MiniEngine 系统架构及 Roofline 第一性原理参考公式。各讲论文精研与实验指导均已独立成页——例如 Lecture 1 必选读论文（<em>How to Read a Paper</em>、<em>Efficient LLM Serving Survey</em>、<em>Clockwork</em>）的完整精讲位于 <a href="lec01-introduction/">Lecture 1：AI 推理基础设施导论、系统综述与 Clockwork</a>（<a href="guide/lec01-introduction/">交互精学版</a>）。</p>
+<p><strong>双版本章节导航</strong>：本页汇总课程教学安排、Spring 2026 完整日程与 48 篇论文索引、课程知识体系主线、MiniEngine 架构与里程碑规范，以及贯穿全课程的推理性能第一性原理参考公式。各讲论文精讲与里程碑实验源码解析均独立成章，支持<strong>精译版</strong>与<strong>交互精学版</strong>双轨阅读——例如从第 1 讲开始阅读：<a href="lec01-introduction/">Lecture 01：推理导论、系统综述与 Clockwork</a>（<a href="guide/lec01-introduction/">交互精学版</a>）。</p>
 </blockquote>
 <hr>
-<h2 id="课程基本情况与教学团队course-staff-amp-logistics">课程基本情况与教学团队（Course Staff &amp; Logistics）</h2>
-<p>本课程以研究型研讨课（Research Seminar）结合从零构建推理服务引擎（Mini Serving Engine）的形式开展，不设传统纸质教材，所有核心内容依托一线系统顶会论文（OSDI、SOSP、NSDI、ASPLOS、MLSys、ICML、NeurIPS 等）与开源工程代码库推进。</p>
-<h3 id="教学团队course-staff">教学团队（Course Staff）</h3>
+<h2 id="课程基本情况教学团队与考核机制">课程基本情况、教学团队与考核机制</h2>
+<p>根据官方课程大纲，CS349D 以高密度一线论文研讨（Research Seminar）搭配端到端系统构建（Mini Serving Engine）推进，不设固定纸质教材，全部技术讨论锚定 OSDI、SOSP、NSDI、ASPLOS、MLSys、ICML、NeurIPS 等系统与机器学习顶会论文及工业界开源推理引擎实践。</p>
+<h3 id="教学团队与答疑安排">教学团队与答疑安排</h3>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -95,56 +95,54 @@
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>主讲教师（Instructor）</strong></td>
+<td style="text-align:left"><strong>主讲教师</strong>（Instructor）</td>
 <td style="text-align:left"><strong>Christos Kozyrakis</strong></td>
 <td style="text-align:left"><a href="https://web.stanford.edu/~kozyraki/">web.stanford.edu/~kozyraki</a></td>
 <td style="text-align:left">周一（Mon）4:30 PM – 5:30 PM · Gates Hall 444</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>助教（Teaching Assistant）</strong></td>
+<td style="text-align:left"><strong>助教</strong>（Teaching Assistant）</td>
 <td style="text-align:left"><strong>Zhiqiang Xie</strong></td>
 <td style="text-align:left"><a href="https://zhiqiangxie.com/">zhiqiangxie.com</a></td>
 <td style="text-align:left">周三（Wed）3:00 PM – 4:00 PM · Gates 418</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>助教（Teaching Assistant）</strong></td>
+<td style="text-align:left"><strong>助教</strong>（Teaching Assistant）</td>
 <td style="text-align:left"><strong>Swapnil Gandhi</strong></td>
 <td style="text-align:left"><a href="https://swapnilgandhi.com/">swapnilgandhi.com</a></td>
 <td style="text-align:left">周五（Fri）2:00 PM – 3:00 PM · Gates 418</td>
 </tr>
 </tbody>
 </table></div>
-<h3 id="课堂时间与地点logistics">课堂时间与地点（Logistics）</h3>
+<h3 id="授课时间与地点">授课时间与地点</h3>
 <ul>
-<li><strong>授课时间（Lectures）</strong>：每周一、周三（Mon/Wed）<strong>1:30 PM – 2:50 PM</strong></li>
-<li><strong>上课地点（Location）</strong>：Stanford <strong><a href="https://campus-map.stanford.edu/?srch=160-124#">Building 160, Room 124 (160-124)</a></strong></li>
-<li><strong>开课学期</strong>：Stanford Spring 2026（2026 年 3 月 30 日 – 2026 年 6 月 3 日，共 10 周）</li>
+<li><strong>授课时间</strong>（Lectures）：每周一、周三（Mon/Wed）1:30 PM – 2:50 PM</li>
+<li><strong>授课教室</strong>（Location）：Stanford <a href="https://campus-map.stanford.edu/?srch=160-124#">Building 160, Room 124 (160-124)</a></li>
+<li><strong>学期周期</strong>（Term）：Stanford Spring 2026（2026 年 3 月 30 日 – 2026 年 6 月 3 日，共 10 周）</li>
 </ul>
-<hr>
-<h2 id="研讨课组织形式与评分标准lectures-amp-grading">研讨课组织形式与评分标准（Lectures &amp; Grading）</h2>
-<p>根据课程官方大纲，CS349D 的课堂教学与考核方式旨在培养学生对前沿系统论文的批判性审视能力与端到端系统构建能力：</p>
+<h3 id="研讨课组织形式与评分构成">研讨课组织形式与评分构成</h3>
 <ul>
-<li><strong>课前论文精读与摘要提交</strong>：绝大多数讲次用于必读论文（Required Readings）的课堂深度研讨。所有学生须在每节课前完成论文阅读，并在 <strong>Gradescope</strong> 提交一篇简短的论文摘要（Paper Summary）。</li>
-<li><strong>轮值领读与课堂笔记机制</strong>：每讲指派 <strong>2 名学生</strong>作为主讲人，负责系统性引入当讲论文并主持课堂技术讨论（Introduce the papers and manage the discussion）；另指派 <strong>2 名学生</strong>担任记录员，负责整理高质量的课堂技术笔记（Keep notes）。</li>
-<li><strong>工业界特邀讲座（Guest Lectures）</strong>：课程期间穿插来自一线 AI 基础设施工业界专家的专题报告（如第 8 讲邀请 RadixArk 创始人 <strong>Ying Sheng</strong> 分享 SGLang 工业级演进架构）。</li>
-<li><strong>暂定评分构成（Tentative Grading Breakdown）</strong>：
+<li><strong>课前精读与摘要提交</strong>：绝大多数讲次用于必读论文（Required Readings）的课堂深度研讨。学生须在每讲课前完成论文阅读，并在 Gradescope 提交一份简短的论文摘要（Paper Summary）。</li>
+<li><strong>轮值领读与笔记分工</strong>：每讲指派 <strong>2 名学生</strong>负责介绍论文并主持课堂讨论（introduce the papers and manage the discussion），另指派 <strong>2 名学生</strong>负责记录课堂技术笔记（keep notes）。</li>
+<li><strong>工业界特邀报告</strong>（Guest Lectures）：部分讲次邀请一线工业界专家主讲（如第 8 讲邀请 RadixArk 创始人 Ying Sheng 分享 SGLang 架构演进）。</li>
+<li><strong>暂定评分构成</strong>（Tentative Grading Breakdown）：
 <ul>
-<li><strong>工程作业（Coursework / MiniEngine 里程碑）</strong>：<strong>50%</strong></li>
-<li><strong>领读一讲论文（Leading a lecture）</strong>：<strong>25%</strong></li>
-<li><strong>课堂参与与讨论（In-class participation）</strong>：<strong>25%</strong></li>
+<li><strong>工程作业</strong>（Coursework / MiniEngine 里程碑）：50%</li>
+<li><strong>领读一讲论文</strong>（Leading a lecture）：25%</li>
+<li><strong>课堂参与和讨论</strong>（In-class participation）：25%</li>
 </ul>
 </li>
 </ul>
 <hr>
-<h2 id="spring-2026-完整课程日程48-篇论文与全站章节索引">Spring 2026 完整课程日程、48 篇论文与全站章节索引</h2>
-<p>下表完整收录 Stanford CS349D Spring 2026 官方日程（<code>schedule.js</code>）中的 <strong>19 讲全部安排</strong>（含 5 月 25 日 Memorial Day 停课日）、<strong>29 篇必读论文（Required）</strong>、<strong>19 篇选读论文（Optional）</strong>、<strong>4 大 MiniEngine 里程碑截止时间</strong>，以及全站 <strong>20 个独立章节</strong>的完整精译版与交互精学版直达链接。</p>
+<h2 id="spring-2026-完整课程日程与-48-篇论文索引">Spring 2026 完整课程日程与 48 篇论文索引</h2>
+<p>下表严格对应官方 <code>schedule.js</code> 全部 20 条日程记录（第 1–19 讲及 5 月 25 日 Memorial Day 停课日），保留全部 <strong>29 篇必读论文</strong>（Required）与 <strong>19 篇选读论文</strong>（Optional）的英文原题与上游链接、四大里程碑截止日期，以及本站 20 个独立章节的直达入口。</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">讲次与日期</th>
 <th style="text-align:left">课程主题（Topic）</th>
-<th style="text-align:left">必读论文（Required, 29 篇）与选读论文（Optional, 19 篇）</th>
-<th style="text-align:left">作业截止（Deadlines）</th>
+<th style="text-align:left">必读论文（Required）与选读论文（Optional）</th>
+<th style="text-align:left">截止日期（Deadlines）</th>
 <th style="text-align:left">本站独立章节（精译版 / 精学版）</th>
 </tr>
 </thead>
@@ -200,8 +198,8 @@
 </tr>
 <tr>
 <td style="text-align:left"><strong>L08</strong> · Wed Apr 22</td>
-<td style="text-align:left"><strong>Guest Lecture: SGLang</strong>（Ying Sheng, founder of RadixArk）</td>
-<td style="text-align:left"><em>工业界特邀讲座（无课前必读论文）</em></td>
+<td style="text-align:left"><strong>SGLang</strong>（特邀报告：Ying Sheng, founder of RadixArk）</td>
+<td style="text-align:left"><em>工业界特邀讲座（Guest Lecture）</em></td>
 <td style="text-align:left">—</td>
 <td style="text-align:left"><a href="lec08-sglang-guest/">L08 精译版</a> · <a href="guide/lec08-sglang-guest/">L08 精学版</a></td>
 </tr>
@@ -262,7 +260,7 @@
 <td style="text-align:left"><a href="lec16-memory/">L16 精译版</a> · <a href="guide/lec16-memory/">L16 精学版</a></td>
 </tr>
 <tr>
-<td style="text-align:left"><em>—</em> · Mon May 25</td>
+<td style="text-align:left">— · Mon May 25</td>
 <td style="text-align:left"><em>Memorial Day — No Class</em>（美国阵亡将士纪念日停课）</td>
 <td style="text-align:left">—</td>
 <td style="text-align:left">—</td>
@@ -285,137 +283,188 @@
 <tr>
 <td style="text-align:left"><strong>L19</strong> · Wed Jun 3</td>
 <td style="text-align:left"><strong>Project Presentations</strong>（期末项目展示与答辩）</td>
-<td style="text-align:left"><em>学生 M4 高阶特性与自主提案成果展示</em></td>
+<td style="text-align:left"><em>期末工程成果展示（Presentation）</em></td>
 <td style="text-align:left">—</td>
 <td style="text-align:left"><a href="milestone4-advanced/">M4 &amp; L19 精译版</a> · <a href="guide/milestone4-advanced/">M4 &amp; L19 精学版</a></td>
 </tr>
 </tbody>
 </table></div>
 <blockquote>
-<p><strong>阅读提示</strong>：课程官网脚注注明“Readings may be updated closer to each class date”。上表完整保留了 Spring 2026 最终锁定的全部 19 讲 48 篇论文链接；其中 L04 与 L13 两次编程作业辅导课（Programming Assignment Meetings）及 L19 期末展示分别并入对应的 MiniEngine 里程碑实战章节深入展开。</p>
+<p><strong>官方日程脚注</strong>：<em>Readings may be updated closer to each class date.</em>（具体阅读书目可能在临近开课时微调；上表完整收录 Spring 2026 官方 <code>schedule.js</code> 发布的全部 19 讲 48 篇论文与 4 项里程碑节点。L04、L13 两次编程作业辅导课及 L19 期末展示已分别并入对应的 MiniEngine 里程碑章节展开。）</p>
 </blockquote>
 <hr>
+<h2 id="课程技术主线从单卡算子到集群多租户">课程技术主线：从单卡算子到集群多租户</h2>
+<p>CS349D 的 19 讲并非松散的论文拼盘，而是沿着<strong>瓶颈转移与系统层级上移</strong>的严格因果脉络组织的三个递进模块：</p>
+<h3 id="模块-i并行策略推理引擎批处理与-pd-分离l01l06">模块 I：并行策略、推理引擎、批处理与 PD 分离（L01–L06）</h3>
+<p>解决经典单模型自回归推理中<strong>计算与显存带宽失配</strong>、<strong>KV 碎片化</strong>以及 <strong>Prefill/Decode 相互干扰</strong>的基础问题：</p>
+<ul>
+<li><strong><a href="lec01-introduction/">L01 推理导论与系统基线</a></strong>：建立系统论文三遍精读法（Keshav），以 <em>Efficient LLM Serving Survey</em> 梳理 LLM 推理系统分类学，并通过 <em>Clockwork</em> 确立以确定性执行和可预测尾延迟为核心的服务设计哲学。</li>
+<li><strong><a href="lec02-parallelism/">L02 分布式推理并行</a></strong>：从 <em>FlexFlow</em> 的 SOAP 搜索空间与 <em>Alpa</em> 的层间/层内两级自动并行出发，结合 <em>Efficiently Scaling Transformer Inference</em> 定量刻画延迟-吞吐帕累托前沿，再延伸至长上下文弹性序列并行 <em>LoongServe</em> 与面向生产负载的自适应并行 <em>Arctic</em>。</li>
+<li><strong><a href="lec03-serving-engines/">L03 现代推理服务引擎</a></strong>：对比两大现代引擎基石——vLLM（<em>PagedAttention<em>）借鉴操作系统虚拟内存消除 KV Cache 内外碎片，</em>SGLang</em> 通过 RadixAttention 与前端编程原语联合设计实现多轮/树状结构化生成的前缀自动复用。</li>
+<li><strong><a href="lec05-batching/">L05 批处理演进</a></strong>：从多框架预测服务 <em>Clipper</em> 的延迟约束自适应批处理，演进到 <em>Orca</em> 的迭代级调度（Iteration-Level Scheduling）与选择性批处理（Selective Batching），消除静态批处理的队头阻塞与空槽浪费。</li>
+<li><strong><a href="lec06-disaggregation/">L06 Prefill-Decode 分离与混批</a></strong>：剖析 Prefill 计算密集型与 Decode 访存密集型共置引发的 TTFT/TPOT 互相抢占，系统对照 <em>DistServe</em>、<em>SplitWise</em> 与 NVIDIA <em>Dynamo</em>（NIXL 跨节点 KV 传输）的分离式架构，以及 <em>SarathiServe</em> 基于 Chunked Prefill 的混批路线。</li>
+</ul>
+<h3 id="模块-ii解码加速长上下文缓存注意力内核与稀疏混合架构l07l12">模块 II：解码加速、长上下文缓存、注意力内核与稀疏/混合架构（L07–L12）</h3>
+<p>在现代引擎成型后，进一步向<strong>突破自回归串行墙</strong>、<strong>跨层级 KV 池化</strong>、<strong>硬件微架构内核优化</strong>以及<strong>非稠密模型服务化</strong>纵深推进：</p>
+<ul>
+<li><strong><a href="lec07-speculative-decoding/">L07 投机解码</a></strong>：推导 <em>Speculative Decoding</em> 无损拒绝采样的数学等价性与加速条件，并解析 <em>SpecInfer</em> 如何以树状并行草稿验证（Tree-based Parallel Verification）进一步提升单次目标模型前向的期望接受长度。</li>
+<li><strong><a href="lec08-sglang-guest/">L08 特邀报告：SGLang 与 RadixArk</a></strong>：由 RadixArk 创始人 Ying Sheng 深度剖析 SGLang 工业级演进——零开销 CPU 调度器重叠、RadixCache 工程落地、Cache-Aware 路由与大规模推理栈演进。</li>
+<li><strong><a href="lec09-context-management/">L09 长上下文 KV 缓存管理</a></strong>：从单机 HBM 走向跨节点分级存储与网络流式传输——<em>MoonCake</em> 提出以 KVCache 为中心的分离式架构，<em>CacheGen</em> 通过流式张量压缩对抗网络带宽瓶颈，<em>Strata</em> 探索 GPU 辅助的分层 KV I/O 管线。</li>
+<li><strong><a href="lec10-efficient-attention/">L10 高效注意力内核</a></strong>：剖析 <em>FlashAttention</em> 的 IO 感知分块与 Online Softmax，追踪 Hopper 与 Blackwell 时代 <em>FA3</em> / <em>FA4</em> 对异步 WGMMA/TMA 与低精度流水线的硬件协同设计，以及 <em>FlashInfer</em> 面向异构 KV 布局与动态批处理的统一内核抽象。</li>
+<li><strong><a href="lec11-hybrid-llms/">L11 混合架构与稀疏注意力</a></strong>：研究状态空间模型（<em>Mamba<em>）与 Transformer 混合后的推理新瓶颈——</em>Marconi</em> 解决混合模型循环状态无法按任意前缀切片的缓存复用难题，<em>DeepSeek-V3.2</em> 展示面向超长上下文的细粒度稀疏注意力与 MLA 推理协同。</li>
+<li><strong><a href="lec12-moe-serving/">L12 大规模 MoE 推理</a></strong>：从 <em>Original MoE paper</em> 的稀疏门控出发，剖析现代超大 MoE 模型的显存与 All-to-All 通信瓶颈——<em>MegaScale-Infer</em> 的 Attention/FFN 分离与微批 Ping-Pong 掩蔽、<em>Helix Parallelism</em> 的超长上下文并行重切分，以及 <em>FlashMoE</em> 的常驻融合内核设计。</li>
+</ul>
+<h3 id="模块-iii集群路由agent-工作流长期记忆rl-推理与多租户隔离l14l18">模块 III：集群路由、Agent 工作流、长期记忆、RL 推理与多租户隔离（L14–L18）</h3>
+<p>面向多实例集群、多步 Agentic AI、推理时强化学习后训练与云原生多租户等前沿系统场景：</p>
+<ul>
+<li><strong><a href="lec14-routing-balancing/">L14 前缀感知路由与负载均衡</a></strong>：剖析 <em>Preble</em> 在分布式实例间平衡前缀缓存局部性与计算负载的 E2 协同调度，以及 <em>LLMSELECTOR</em> 面向多模型组合的成本-准确率最优路由策略。</li>
+<li><strong><a href="lec15-agentic-workflows/">L15 Agentic 工作流调度</a></strong>：结合 <em>MetaGPT</em> 与 <em>DSPy</em> 的多步程序结构，分析 <em>Autellix</em> 将完整 Agent 程序提升为一等调度对象以降低端到端任务延迟，以及 <em>Parrot</em> 通过语义变量与数据流图挖掘跨请求共享与优化机会。</li>
+<li><strong><a href="lec16-memory/">L16 Agent 长期记忆与上下文压缩</a></strong>：系统比较四类上下文与记忆架构——通过自学习将语料压缩为紧凑 KV 状态的参数化缓存 <em>Cartridges</em>、动态图结构外部记忆 <em>mem0</em>、类操作系统分层上下文分页 <em>MemGPT</em>，以及 <em>Agentic Context Engineering</em>。</li>
+<li><strong><a href="lec17-rl-serving/">L17 大规模强化学习推理底座</a></strong>：结合 <em>DeepSeek R1 Technical Report</em> 揭示的长思维链 Rollout 瓶颈，解析 <em>HybridFlow</em>（veRL）的混合控制流与 3D-HybridEngine 权重重切分，以及 <em>RLHFuse</em> 消除多阶段生成与训练气泡的流水融合技术。</li>
+<li><strong><a href="lec18-multitenancy/">L18 GPU 多租户与资源隔离</a></strong>：剖析云端多租户共享 GPU 的底层隔离机制——<em>LithOS</em> 在 TPC 粒度实现微架构级空间窃取与调度，<em>Prism</em> 通过跨模型共享虚拟显存气球池（kvcached）消除静态显存割裂，<em>Fork in the Road</em> 探讨 Serverless 推理快速冷启动与状态分叉。</li>
+</ul>
+<hr>
 <h2 id="courseworkcs349d-miniengine-实战体系与四大里程碑">Coursework：CS349D-MiniEngine 实战体系与四大里程碑</h2>
-<p>课程实战项目旨在让学生在全面了解 LLM 服务系统原理的同时，亲手从零打磨一个现代推理引擎。课程提供官方基准代码库 <strong><a href="https://github.com/stanford-mast/CS349D-miniengine">CS349D-miniengine</a></strong>（受 <a href="https://github.com/sgl-project/mini-sglang">mini-sglang</a> 启发），包含起始代码框架、基准测试脚本与共享 GCP GPU 运行环境。学生在 4 个里程碑中基于同一份引擎代码库持续叠加新特性——<strong>所有后续里程碑必须与前置特性保持全量兼容（All features must remain compatible）</strong>，因此工程复杂度随进度逐步升级。</p>
-<h3 id="官方四大里程碑milestones与专项会议">官方四大里程碑（Milestones）与专项会议</h3>
-<p>课程主页初步规划了 4 个演进方向（并行加速、连续批处理与 PagedAttention、上下文缓存与分块预填充、以及投机解码/分层缓存/PD 分离或自主提案），Spring 2026 实际发布的 <code>CS349D-miniengine</code> 里程碑任务及配套辅导安排如下：</p>
-<ol>
-<li><strong>Milestone 1（L04 PA Meeting 1 辅导 · L07 Apr 20 截止）</strong> — <a href="milestone1-batching/">源码底座与连续批处理</a>（<a href="guide/milestone1-batching/">精学版</a>）
-<ul>
-<li>完成 GCP L4 GPU VM 环境搭建、<code>miniengine/</code> 全模块源码导读，将单请求阻塞式 <code>baseline</code> 模式升级为支持多并发请求的 <code>batched</code> Padded Continuous Batching 调度与批处理解码。</li>
-<li><strong>L04（Programming Assignment Meeting 1）</strong>：重点对齐 MiniEngine 架构边界、OpenAI 流式异步队列语义，以及 <code>bench_serving.py</code> / <code>bench_accuracy.py</code> 双轨评测流。</li>
-</ul>
-</li>
-<li><strong>Milestone 2（L11 May 4 截止）</strong> — <a href="milestone2-paged-kv/">预分配 Paged KV 池、PagedAttention 与编译加速</a>（<a href="guide/milestone2-paged-kv/">精学版</a>）
-<ul>
-<li>实现静态显存池 <code>kv_memory_pool.py</code>（页大小可配的 Page-Major 布局 <code>(num_pages, page_size, num_kv_heads, head_dim)</code> 与 Page 0 Scratch Sink）、Packed Varlen Prefill 与 PagedAttention 解码，并集成 <code>torch.compile</code> 与 Extra-credit CUDA Graphs 消除 Python/Kernel 启动开销。</li>
-</ul>
-</li>
-<li><strong>Milestone 3（L13 PA Meeting 2 辅导 · L15 May 18 截止）</strong> — <a href="milestone3-chunked-radix/">分块预填充、Radix 缓存与 Retraction</a>（<a href="guide/milestone3-chunked-radix/">精学版</a>）
-<ul>
-<li>实现 <code>--prefill-chunk-size</code> 分块预填充以压制激活显存峰值并消除 Prefill 对 Decode 的延迟尖峰；实现基于基数树（Radix Tree）与 LRU 淘汰的前缀复用缓存 <code>radix_cache.py</code>；并实现 Decode OOM 抢占恢复（Retraction）机制保证高并发稳定性。</li>
-<li><strong>L13（Programming Assignment Meeting 2）</strong>：深入剖析 Chunked Prefill 混合批调度边界、Radix 页所有权与引用计数陷阱，以及 <code>bench_cache.py</code> 多轮对话/共享前缀命中率调优。</li>
-</ul>
-</li>
-<li><strong>Milestone 4（L18 Jun 1 截止 · L19 Jun 3 展示）</strong> — <a href="milestone4-advanced/">高阶三选一与 L19 期末展示</a>（<a href="guide/milestone4-advanced/">精学版</a>）
-<ul>
-<li>三选一开放式高阶特性挑战：<strong>Track 1</strong> GPU+CPU 分层 KV 缓存（HiCache）；<strong>Track 2</strong> 基于 Qwen3-0.6B 或 EAGLE-3 的投机解码（Speculative Decoding）；<strong>Track 3</strong> 学生自主提案（如 PD 分离、量化 KV 等研究课题）。</li>
-<li><strong>L19（Project Presentations）</strong>：全班现场汇报 Milestone 4 系统设计、精度回归结果（MMLU/GSM8K）与生产级负载性能消融曲线。</li>
-</ul>
-</li>
-</ol>
-<h3 id="miniengine-端到端数据流与完整源码架构表">MiniEngine 端到端数据流与完整源码架构表</h3>
-<p>MiniEngine 默认以 <code>Qwen/Qwen3-4B-Instruct-2507</code>（或 <code>Qwen/Qwen3-8B</code>）为目标模型，对外提供与 OpenAI <code>/v1/chat/completions</code> 兼容的 SSE 流式接口，核心执行链路如下：</p>
-<pre><code class="hljs language-text">Client (curl / benchmark) ──▶ FastAPI HTTP Server (server.py)
-                                       │
-                                       ▼
-                              Scheduler Thread (scheduler.py)  ◀── 核心优化靶点
-                                       │
-                                       ▼
-                Engine (engine.py) ──▶ Qwen3 Model (model.py) + Sampler (sampler.py)
-                       │
-                       ├──▶ KVMemoryPool (kv_memory_pool.py, M2+)
-                       └──▶ RadixCache   (radix_cache.py, M3+)
+<p>课程主页对工程项目（Mini Serving Engine）的核心定位如下：本课程不仅提供 LLM 服务系统的全面视角，更要求学生亲手构建一个最小化但性能达标的推理引擎。课程提供起始代码库（<a href="https://github.com/stanford-mast/CS349D-miniengine">CS349D-miniengine</a>，受 <a href="https://github.com/sgl-project/mini-sglang">mini-sglang</a> 启发）、基准评测脚本与共享 GPU 实验环境（GCP NVIDIA L4 24GB VM）。学生需在四个里程碑中基于同一代码底座持续叠加新特性，且<strong>所有特性必须向后保持全量兼容</strong>（all features must remain compatible），工程复杂度随里程碑递进上升。</p>
+<blockquote>
+<p><strong>大纲初稿与 Spring 2026 实际发布的对应说明</strong>：课程官网 <code>course_index.html</code> 中最初暂定（tentative）的四个演进主题为：（1）Data parallelism and tensor parallelism；（2）Continuous batching and PagedAttention；（3）Context caching and chunked prefill；（4）Advanced feature（speculative decoding、hierarchical context caching、prefill-decode disaggregation 或学生自主提案）。Spring 2026 在单卡 L4 共享环境下最终发布的 <code>CS349D-miniengine</code> 四个正式里程碑将并行研讨集中在 L02/L12，而将工程实战聚焦于单机高吞吐核心链路，具体规格如下表所示。</p>
+</blockquote>
+<h3 id="系统架构与完整模块清单">系统架构与完整模块清单</h3>
+<p>MiniEngine 对外提供 OpenAI 兼容的 <code>/v1/chat/completions</code>（SSE 流式）接口，并以<strong>调度器</strong>（<code>scheduler.py</code>）作为贯穿全学期的核心优化靶点：</p>
+<pre><code class="hljs language-text">┌──────────┐     ┌─────────────┐     ┌───────────┐
+│  Client   │────▶│  HTTP Server │────▶│ Scheduler  │
+│ (curl/py) │◀────│  (FastAPI)   │◀────│  (Thread)  │
+└──────────┘     └─────────────┘     └─────┬─────┘
+                                           │
+                                     ┌─────▼─────┐
+                                     │   Engine   │
+                                     │ (HF Model) │
+                                     └───────────┘
 </code></pre>
+<p>在 Milestone 2 与 Milestone 3 中，<code>Engine</code> 与 <code>Scheduler</code> 之下进一步挂接静态分页显存池 <code>KVMemoryPool</code>（<code>kv_memory_pool.py</code>）与基数树前缀缓存 <code>RadixCache</code>（<code>radix_cache.py</code>）。全部源码模块与评测脚本职责如下：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">模块 / 文件路径</th>
-<th style="text-align:left">核心职责与工程定位</th>
+<th style="text-align:left">核心职责与技术细节</th>
 <th style="text-align:left">对应里程碑</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:left"><code>miniengine/__main__.py</code></td>
-<td style="text-align:left">CLI 入口，解析 <code>--model</code>、<code>--mode</code>（<code>baseline</code> / <code>batched</code> / <code>paged</code>）、<code>--mem-fraction-static</code>、<code>--page-size</code>、<code>--torch-compile</code>、<code>--cuda-graph</code> 等运行参数并启动服务</td>
+<td style="text-align:left">CLI 启动入口：解析 <code>--model</code>、<code>--dtype</code>、<code>--max-running</code>、<code>--mode</code>（<code>baseline</code> / <code>batched</code> / <code>paged</code>）、<code>--attention-backend</code>（<code>flashinfer</code> / <code>flash_attn</code>）、<code>--page-size</code>、<code>--mem-fraction-static</code>、<code>--kv-pool-gb</code>、<code>--torch-compile</code>、<code>--cuda-graph</code> 等参数</td>
 <td style="text-align:left">全里程碑</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/core.py</code></td>
-<td style="text-align:left">定义贯穿全系统的核心数据结构：<code>RequestStatus</code>（<code>WAITING</code>/<code>RUNNING</code>/<code>FINISHED</code>）、<code>SamplingParams</code>、<code>Request</code> 与流式交付单元 <code>TokenOutput</code></td>
+<td style="text-align:left">核心数据结构：<code>RequestStatus</code>（<code>WAITING</code> / <code>RUNNING</code> / <code>FINISHED</code>）、<code>SamplingParams</code>、<code>Request</code>（含 M3 <code>cache_hit_tokens</code> 记账字段）与流式输出单元 <code>TokenOutput</code></td>
 <td style="text-align:left">M1+</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/model.py</code></td>
-<td style="text-align:left">纯 PyTorch 手写裸金属 Qwen3 模型（36 层 TransformerBlock、RMSNorm、GQA + QK-Norm + RoPE、SwiGLU MLP 与 tied LM Head），直接通过 <code>load_state_dict()</code> 加载 HuggingFace Safetensors 权重</td>
+<td style="text-align:left">纯 PyTorch 裸金属 Qwen3 实现（无 HuggingFace 模型类封装），直接加载 Safetensors 权重；以 Qwen3-4B 为参考：<code>Embedding(151936, 2560)</code>、36 层 <code>TransformerBlock</code>（<code>RMSNorm -&gt; Attention(GQA + QK-Norm + RoPE) -&gt; RMSNorm -&gt; SwiGLU MLP</code>）与共享权重 LM Head，并定义 <code>FlashInferContext</code> 分页后端封装</td>
 <td style="text-align:left">M1+</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/engine.py</code></td>
-<td style="text-align:left">封装 <code>CausalLM</code> 的黑盒执行层：负责模型加载、Chat-Template 分词/解码、Prefill/Decode 前向调度（含 <code>baseline</code>/<code>batched</code> 独立 KV 与 <code>paged</code> 模式下的 <code>_paged_state</code> 与 <code>FlashInferContext</code> 适配）</td>
+<td style="text-align:left">封装 <code>CausalLM</code> 的执行引擎：负责分词、Chat Template 编码、Prefill 与 Decode 前向（涵盖 M1 <code>batched_decode</code> 填充解码及 M2+ Packed Varlen Prefill / PagedAttention Decode）</td>
 <td style="text-align:left">M1–M4</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/sampler.py</code></td>
-<td style="text-align:left">Token 采样模块，实现基于 GPU <code>(batch=1, vocab)</code> logits 的 Greedy、Temperature、Top-k、Top-p（Nucleus）与重复惩罚（Repetition Penalty）采样</td>
+<td style="text-align:left">Token 采样器：支持 Greedy、Temperature、Top-k、Top-p（Nucleus）与重复惩罚（Repetition Penalty）</td>
 <td style="text-align:left">M1+</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/scheduler.py</code></td>
-<td style="text-align:left">后台调度线程与主调度循环（<strong>全课程核心优化靶点</strong>）：负责准入等待请求、协同执行 Prefill/Decode 步、回收完成请求并向客户端 <code>token_queue</code> 推流</td>
+<td style="text-align:left">独立后台调度线程与 <code>step()</code> 主循环（核心优化靶点）：管理请求准入、Prefill/Decode 迭代协同、完成回收与流式 <code>token_queue</code> 推送</td>
 <td style="text-align:left">M1–M4</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/server.py</code></td>
-<td style="text-align:left">轻量级 OpenAI 兼容 FastAPI HTTP 服务层（<code>POST /v1/chat/completions</code>、<code>GET /v1/models</code>、<code>GET /health</code>），仅负责 HTTP 协议与内部 <code>Request</code> 对象的双向转换</td>
+<td style="text-align:left">OpenAI 兼容 FastAPI 服务层：提供 <code>POST /v1/chat/completions</code>（含 SSE 流式与 <code>usage.cache_hit_tokens</code>）、<code>GET /v1/models</code>、<code>GET /health</code> 及 M3 缓存观测端点 <code>GET /cache_stats</code></td>
 <td style="text-align:left">M1+</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/kv_memory_pool.py</code></td>
-<td style="text-align:left"><strong>M2 静态分页 KV 显存池（<code>KVMemoryPool</code>）</strong>：按固定页容量预分配显存张量 <code>K, V: (num_pages, page_size, num_kv_heads, head_dim)</code>，保留 Page 0 作为 CUDA Graph 越界写入隔离槽（Scratch Sink）</td>
+<td style="text-align:left"><strong>M2 静态分页 KV 池</strong>（<code>KVMemoryPool</code>）：每层预分配 Page-Major 张量 <code>K, V: (num_pages, page_size, num_kv_heads, head_dim)</code>，保留 <code>SCRATCH_PAGE = 0</code> 作为 CUDA Graph 填充写入隔离槽（防止越界污染有效请求 KV），维护空闲页表并对接 M3 驱逐回调</td>
 <td style="text-align:left">M2+</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>miniengine/radix_cache.py</code></td>
-<td style="text-align:left"><strong>M3 基数树前缀缓存（Radix Tree + LRU）</strong>：按 Token 前缀索引已计算完成的 KV 页并向 <code>/cache_stats</code> 汇报 <code>CacheMetrics</code>（查询次数、命中 token 数、插入/淘汰页数）</td>
+<td style="text-align:left"><strong>M3 基数树前缀缓存</strong>（<code>RadixCache</code> / <code>RadixNode</code> / <code>MatchResult</code> / <code>CacheMetrics</code>）：按页粒度（<code>page_size</code> 对齐）索引 Prompt + Generation KV 页，采用 <code>inc_lock_ref</code> / <code>dec_lock_ref</code> 保护在途请求并支持 LRU 淘汰</td>
 <td style="text-align:left">M3+</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>benchmark/bench_serving.py</code></td>
-<td style="text-align:left">性能压测工具：从 <a href="https://huggingface.co/datasets/allenai/WildChat-1M">WildChat-1M</a> 采样提示词并截断/填充，支持闭环并发扫描（<code>--concurrencies 1,2,4,8,16,32</code>）与开环泊松到达（<code>--request-rate</code>），输出 TTFT p50/p99、Completion Latency p50/p99、TPOT p50/p99 与 Generation Throughput (tok/s)</td>
+<td style="text-align:left">吞吐与延迟压测脚本：从 <a href="https://huggingface.co/datasets/allenai/WildChat-1M">WildChat-1M</a> 采样提示词，支持闭环并发扫描（<code>--concurrencies</code>）与开环泊松到达（<code>--request-rate</code> / <code>--request-rates</code>），汇报 TTFT p50/p99、Completion Latency p50/p99、TPOT p50/p99 与 Generation Throughput</td>
 <td style="text-align:left">M1–M4</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>benchmark/bench_accuracy.py</code></td>
-<td style="text-align:left">精度回归基准：通过异步 HTTP 请求向运行中的 MiniEngine 发送 <strong>MMLU</strong>（默认 200 题）与 <strong>GSM8K</strong>（默认 100 题数学题）评测集，验证批处理、分页、分块、缓存与投机解码均无精度退化</td>
+<td style="text-align:left">精度回归评测脚本：向运行中的服务发送 MMLU（选择题，默认 200 题，支持 <code>--subjects</code> 过滤）与 GSM8K（数学应用题，默认 100 题），校验各阶段优化无精度退化</td>
 <td style="text-align:left">M1–M4</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>benchmark/bench_cache.py</code></td>
-<td style="text-align:left">前缀缓存专项基准：提供 <code>shared</code>（K 组长公共前缀 + 短独立尾部）与 <code>multiturn</code>（多轮对话历史累积前缀）双负载模式，对比 <code>--disable-radix-cache</code> 与开启缓存时的 Wall Time、TTFT 与 Hit Rate</td>
+<td style="text-align:left">前缀缓存专项基准（默认连接 <code>http://localhost:8001</code>）：提供 <code>shared</code>（K 组共享前缀 × N 独立问题）与 <code>multiturn</code>（N 会话 × M 轮对话历史累积）双负载，对比开启缓存与 <code>--disable-radix-cache</code> 时的 Wall Time、TTFT 与逐轮 Hit Rate</td>
 <td style="text-align:left">M3–M4</td>
 </tr>
 </tbody>
 </table></div>
-<h3 id="miniengine-快速启动与基准测试命令">MiniEngine 快速启动与基准测试命令</h3>
-<pre><code class="hljs language-bash"><span class="hljs-comment"># 1. 安装依赖（editable 模式）</span>
+<h3 id="四大官方里程碑规格与定量验收标准">四大官方里程碑规格与定量验收标准</h3>
+<p>所有里程碑报告均须在统一实验平台 <strong>NVIDIA L4 GPU</strong> 上使用 <strong><code>Qwen/Qwen3-8B</code></strong> 完成评测并提交 PDF 报告至 Gradescope（快速入门默认示例亦支持 <code>Qwen/Qwen3-4B-Instruct-2507</code>）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">里程碑（节点与辅导）</th>
+<th style="text-align:left">核心工程任务</th>
+<th style="text-align:left">必选 CLI 标志</th>
+<th style="text-align:left">定量验收门槛与加分项（Bonus）</th>
+<th style="text-align:left">实战章节入口</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Milestone 1</strong><br>L04 PA Meeting 1 辅导<br>L07 Apr 20 截止</td>
+<td style="text-align:left"><strong>Part A</strong>：实现 <code>batched_decode()</code>，对齐填充 KV、构建 <code>(batch, 1, 1, max_len+1)</code> 注意力掩码、保持各请求独立 RoPE <code>position_ids</code> 并在前向后剔除中段 Padding<br><strong>Part B</strong>：重写 <code>scheduler.step()</code> 为两阶段连续批处理（Phase 1 逐个 Prefill 新准入请求，Phase 2 合并 Decode 全部运行中请求），完成请求立即释放槽位</td>
+<td style="text-align:left"><code>--mode batched</code>、<code>--max-running</code></td>
+<td style="text-align:left">并发度 <code>16</code> 下生成吞吐较单请求 <code>baseline</code> 提升 <strong>5–7×</strong>；完成延迟显著下降且 TTFT p50 不劣化</td>
+<td style="text-align:left"><a href="milestone1-batching/">M1 精译版</a><br><a href="guide/milestone1-batching/">M1 精学版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Milestone 2</strong><br>L11 May 4 截止</td>
+<td style="text-align:left"><strong>Part A</strong>：实现预分配 <code>KVMemoryPool</code> 与空闲页表<br><strong>Part B</strong>：集成 PagedAttention（<code>flashinfer</code> 或 <code>flash_attn</code>）与无填充 Packed Varlen 批处理 Prefill<br><strong>Part C</strong>：对稳定形状子模块（如单层 MLP / RMSNorm）启用 <code>torch.compile</code> 融合小算子</td>
+<td style="text-align:left"><code>--mode paged</code>、<code>--mem-fraction-static</code>、<code>--page-size</code>、<code>--torch-compile</code>；加分：<code>--cuda-graph</code>、<code>--cuda-graph-batch-sizes</code></td>
+<td style="text-align:left">Paged + Packed Prefill 较 M1 <code>batched</code> 吞吐 <strong>≥ 2×</strong>；<code>torch.compile</code> 较 <code>paged</code> 吞吐与延迟均提升 <strong>≥ 10%</strong>；需对比两组 <code>--page-size</code>（如 16 vs 128）且 MMLU/GSM8K 精度持平。<br><strong>加分项</strong>：手动分桶捕获 <code>CudaGraphRunner</code>（采样留在图外），较 <code>paged + torch.compile</code> 再提速 <strong>≥ 20%</strong></td>
+<td style="text-align:left"><a href="milestone2-paged-kv/">M2 精译版</a><br><a href="guide/milestone2-paged-kv/">M2 精学版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Milestone 3</strong><br>L13 PA Meeting 2 辅导<br>L15 May 18 截止</td>
+<td style="text-align:left"><strong>Part A</strong>：实现 Chunked Prefill 限制单步 q-token 激活显存峰值，避免长提示高并发 CUDA OOM<br><strong>Part B</strong>：补全 <code>radix_cache.py</code> 页粒度基数树前缀缓存（匹配 Prompt + Generation、支持 <code>allocate</code> 触发 LRU 淘汰与在途页加锁）</td>
+<td style="text-align:left"><code>--prefill-chunk-size N</code>（<code>0</code> 关闭）、<code>--disable-radix-cache</code>（默认开启）</td>
+<td style="text-align:left"><strong>Part A</strong>：复现 <code>--prefill-chunk-size 0</code> OOM 而分块配置成功的负载；在分块实际触发的配置（如 <code>chunk=512, input=4096</code>）下吞吐/延迟/MMLU 均无回归。<br><strong>Part B</strong>：<code>shared</code>（如前缀 2000）吞吐 <strong>≥ 2×</strong> 且 TTFT <strong>降低 ≥ 2×</strong>；<code>multiturn</code> 跨轮命中率攀升且整体吞吐/TTFT 改善 <strong>≥ 50%</strong>；默认 WildChat 负载无回归。<br><strong>加分项</strong>：实现 Decode 阶段 OOM 抢占恢复（<strong>Retraction</strong>）</td>
+<td style="text-align:left"><a href="milestone3-chunked-radix/">M3 精译版</a><br><a href="guide/milestone3-chunked-radix/">M3 精学版</a></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Milestone 4</strong><br>L18 Jun 1 截止<br>L19 Jun 3 现场展示</td>
+<td style="text-align:left">在 M3 默认基线上三选一端到端落地高阶特性：<br><strong>Track 1 HiCache</strong>：GPU + 锁页 CPU 内存分层 <code>HiRadixTree</code>（D2H 降级 / H2D 提升 / CPU LRU 淘汰）<br><strong>Track 2 投机解码</strong>：<code>Qwen/Qwen3-8B</code> 目标模型 + <code>Qwen/Qwen3-0.6B</code> 草稿模型解码与 KV 回滚<br><strong>Track 3 自主提案</strong>：调度、内核、量化、约束解码、多 LoRA 等开放课题</td>
+<td style="text-align:left"><strong>T1</strong>：<code>--cpu-cache-size-gb N</code>、<code>--hicache-overlap</code><br><strong>T2</strong>：<code>--speculative-draft-model</code>、<code>--speculative-num-draft-tokens K</code><br><strong>T3</strong>：自定义一致风格 CLI</td>
+<td style="text-align:left"><strong>T1</strong>：在 <code>multiturn</code> 复现 GPU 独占缓存命中率悬崖（如第 1 轮 ≥70% 跌至末轮 &lt;20%）并以 ≥10× 容量 CPU 池恢复稳定高命中率（加分：独立 CUDA Stream 异步重叠或 &gt;20% 端到端收益）。<br><strong>T2</strong>：MMLU 偏差 ±1 pp 内，conc=1 平均接受长度 <strong>&gt; 2.0</strong> 且每 token 目标前向次数降至 $1/\mathbb{E}[\tau]$（加分三选一：树并行验证、<code>AngelSlim/Qwen3-8B_eagle3</code> EAGLE-3 头、或 conc=1 TPOT 降低 ≥20%）。<br><strong>T3</strong>：场景定量论证 + 目标负载提升 <strong>≥ 20%</strong> + 非目标负载回归分析</td>
+<td style="text-align:left"><a href="milestone4-advanced/">M4 &amp; L19 精译版</a><br><a href="guide/milestone4-advanced/">M4 &amp; L19 精学版</a></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="快速启动与基准评测命令参考">快速启动与基准评测命令参考</h3>
+<p>以下命令直接对应 <code>upstream/miniengine</code> 官方 README 与四大里程碑规范：</p>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># 1. 以可编辑模式安装 MiniEngine 及依赖（要求 Python &gt;= 3.10）</span>
 pip install -e .
 
-<span class="hljs-comment"># 2. 启动基础服务（首次运行自动下载 Qwen/Qwen3-4B-Instruct-2507 权重）</span>
+<span class="hljs-comment"># 2. 启动基础服务（首次运行自动拉取 HuggingFace 权重）</span>
 python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507
 
-<span class="hljs-comment"># 3. 使用 curl 验证 OpenAI 兼容流式接口</span>
+<span class="hljs-comment"># 3. 使用 curl 验证 OpenAI 兼容 SSE 流式对话接口</span>
 curl http://localhost:8000/v1/chat/completions \
   -H <span class="hljs-string">&quot;Content-Type: application/json&quot;</span> \
   -d <span class="hljs-string">&#x27;{
@@ -425,22 +474,40 @@ curl http://localhost:8000/v1/chat/completions \
     &quot;stream&quot;: true
   }&#x27;</span>
 
-<span class="hljs-comment"># 4. 性能压测（默认 1024 in / 512 out, randomness 0.5, 扫描并发度 1→32）</span>
+<span class="hljs-comment"># 4. 各里程碑典型启动配置（L4 + Qwen/Qwen3-8B 统一评测基线）</span>
+<span class="hljs-comment"># Milestone 1: 连续批处理</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode batched
+<span class="hljs-comment"># Milestone 2: Paged KV + torch.compile + CUDA Graphs（加分）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+  --mem-fraction-static 0.85 --page-size 32 --torch-compile \
+  --cuda-graph --cuda-graph-batch-sizes 1,2,4,8,16,32
+<span class="hljs-comment"># Milestone 3: Chunked Prefill + Radix Prefix Cache（默认开启）</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+  --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512
+<span class="hljs-comment"># Milestone 4 Track 1 (HiCache) 与 Track 2 (Speculative Decoding)</span>
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+  --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512 \
+  --cpu-cache-size-gb 32
+python -m miniengine --model Qwen/Qwen3-8B --mode paged \
+  --mem-fraction-static 0.85 --page-size 32 --prefill-chunk-size 512 \
+  --speculative-draft-model Qwen/Qwen3-0.6B --speculative-num-draft-tokens 5
+
+<span class="hljs-comment"># 5. 服务性能压测（闭环并发扫描与开环泊松到达）</span>
 python -m benchmark.bench_serving
 python -m benchmark.bench_serving --input-len 512 --output-len 256 --randomness 0.5
 python -m benchmark.bench_serving --concurrencies 1,4,16 --num-requests 50
-<span class="hljs-comment"># 开环泊松到达压测（例如 8 req/s）</span>
 python -m benchmark.bench_serving --request-rate 8 --num-requests 200
 
-<span class="hljs-comment"># 5. 精度回归校验（MMLU / GSM8K）</span>
+<span class="hljs-comment"># 6. 精度回归评测（MMLU / GSM8K）</span>
 python -m benchmark.bench_accuracy --dataset mmlu --num-samples 200
+python -m benchmark.bench_accuracy --dataset mmlu --subjects abstract_algebra,anatomy
 python -m benchmark.bench_accuracy --dataset gsm8k --num-samples 100
 
-<span class="hljs-comment"># 6. 前缀缓存专项压测（M3+）</span>
-python -m benchmark.bench_cache --workload shared --num-requests 100
-python -m benchmark.bench_cache --workload multiturn --num-sessions 16 --turns-per-session 5
+<span class="hljs-comment"># 7. 前缀缓存专项压测（M3–M4，注意 --base-url 需与服务端端口一致）</span>
+python -m benchmark.bench_cache --base-url http://localhost:8000 --workload shared --shared-prefix-len 2000 --concurrency 4
+python -m benchmark.bench_cache --base-url http://localhost:8000 --workload multiturn --num-sessions 16 --turns-per-session 5
 </code></pre>
-<p><strong><code>bench_serving.py</code> 核心参数说明</strong>：</p>
+<p><code>bench_serving.py</code> 核心参数速查：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -453,87 +520,125 @@ python -m benchmark.bench_cache --workload multiturn --num-sessions 16 --turns-p
 <tr>
 <td style="text-align:left"><code>--input-len</code></td>
 <td style="text-align:left"><code>1024</code></td>
-<td style="text-align:left">目标输入长度（tokens）</td>
+<td style="text-align:left">目标输入提示长度（tokens），采样自 WildChat-1M 后截断或填充</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--output-len</code></td>
 <td style="text-align:left"><code>512</code></td>
-<td style="text-align:left">目标输出长度（tokens）</td>
+<td style="text-align:left">目标输出生成长度（tokens）</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--randomness</code></td>
 <td style="text-align:left"><code>0.5</code></td>
-<td style="text-align:left">长度随机度：<code>1.0</code> 表示固定使用目标长度；<code>0.0</code> 表示在 <code>[1, target]</code> 内均匀随机；<code>0.5</code> 表示在 <code>[target/2, target]</code> 内均匀随机</td>
+<td style="text-align:left">长度随机度：<code>1.0</code> 为严格固定长度；<code>0.0</code> 在 <code>[1, target]</code> 内均匀采样；<code>0.5</code> 在 <code>[target/2, target]</code> 内均匀采样</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--concurrencies</code></td>
 <td style="text-align:left"><code>1,2,4,8,16,32</code></td>
-<td style="text-align:left">闭环压测并发度扫描序列</td>
+<td style="text-align:left">闭环模式并发工作协程数扫描列表（指定 <code>--request-rate</code> 或 <code>--request-rates</code> 时忽略）</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--num-requests</code></td>
 <td style="text-align:left"><code>max(conc*2, 8)</code></td>
-<td style="text-align:left">每个并发度下的总请求数</td>
+<td style="text-align:left">每个并发或到达率档位下发送的总请求数</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>--request-rate</code></td>
-<td style="text-align:left">无限（闭环）</td>
-<td style="text-align:left">设定有限值时切换为开环泊松到达模式（每秒平均到达请求数）</td>
+<td style="text-align:left"><code>--request-rate</code> / <code>--request-rates</code></td>
+<td style="text-align:left"><code>None</code>（闭环）</td>
+<td style="text-align:left">开环泊松到达模式：指定单一到达率或逗号分隔扫描列表（单位 req/s，两者互斥）</td>
 </tr>
 </tbody>
 </table></div>
 <hr>
-<h2 id="第一性原理参考推理指标体系与-roofline-模型">第一性原理参考：推理指标体系与 Roofline 模型</h2>
-<p>贯穿 CS349D 全部 19 讲论文的核心性能分析框架，建立在<strong>服务等级指标体系（TTFT / TPOT / TBT / Goodput）</strong>与<strong>硬件 Roofline 算术强度模型</strong>这两组基石方程之上。</p>
-<h3 id="1-服务延迟与有效吞吐指标ttfttpottbt-与-goodput">1. 服务延迟与有效吞吐指标（TTFT、TPOT、TBT 与 Goodput）</h3>
-<p>对于单个输入长度为 $L_{\text{in}}$ tokens、输出长度为 $L_{\text{out}}$ tokens 的自回归请求 $r$：</p>
+<h2 id="第一性原理参考推理指标体系与-roofline-数学模型">第一性原理参考：推理指标体系与 Roofline 数学模型</h2>
+<p>贯穿 CS349D 全 19 讲论文与四大工程里程碑的性能归因框架，建立在<strong>服务等级指标体系</strong>、<strong>硬件 Roofline 算术强度模型</strong>以及<strong>并行通信与投机解码一阶延迟方程</strong>三组基石公式之上。</p>
+<h3 id="1-服务延迟与有效吞吐指标">1. 服务延迟与有效吞吐指标</h3>
+<p>对于输入长度为 $L_{\text{in}}$ tokens、输出长度为 $L_{\text{out}}$ tokens 的自回归请求 $r$，令第 $k$ 个输出 token 的产出时刻为 $t_k$（$k = 1, \dots, L_{\text{out}}$）：</p>
 <ul>
-<li><strong>首字延迟（TTFT, Time To First Token）</strong>：从请求进入系统到生成第 1 个输出 token 的耗时，包含排队等待时间与 Prefill 计算时间：</li>
+<li><strong>首字延迟</strong>（TTFT, Time To First Token）：从请求到达系统至首个输出 token 生成的总耗时，由排队延迟与预填充计算延迟组成：</li>
 </ul>
 <p>\[T_{\text{TTFT}}(r) = T_{\text{queue}}(r) + T_{\text{prefill}}(r)\]</p>
 <ul>
-<li><strong>字间延迟（TPOT / TBT, Time Per Output Token / Time Between Tokens）</strong>：衡量流式生成阶段平均或相邻两个输出 token 之间的时间间隔。若令首字之后尚需生成 $L_{\text{out}} - 1$ 个 token，第 $k$ 个输出 token 的生成时间为 $t_k$（$k=1,\dots,L_{\text{out}}$），则：</li>
+<li><strong>字间延迟</strong>（TPOT / TBT, Time Per Output Token / Time Between Tokens）：分别刻画解码阶段的平均单 token 生成耗时与任意相邻两 token 之间的瞬时抖动：</li>
 </ul>
 <p>\[T_{\text{TPOT}}(r) = \frac{T_{\text{E2E}}(r) - T_{\text{TTFT}}(r)}{L_{\text{out}} - 1}, \qquad T_{\text{TBT}, k}(r) = t_k - t_{k-1} \quad (k \ge 2)\]</p>
 <ul>
-<li><strong>端到端延迟（E2E Latency）</strong>：</li>
+<li><strong>端到端完成延迟</strong>（E2E / Completion Latency）：</li>
 </ul>
 <p>\[T_{\text{E2E}}(r) = T_{\text{TTFT}}(r) + \sum_{k=2}^{L_{\text{out}}} T_{\text{TBT}, k}(r) = T_{\text{TTFT}}(r) + (L_{\text{out}} - 1) \cdot T_{\text{TPOT}}(r)\]</p>
 <ul>
-<li><strong>有效吞吐（Goodput）与 SLA 达成率（SLA Attainment）</strong>：在观测窗口 $\Delta t$ 内到达请求集合 $\mathcal{R}_{\Delta t}$，给定双边服务等级目标 $(\text{SLO}_{\text{TTFT}}, \text{SLO}_{\text{TPOT}})$（部分系统如 DistServe/Splitwise 对逐跳抖动采用 $\max_k T_{\text{TBT}, k} \le \text{SLO}_{\text{TBT}}$ 约束），仅有同时满足所有 SLA 阈值的请求才计入有效吞吐：</li>
+<li><strong>有效吞吐</strong>（Goodput）与 <strong>SLA 达成率</strong>（SLA Attainment）：在观测窗口 $\Delta t$ 内到达请求集合 $\mathcal{R}_{\Delta t}$，给定双边服务等级目标 $(\text{SLO}_{\text{TTFT}}, \text{SLO}_{\text{TPOT}})$（部分分离式系统如 DistServe / SplitWise 采用逐跳约束 $\max_k T_{\text{TBT}, k} \le \text{SLO}_{\text{TBT}}$），仅同时满足全部 SLO 约束的请求计入有效吞吐：</li>
 </ul>
 <p>\[\text{Goodput} = \frac{1}{\Delta t} \sum_{r \in \mathcal{R}_{\Delta t}} \mathbb{I}\!\left[T_{\text{TTFT}}(r) \le \text{SLO}_{\text{TTFT}} \;\wedge\; T_{\text{TPOT}}(r) \le \text{SLO}_{\text{TPOT}}\right]\]</p>
 <p>\[\text{SLA Attainment} = \frac{\sum_{r \in \mathcal{R}_{\Delta t}} \mathbb{I}\!\left[T_{\text{TTFT}}(r) \le \text{SLO}_{\text{TTFT}} \;\wedge\; T_{\text{TPOT}}(r) \le \text{SLO}_{\text{TPOT}}\right]}{|\mathcal{R}_{\Delta t}|}\]</p>
-<h3 id="2-roofline-屋脊点kv-体积与-prefill-vs-decode-算术强度">2. Roofline 屋脊点、KV 体积与 Prefill vs Decode 算术强度</h3>
-<p>任一 GPU 算子的实际执行速度受限于峰值计算吞吐 $\Pi_{\text{peak}}$（FLOP/s）与高带宽显存带宽 $\beta_{\text{HBM}}$（Byte/s），两者的比值定义为硬件<strong>屋脊点（Ridge Point）</strong>：</p>
+<h3 id="2-roofline-屋脊点kv-缓存体积与-prefill-vs-decode-算术强度">2. Roofline 屋脊点、KV 缓存体积与 Prefill vs Decode 算术强度</h3>
+<p>任一 GPU 算子的实际吞吐同时受限于硬件峰值算力 $\Pi_{\text{peak}}$（FLOP/s）与显存带宽 $\beta_{\text{HBM}}$（Byte/s），二者之比定义为硬件<strong>屋脊点</strong>（Ridge Point）：</p>
 <p>\[I^* = \frac{\Pi_{\text{peak}}}{\beta_{\text{HBM}}}\]</p>
-<p>以主流数据中心 GPU 与课程实验环境为例：</p>
-<ul>
-<li><strong>NVIDIA H100 SXM5（BF16 Tensor Core）</strong>：$\Pi_{\text{peak}} \approx 989\text{ TFLOPS}$，$\beta_{\text{HBM}} \approx 3.35\text{ TB/s}$，则硬件屋脊点 $I^*_{\text{H100, BF16}} \approx 295\text{ FLOPs/Byte}$。</li>
-<li><strong>NVIDIA L4 24GB（GCP MiniEngine 默认实验卡，BF16/FP16 Tensor Core）</strong>：$\Pi_{\text{peak}} \approx 121\text{ TFLOPS}$，$\beta_{\text{GDDR6}} \approx 300\text{ GB/s}$，则硬件屋脊点 $I^*_{\text{L4, FP16}} \approx 403\text{ FLOPs/Byte}$。</li>
-</ul>
-<p>对于层数为 $n_{\text{layers}}$、KV 头数为 $n_{\text{kv\_heads}}$、单头维度为 $d_{\text{head}}$、精度字节数为 $b_{\text{dtype}}$（BF16/FP16 为 $2\text{ B}$）的 GQA Transformer（总模型参数量为 $P$），单 token 的 KV Cache 占用为：</p>
+<p>当算子算术强度 $I = \frac{\text{FLOPs}}{\text{Bytes}} < I^*$ 时处于<strong>显存带宽受限区</strong>（Memory-Bandwidth-Bound）；当 $I \ge I^*$ 时进入<strong>计算受限区</strong>（Compute-Bound）。两款典型数据中心与课程实验 GPU 的一阶 Roofline 参数如下：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">GPU 型号</th>
+<th style="text-align:left">典型精度</th>
+<th style="text-align:left">峰值算力 $\Pi_{\text{peak}}$</th>
+<th style="text-align:left">显存容量与带宽 $\beta$</th>
+<th style="text-align:left">屋脊点 $I^*$</th>
+<th style="text-align:left">课程场景定位</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>NVIDIA H100 SXM5</strong></td>
+<td style="text-align:left">BF16 Tensor Core</td>
+<td style="text-align:left">$\approx 989\text{ TFLOPS}$</td>
+<td style="text-align:left">$80\text{ GB}$ HBM3 · $3.35\text{ TB/s}$</td>
+<td style="text-align:left">$\approx 295\text{ FLOPs/Byte}$</td>
+<td style="text-align:left">L02–L18 论文集群主力基准卡</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>NVIDIA L4</strong></td>
+<td style="text-align:left">BF16/FP16 Tensor Core</td>
+<td style="text-align:left">$\approx 121\text{ TFLOPS}$</td>
+<td style="text-align:left">$24\text{ GB}$ GDDR6 · $300\text{ GB/s}$</td>
+<td style="text-align:left">$\approx 403\text{ FLOPs/Byte}$</td>
+<td style="text-align:left">GCP MiniEngine 统一实验评测卡</td>
+</tr>
+</tbody>
+</table></div>
+<p>对于参数量为 $P$、层数为 $n_{\text{layers}}$、KV 头数为 $n_{\text{kv\_heads}}$、单头维度为 $d_{\text{head}}$、权重与 KV 精度字节数为 $b_{\text{dtype}}$（BF16/FP16 为 $2\text{ B}$）的 GQA Transformer，单 token 的全层 KV Cache 显存占用为：</p>
 <p>\[C_{\text{KV}} = 2 \cdot n_{\text{layers}} \cdot n_{\text{kv\_heads}} \cdot d_{\text{head}} \cdot b_{\text{dtype}}\]</p>
-<p>比较 <strong>Prefill</strong> 与 <strong>Decode</strong> 两个自回归阶段的线性层（QKV/O 投影与 MLP）主导算术强度 $I = \frac{\text{FLOPs}}{\text{Bytes}}$：</p>
-<ol>
-<li><strong>Prefill 阶段（单请求并行处理 $L_{\text{in}}$ 个输入 token）</strong>：
-模型权重（$2P$ 字节）只需从显存读取一次即可复用 $L_{\text{in}}$ 个 token 的矩阵乘计算（线性层约 $2 P L_{\text{in}}$ FLOPs，另含 $O(L_{\text{in}}^2)$ 注意力运算）：</li>
-</ol>
+<p>以 <code>miniengine/model.py</code> 中 <code>Qwen3-4B</code> 配置（$n_{\text{layers}} = 36, n_{\text{kv\_heads}} = 8, d_{\text{head}} = 128, b_{\text{dtype}} = 2\text{ B}$）为例，单 token KV 占用精确为 $C_{\text{KV}} = 147{,}456\text{ B} = 144\text{ KiB}$；当 <code>--page-size 32</code> 时，单个全层 KV 页占用 $4.5\text{ MiB}$。</p>
+<p>对比自回归推理两个阶段的线性投影与 MLP 主导算术强度（按 BF16/FP16 权重 $2P$ 字节计）：</p>
+<p><strong>Prefill 阶段</strong>（单请求并行处理 $L_{\text{in}}$ 个输入 token）：权重读取一次即可供全部 $L_{\text{in}}$ 个 token 复用，线性层计算量约 $2 P L_{\text{in}}$ FLOPs（另含 $O(L_{\text{in}}^2)$ 注意力运算）：</p>
 <p>\[I_{\text{prefill}} \approx \frac{2 P L_{\text{in}}}{2P + \text{Activations}} \approx L_{\text{in}}\]</p>
-<p>只要输入序列 $L_{\text{in}} > I^*$（例如 H100 上 $L_{\text{in}} \ge 295$），即使并发度 $B = 1$，Prefill 也处于<strong>计算受限区（Compute-Bound）</strong>。</p>
-<ol start="2">
-<li><strong>Decode 阶段（批大小 $B$，平均历史上下文长度 $S$，每步输出 $B$ 个 token）</strong>：
-每一步生成仅处理 $B$ 个新 token（线性层计算量约 $2PB$ FLOPs），但每步都必须重新流式读取完整模型权重（$2P$ 字节）与全部 $B$ 个并发请求的历史 KV Cache（$B \cdot S \cdot C_{\text{KV}}$ 字节）：</li>
-</ol>
+<p>只要 $L_{\text{in}} \ge I^*$（例如 H100 上 $L_{\text{in}} \ge 295$、L4 上 $L_{\text{in}} \ge 403$），即便批大小 $B = 1$，Prefill 也已饱和进入<strong>计算受限区</strong>。</p>
+<p><strong>Decode 阶段</strong>（批大小 $B$，平均历史上下文长度 $S$，每步生成 $B$ 个新 token）：线性层仅执行 $2PB$ FLOPs，但每步必须完整流式读取一次权重（$2P$ 字节）与全部 $B$ 个请求的 KV Cache（$B \cdot S \cdot C_{\text{KV}}$ 字节）：</p>
 <p>\[I_{\text{decode}}(B, S) \approx \frac{2 P B}{2 P + B \cdot S \cdot C_{\text{KV}}}\]</p>
-<p>由此可得两项决定系统上限的关键推论：</p>
+<h3 id="3-临界批大小显存边界与投机解码并行通信一阶条件">3. 临界批大小、显存边界与投机解码/并行通信一阶条件</h3>
+<p>由 $I_{\text{decode}}(B, S)$ 与 Roofline 屋脊点 $I^*$ 可导出决定现代推理系统设计空间的四条核心定量约束：</p>
 <ul>
-<li><strong>临界批大小（Critical Batch Size）$B^*$</strong>：令 $I_{\text{decode}}(B^*, S) = I^*$，解得进入计算受限区所需的最小批大小：</li>
+<li><strong>临界批大小</strong>（Critical Batch Size）$B^*$：令 $I_{\text{decode}}(B^*, S) = I^*$，解得进入计算受限区所需的最小并发批大小：</li>
 </ul>
-<p>\[B^* = \frac{2 P \cdot I^*}{2P - I^* \cdot S \cdot C_{\text{KV}}} \qquad \left(\text{要求 } S \cdot C_{\text{KV}} < \frac{2P}{I^*}\right)\]</p>
+<p>\[B^* = \frac{2 P \cdot I^*}{2P - I^* \cdot S \cdot C_{\text{KV}}} \qquad \left(\text{存在条件：} S \cdot C_{\text{KV}} < \frac{2P}{I^*}\right)\]</p>
 <ul>
-<li><strong>长上下文物理渐近天花板与显存容量边界</strong>：当 $S \cdot C_{\text{KV}} \ge \frac{2P}{I^*}$ 时，无论批大小 $B$ 增大到多少，算术强度渐近上限 $\lim_{B \to \infty} I_{\text{decode}}(B, S) = \frac{2P}{S \cdot C_{\text{KV}}} \le I^*$，Decode 永久被锁死在<strong>显存带宽受限区（Memory-Bandwidth-Bound）</strong>；同时可用显存预算 $M_{\text{HBM}}$ 施加了硬容量约束 $2P + B \cdot S \cdot C_{\text{KV}} \le M_{\text{HBM}}$。这正是贯穿全课程并行策略、PagedAttention、PD 分离、投机解码、KV 压缩、MLA/DSA 与混合架构的核心驱动力。</li>
+<li><strong>长上下文渐近带宽天花板</strong>：当上下文增长至 $S \cdot C_{\text{KV}} \ge \frac{2P}{I^*}$ 时，算术强度随批大小单调递增但存在硬上界：</li>
 </ul>
+<p>\[\lim_{B \to \infty} I_{\text{decode}}(B, S) = \frac{2P}{S \cdot C_{\text{KV}}} \le I^*\]</p>
+<p>此时即便无限增大批大小，Decode 仍被永久锁死在<strong>显存带宽受限区</strong>——这直接催生了 GQA、MLA（DeepSeek-V3.2）、KV 压缩与稀疏注意力等模型-系统协同创新。</p>
+<ul>
+<li><strong>显存容量硬边界</strong>：在单卡或并行组可用显存预算 $M_{\text{HBM}}$ 内，并发度 $B$ 与上下文长度 $S$ 受限于：</li>
+</ul>
+<p>\[2P + B \cdot S \cdot C_{\text{KV}} + M_{\text{act}} \le M_{\text{HBM}}\]</p>
+<p>PagedAttention 消除内外部碎片、Chunked Prefill 压制激活峰值 $M_{\text{act}}$、RadixCache/HiCache 复用与卸载 KV、以及 PD 分离解耦容量与算力配比，本质上都在扩展这一不等式的有效可行域。</p>
+<ul>
+<li><strong>投机解码与并行通信的一阶条件</strong>：当 Decode 受限于低并发下的显存权重读取（$B \ll B^*$）时，若草稿模型每次提议 $K$ 个 token、单步平均接受概率为 $\alpha \in (0, 1)$，则无损拒绝采样在单次目标模型验证前向中推进的期望 token 数为（见 <a href="lec07-speculative-decoding/">L07</a> 与 <a href="milestone4-advanced/">M4 Track 2</a>）：</li>
+</ul>
+<p>\[\mathbb{E}[\tau] = \frac{1 - \alpha^{K+1}}{1 - \alpha}\]</p>
+<p>设草稿模型单步耗时与目标模型单步验证耗时之比为 $c = T_{\text{draft}} / T_{\text{target}}$，则仅当 $\mathbb{E}[\tau] > 1 + K c$ 时投机解码实现端到端 TPOT 加速。在跨卡张量并行（TP 维度 $N_{\text{TP}}$，见 <a href="lec02-parallelism/">L02</a>）中，每层包含两次 All-Reduce，单步张量并行通信延迟下界近似为：</p>
+<p>\[T_{\text{AR}} \approx 2 \cdot \left(\alpha_{\text{lat}} + \frac{2(N_{\text{TP}} - 1)}{N_{\text{TP}}} \cdot \frac{B \cdot d_{\text{model}} \cdot b_{\text{dtype}}}{\beta_{\text{interconnect}}}\right)\]</p>
+<p>其中 $\alpha_{\text{lat}}$ 为单次集合通信启动延迟，$\beta_{\text{interconnect}}$ 为单向卡间互联带宽（如 NVLink）。当 $N_{\text{TP}}$ 跨过节点边界导致 $\beta_{\text{interconnect}}$ 骤降时，需转向流水线并行（PP）、专家并行（EP）或 PD 分离架构以维持 Goodput 最优。</p>
+<hr>
+<p><em>© 2026 Stanford University（上游原版课程页面与日程版权归 Stanford CS349D 课程组所有）。</em></p>
 </article>
       
       <nav class="chapter-pager" aria-label="章节导航">
@@ -541,7 +646,7 @@ python -m benchmark.bench_cache --workload multiturn --num-sessions 16 --turns-p
         <a class="pager-card next" href="./lec01-introduction/"><span class="pager-dir">下一章 (Lec 01) →</span><span class="pager-title">L01 推理导论与论文阅读法</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#课程基本情况与教学团队course-staff-amp-logistics">课程基本情况与教学团队（Course Staff &amp;amp; Logistics）</a></li><li class="toc-h3"><a href="#教学团队course-staff">教学团队（Course Staff）</a></li><li class="toc-h3"><a href="#课堂时间与地点logistics">课堂时间与地点（Logistics）</a></li><li class="toc-h2"><a href="#研讨课组织形式与评分标准lectures-amp-grading">研讨课组织形式与评分标准（Lectures &amp;amp; Grading）</a></li><li class="toc-h2"><a href="#spring-2026-完整课程日程48-篇论文与全站章节索引">Spring 2026 完整课程日程、48 篇论文与全站章节索引</a></li><li class="toc-h2"><a href="#courseworkcs349d-miniengine-实战体系与四大里程碑">Coursework：CS349D-MiniEngine 实战体系与四大里程碑</a></li><li class="toc-h3"><a href="#官方四大里程碑milestones与专项会议">官方四大里程碑（Milestones）与专项会议</a></li><li class="toc-h3"><a href="#miniengine-端到端数据流与完整源码架构表">MiniEngine 端到端数据流与完整源码架构表</a></li><li class="toc-h3"><a href="#miniengine-快速启动与基准测试命令">MiniEngine 快速启动与基准测试命令</a></li><li class="toc-h2"><a href="#第一性原理参考推理指标体系与-roofline-模型">第一性原理参考：推理指标体系与 Roofline 模型</a></li><li class="toc-h3"><a href="#1-服务延迟与有效吞吐指标ttfttpottbt-与-goodput">1. 服务延迟与有效吞吐指标（TTFT、TPOT、TBT 与 Goodput）</a></li><li class="toc-h3"><a href="#2-roofline-屋脊点kv-体积与-prefill-vs-decode-算术强度">2. Roofline 屋脊点、KV 体积与 Prefill vs Decode 算术强度</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#课程基本情况教学团队与考核机制">课程基本情况、教学团队与考核机制</a></li><li class="toc-h3"><a href="#教学团队与答疑安排">教学团队与答疑安排</a></li><li class="toc-h3"><a href="#授课时间与地点">授课时间与地点</a></li><li class="toc-h3"><a href="#研讨课组织形式与评分构成">研讨课组织形式与评分构成</a></li><li class="toc-h2"><a href="#spring-2026-完整课程日程与-48-篇论文索引">Spring 2026 完整课程日程与 48 篇论文索引</a></li><li class="toc-h2"><a href="#课程技术主线从单卡算子到集群多租户">课程技术主线：从单卡算子到集群多租户</a></li><li class="toc-h3"><a href="#模块-i并行策略推理引擎批处理与-pd-分离l01l06">模块 I：并行策略、推理引擎、批处理与 PD 分离（L01–L06）</a></li><li class="toc-h3"><a href="#模块-ii解码加速长上下文缓存注意力内核与稀疏混合架构l07l12">模块 II：解码加速、长上下文缓存、注意力内核与稀疏/混合架构（L07–L12）</a></li><li class="toc-h3"><a href="#模块-iii集群路由agent-工作流长期记忆rl-推理与多租户隔离l14l18">模块 III：集群路由、Agent 工作流、长期记忆、RL 推理与多租户隔离（L14–L18）</a></li><li class="toc-h2"><a href="#courseworkcs349d-miniengine-实战体系与四大里程碑">Coursework：CS349D-MiniEngine 实战体系与四大里程碑</a></li><li class="toc-h3"><a href="#系统架构与完整模块清单">系统架构与完整模块清单</a></li><li class="toc-h3"><a href="#四大官方里程碑规格与定量验收标准">四大官方里程碑规格与定量验收标准</a></li><li class="toc-h3"><a href="#快速启动与基准评测命令参考">快速启动与基准评测命令参考</a></li><li class="toc-h2"><a href="#第一性原理参考推理指标体系与-roofline-数学模型">第一性原理参考：推理指标体系与 Roofline 数学模型</a></li><li class="toc-h3"><a href="#1-服务延迟与有效吞吐指标">1. 服务延迟与有效吞吐指标</a></li><li class="toc-h3"><a href="#2-roofline-屋脊点kv-缓存体积与-prefill-vs-decode-算术强度">2. Roofline 屋脊点、KV 缓存体积与 Prefill vs Decode 算术强度</a></li><li class="toc-h3"><a href="#3-临界批大小显存边界与投机解码并行通信一阶条件">3. 临界批大小、显存边界与投机解码/并行通信一阶条件</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="./assets/app.js"></script>

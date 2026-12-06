@@ -76,51 +76,249 @@
           <a href="../guide/milestone1-batching/">切换至交互精学版 →</a>
         </div>
       </header>
-      <article class="prose"><p>本节对应 Stanford CS349D <strong>Lecture 04（PA 课程实验第 1 讲）</strong>与 <strong>MiniEngine Milestone 1</strong> 官方实战指南，完整覆盖 GCP GPU 虚拟机（T4 / L4）环境搭建、MiniEngine 基础代码库（<code>core.py</code>、<code>sampler.py</code>、<code>scheduler.py</code>、<code>server.py</code>、<code>__main__.py</code>、<code>engine.py</code>、<code>model.py</code>）全模块架构与核心源码、基准评测工具（<code>bench_serving.py</code>、<code>bench_accuracy.py</code>）规格，以及 <strong>Milestone 1：右填充批处理前向（Batched Forward Pass）与迭代级连续批处理（Iteration-Level Continuous Batching）</strong> 的完整任务说明与验收标准。</p>
+      <article class="prose"><p>本节对应 Stanford CS349D（Spring 2026，<em>AI Inference Infrastructure</em>）的 <strong>Lecture 04</strong>（Wed Apr 8：Programming Assignment Meeting 1）与 <strong>MiniEngine Milestone 1</strong>（截止日期：Mon Apr 20，与 <a href="../lec07-speculative-decoding/">Lecture 07：投机解码</a> 同步）。在理论层面，本里程碑将 <a href="../lec05-batching/">Lecture 05：批处理与迭代级调度</a> 中的 Roofline 算术强度分析与 Orca 迭代级调度思想直接落地为可运行的推理引擎代码；在工程层面，完整覆盖 <strong>Milestone 1</strong> 任务说明书（<code>milestones/milestone1.md</code>）、GCP GPU 虚拟机（NVIDIA T4 / L4）部署指南（<code>setup-vm/README.md</code>）、<code>CS349D-MiniEngine</code> 全模块源码（<code>__init__.py</code>、<code>__main__.py</code>、<code>core.py</code>、<code>sampler.py</code>、<code>scheduler.py</code>、<code>server.py</code>、<code>model.py</code>、<code>engine.py</code>、<code>kv_memory_pool.py</code>）以及吞吐/精度基准测试套件（<code>bench_serving.py</code>、<code>bench_accuracy.py</code>）。</p>
 <hr>
-<h2 id="1-gcp-gpu-虚拟机t4-l4环境部署setup-vmreadmemd">1. GCP GPU 虚拟机（T4 / L4）环境部署（<code>setup-vm/README.md</code>）</h2>
-<p>在进入代码修改与性能基准测试之前，需要在 Google Cloud Platform（GCP）上申请教育算力抵扣券并配置带 GPU 的虚拟机实例。</p>
-<h3 id="第一步申请-gcp-教育优惠券claim-your-gcp-education-credits">第一步：申请 GCP 教育优惠券（Claim your GCP Education Credits）</h3>
-<p>前往优惠券申请页面，填写你的姓名与学校邮箱：</p>
+<h2 id="1-milestone-1-任务说明书与系统性能建模milestonesmilestone1md">1. Milestone 1 任务说明书与系统性能建模（<code>milestones/milestone1.md</code>）</h2>
+<h3 id="11-任务目标objective与内存假设边界">1.1 任务目标（Objective）与内存假设边界</h3>
+<p>Milestone 1 的核心目标是将基线（Baseline）的朴素调度器分两阶段升级：</p>
+<ol>
+<li><strong>批处理前向传播</strong>（Batched Forward Pass）：从<strong>一次仅处理单个请求</strong>改造为<strong>在单次 GPU 前向传播中同时批处理多个请求</strong>；</li>
+<li><strong>迭代级（连续）批处理</strong>（Iteration-Level / Continuous Batching）：进一步消除静态批处理的整批等待约束，使新到达的请求无需等待当前运行批次全部排空即可在单步粒度动态加入运行批次。</li>
+</ol>
+<p><strong>内存管理边界</strong>：在 Milestone 1 中，所有显存分配均保持<strong>按需动态分配</strong>（on-the-fly）——暂不引入预分配内存池或分页（Paging）机制。KV Cache 仍是由 PyTorch 默认 CUDA 缓存分配器管理的<strong>逐请求连续张量</strong>（contiguous per-request tensors）。显存池化与分页注意力属于 <a href="../milestone2-paged-kv/">Milestone 2：分页 KV Cache 与 CUDA Graph</a> 的范畴。</p>
+<h3 id="12-背景background与硬件-roofline-定量建模">1.2 背景（Background）与硬件 Roofline 定量建模</h3>
+<p>基线调度器采取最朴素的串行策略：从等待队列中挑选 1 条请求，完成其 Prefill，再将其 Decode 至生成结束，最后才取下一条请求。在此模式下，GPU 绝大部分时间处于算力闲置状态，因为解码阶段的每次前向传播本质上只是单序列的<strong>矩阵–向量乘法</strong>（GEMV，Matrix-Vector Product）。现代 GPU 的 Tensor Core 专为大规模<strong>矩阵–矩阵乘法</strong>（GEMM，Matrix-Matrix Multiplication）设计；将多条请求合并到单次前向传播中，会把细长的矩阵–向量算子转化为厚实的矩阵–矩阵算子，从而显著抬升硬件算力利用率。</p>
+<p>结合课程推荐基准模型 <strong>Qwen3-4B</strong>（$N_{\text{layers}} = 36$、$d_{\text{model}} = 2560$、$d_{\text{ffn}} = 9728$、$H_q = 32$、$H_{\text{kv}} = 8$、$d_h = 128$、BF16 参数量约 $4\text{B}$，权重显存 $2P \approx 8.0\text{ GB}$）与课程 GCP 实验卡（NVIDIA T4 / L4），可以对 Milestone 1 的加速上限做精确的一阶 Roofline 推导：</p>
+<ol>
+<li><strong>硬件屋顶线拐点</strong>（Ridge Point）：</li>
+</ol>
+<p>\[I_{\text{ridge}} = \frac{F_{\text{peak}}}{B_{\text{mem}}}\]</p>
 <ul>
-<li><strong>优惠券申请链接</strong>：<code>https://gcp.secure.force.com/GCPEDU?cid=uux3Hqhg5gw72jUo2afeGBrKmtVmmk9Pko70Zpjren3HkwerIBnW%2FVP4av8adauz/</code></li>
+<li><strong>NVIDIA L4</strong>（$24\text{ GB}$ GDDR6，带宽 $B_{\text{mem}} = 300\text{ GB/s}$，BF16 Tensor Core 峰值 $F_{\text{peak}} \approx 121\text{ TFLOPS}$）：$I_{\text{ridge}}^{\text{L4}} \approx 403\text{ FLOPs/Byte}$。</li>
+<li><strong>NVIDIA T4</strong>（$16\text{ GB}$ GDDR6，带宽 $B_{\text{mem}} = 300\text{ GB/s}$，FP16 Tensor Core 峰值 $F_{\text{peak}} \approx 65\text{ TFLOPS}$）：$I_{\text{ridge}}^{\text{T4}} \approx 217\text{ FLOPs/Byte}$。</li>
 </ul>
-<figure class="book-figure"><img src="../assets/images/01-coupon-request.png" alt="优惠券申请表单：填写姓名与学校邮箱以领取 GCP 教育抵扣券" loading="lazy" /><figcaption>优惠券申请表单：填写姓名与学校邮箱以领取 GCP 教育抵扣券</figcaption></figure>
-<h3 id="第二步兑换教育额度apply-the-credits">第二步：兑换教育额度（Apply the Credits）</h3>
-<p>前往 GCP 教育额度兑换页面，输入收到的优惠券代码：</p>
+<ol start="2">
+<li><strong>单步解码的权重共享与 KV Cache 访存开销</strong>：在批大小为 $B$、采用右填充对齐到批内最大历史长度 $L_{\max} = \max_{1 \le i \le B} L_i$ 的情况下，单 Token 全 36 层的 KV Cache 体积（BF16 / FP16，$b_{\text{kv}} = 2\text{ B}$）为：</li>
+</ol>
+<p>\[\text{Bytes}_{\text{kv/tok}} = 2 \cdot N_{\text{layers}} \cdot H_{\text{kv}} \cdot d_h \cdot b_{\text{kv}} = 2 \times 36 \times 8 \times 128 \times 2\text{ B} = 147{,}456\text{ B} = 144\text{ KiB/token}\]</p>
+<p>一次批处理 Decode 前向的线性层算术强度 $I_{\text{linear}}(B) \approx B\text{ FLOPs/Byte}$。在 $B = 16 \ll I_{\text{ridge}}$ 时，系统仍完全处于<strong>显存带宽受限区</strong>，单步理论延迟由显存搬运总量决定：</p>
+<p>\[T_{\text{step}}(B, L_{\max}) \approx \frac{\overbrace{2P}^{\text{模型权重（跨请求共享）}} + \overbrace{B \cdot L_{\max} \cdot \text{Bytes}_{\text{kv/tok}}}^{\text{填充后全批 KV 读取}} + \overbrace{\Delta_{\text{pad/cat}}(B, L_{\max})}^{\text{M1 填充/拼接额外拷贝}}}{B_{\text{mem}}}\]</p>
+<p>以 <code>bench_serving.py</code> 验证配置（<code>--input-len 512 --output-len 256</code>，单请求最大上下文 $L_{\max} \approx 768$）为例：</p>
 <ul>
-<li><strong>额度兑换页面</strong>：<code>https://console.cloud.google.com/education</code></li>
+<li>当 $B = 1$ 时，单步访存约 $8.0\text{ GB} + 0.11\text{ GB} = 8.11\text{ GB}$，每步仅产出 1 个 Token；</li>
+<li>当 $B = 16$ 时，权重仍只读取一次（$8.0\text{ GB}$），全批 KV 读取约 $16 \times 768 \times 144\text{ KiB} \approx 1.77\text{ GB}$，但 Milestone 1 在每步需要执行逐层 <code>F.pad</code>、<code>torch.cat</code> 堆叠、模型内再次 <code>torch.cat</code> 追加新 Token、前向后再切片 <code>torch.cat</code> 提取真实 KV，以及 16 次独立的逐请求采样（含 <code>.item()</code> GPU–CPU 同步）。叠加 Python 调度与张量分配开销后，最终在 <code>concurrency = 16</code> 处录得的端到端吞吐加速比落在 <strong>5–7×</strong> 区间，与模型预期吻合。</li>
 </ul>
-<figure class="book-figure"><img src="../assets/images/02-credit-application.png" alt="GCP 教育额度兑换界面：输入收到的 Coupon Code 完成绑定" loading="lazy" /><figcaption>GCP 教育额度兑换界面：输入收到的 Coupon Code 完成绑定</figcaption></figure>
-<h3 id="第三步创建带-gpu-的虚拟机实例create-a-vm-with-gpu">第三步：创建带 GPU 的虚拟机实例（Create a VM with GPU）</h3>
-<p>按如下推荐配置创建 Compute Engine 虚拟机实例：</p>
+<h3 id="13-part-a带填充的批处理前向传播batched-forward-pass">1.3 Part A：带填充的批处理前向传播（Batched Forward Pass）</h3>
+<h4>需要修改的三处核心模块</h4>
+<ol>
+<li><strong>Scheduler</strong>（<code>miniengine/scheduler.py</code>）：不再把单条请求从头跑到尾，而是从等待队列 <code>waiting</code> 中准入最多 <code>max_running</code> 条请求，对每条请求分别执行 Prefill（仍逐条执行），随后在单次批处理前向传播中<strong>同时对所有正在运行的请求执行 Decode</strong>。</li>
+<li><strong>Engine</strong>（<code>miniengine/engine.py</code>）：新增 <code>batched_decode(requests)</code> 方法，依次完成：
 <ul>
-<li><strong>区域（Region）</strong>：<code>us-central1</code>（其他支持目标 GPU 的区域亦可）</li>
-<li><strong>可用区（Zone）</strong>：任意（any）</li>
-<li><strong>GPU 型号（GPU type）</strong>：NVIDIA T4 或 <strong>NVIDIA L4</strong>（后续里程碑统一以 L4 24 GB 作为评测基准）</li>
-<li><strong>GPU 数量（Number of GPUs）</strong>：<code>1</code></li>
-<li><strong>机器类型（Machine type）</strong>：推荐 <code>highmem</code> 实例（主机内存 <strong>&gt; 20 GB</strong>），以满足模型权重加载时的内存开销需求</li>
-<li><strong>供货模式（Provisioning model）</strong>：建议选择 <strong>Spot（抢占式）</strong> 以获得更高的 GPU 可用性与更低费率</li>
-<li><strong>磁盘（Disk）</strong>：推荐 <strong>100 GB</strong> 存储空间（用于存放模型权重分片、数据集与虚拟环境）</li>
-<li><strong>镜像（Image）</strong>：推荐使用 <strong>Deep Learning VM Image</strong> 以简化 CUDA 与驱动配置</li>
+<li>堆叠每条请求上一步生成的最后一个 Token，得到形状 <code>(batch, 1)</code> 的 <code>input_ids</code>；</li>
+<li>将各请求的 KV Cache 填充对齐至当前批内的最大缓存长度 <code>max_cache_len</code>；</li>
+<li>构造注意力掩码（Attention Mask）以屏蔽填充位置；</li>
+<li>执行一次批处理模型前向传播；</li>
+<li>提取每条请求真实的 KV Cache（真实历史前缀 + 新生成的 Token）并采样下一个 Token。</li>
+</ul>
+</li>
+<li><strong>Model</strong>（<code>miniengine/model.py</code>）：将可选参数 <code>attention_mask</code> 沿着 <code>Attention → TransformerBlock → TransformerModel → CausalLM</code> 调用链透传。当提供了 <code>attention_mask</code> 时，传入 <code>F.scaled_dot_product_attention(attn_mask=...)</code>；当为 <code>None</code> 时，回退至原有的 <code>is_causal</code> 逻辑。</li>
+</ol>
+<h4>四项关键技术细节</h4>
+<p><strong>1. 填充几何与注意力掩码构造（Padding）</strong></p>
+<p>假设当前批次包含 3 条请求，各自历史缓存长度为 $L = [100, 200, 150]$，则 $L_{\max} = 200$。在序列维（<code>dim=2</code>）右侧将所有 KV Cache 零填充至 <code>200</code>。进入 <code>Attention.forward</code> 后，模型把本步新计算的 1 个 Token 的 K/V 追加到末尾，总 KV 长度变为 $L_{\max} + 1 = 201$。因此注意力掩码张量的形状必须是 <code>(batch, 1, 1, 201)</code>（广播至全部 <code>num_heads</code> 个查询头与 <code>q_len = 1</code>），精确掩盖每条请求从自身真实长度 $L_i$ 到 $L_{\max}$ 之间的填充空洞：</p>
+<p>\[M_{i, 0, 0, j} = \begin{cases} 0, & 0 \le j < L_i \quad \text{（真实历史 KV）} \\ -\infty, & L_i \le j < L_{\max} \quad \text{（右填充空洞，必须屏蔽）} \\ 0, & j = L_{\max} \quad \text{（本步新拼接 Token，必须可见）} \end{cases}\]</p>
+<p>其张量内存排布与掩码对应关系如下：</p>
+<pre><code class="hljs language-text">索引位置 j:      0 ........... 99 | 100 ......... 149 | 150 ......... 199 |  200 (new)
+                 ──────────────────┼───────────────────┼───────────────────┼────────────
+Req 0 (L=100):  [  真实历史 KV (0)  ][   零填充 (-inf)   ][   零填充 (-inf)   ][ 新 KV (0) ]
+Req 1 (L=200):  [            真实历史 KV (0)                                ][ 新 KV (0) ]
+Req 2 (L=150):  [        真实历史 KV (0)                ][   零填充 (-inf)   ][ 新 KV (0) ]
+                                                                             ▲
+                                              拼接新 Token 后处于索引 -1（即 200），掩码为 0
+</code></pre>
+<p><strong>2. RoPE 位置编码正确性（RoPE Correctness）</strong></p>
+<p>每条请求的 <code>position_ids</code> 必须是其<strong>自身的真实缓存长度</strong> $L_i$（上例中为 <code>[[100], [200], [150]]</code>），<strong>绝不能</strong>填成统一填充后的 <code>max_cache_len</code>（<code>200</code>）。原因在于：</p>
+<ul>
+<li>历史缓存中位置 $p \in [0, L_i)$ 的键向量 $k_p$ 在此前生成时已经施加了正确的旋转矩阵 $R_{\Theta, p}$；</li>
+<li>当本步查询向量使用真实位置 $L_i$ 施加旋转矩阵 $R_{\Theta, L_i}$ 时，二者内积满足 RoPE 相对位置不变性：</li>
+</ul>
+<p>\[\left(R_{\Theta, L_i} \mathbf{q}_{L_i}\right)^\top \left(R_{\Theta, p} \mathbf{k}_p\right) = \mathbf{q}_{L_i}^\top R_{\Theta, p - L_i} \mathbf{k}_p\]</p>
+<ul>
+<li>填充区间 $j \in [L_i, L_{\max})$ 的注意力分数在 Softmax 前被加上 $-\infty$，归一化权重严格为 $0$，因此填充槽位里的数值与位置编码完全不参与加权求和。</li>
+</ul>
+<p><strong>3. 前向传播后的 KV 提取（KV Extraction After Forward）</strong></p>
+<p>模型前向返回的 <code>new_kv_caches</code> 每层张量形状为 <code>(batch, kv_heads, max_cache_len + 1, head_dim)</code>，中间夹杂了零填充片段。对于真实历史长度为 $L_i$ 的第 $i$ 条请求，必须沿序列维截取两段并重新拼接：</p>
+<ul>
+<li>真实历史部分：<code>k_full[:, :, :L_i, :]</code>（长度为 $L_i$）</li>
+<li>本步新增 Token：<code>k_full[:, :, -1:, :]</code>（长度为 $1$）</li>
+</ul>
+<p>拼接后的张量长度为 $L_i + 1$，彻底剥离中间空洞并写回 <code>req.kv_cache</code>。若忘记剥离，空洞会被永久保留进下一步的 <code>cache_len</code> 中，导致后续所有步的 RoPE 位置与注意力计算全部错位。</p>
+<p><strong>4. Prefill 保持非批处理（Prefill Stays Unbatched）</strong></p>
+<p>不同请求的 Prompt 长度差异极大，若在无分页内存池的前提下做批处理 Prefill，需要构造复杂的二维变长因果+填充掩码，并在短 Prompt 上浪费大量矩阵乘法算力。另一方面，单条 Prompt 自身已具备 $S \gg 1$ 个 Token，单次 Prefill 本身就是高算术强度的 GEMM 且属于每条请求的一次性开销；而真正决定服务吞吐上限的是反复执行数百步的 Decode 阶段。因此 Milestone 1 保持 Prefill 逐条执行，将批处理精力聚焦在 Decode 阶段（变长无填充的 Packed Batched Prefill 将在 <a href="../milestone2-paged-kv/">Milestone 2</a> 中随 FlashAttention Varlen / FlashInfer 引入）。</p>
+<h4>预期性能提升（Expected Improvement）</h4>
+<p>在并发度 <code>concurrency = 16</code> 时，批处理 Decode 应当比基线快 <strong>5–7×</strong>，因为模型中所有线性层（QKV 投影、O 投影、SwiGLU MLP）现在每次处理的是 <code>(16, ...)</code> 批量矩阵，而非 16 次独立的 <code>(1, ...)</code> 向量调用。</p>
+<h3 id="14-part-b迭代级连续批处理continuous-batching-iteration-level-batching">1.4 Part B：迭代级连续批处理（Continuous Batching / Iteration-Level Batching）</h3>
+<h4>调度器 <code>step()</code> 两阶段改造</h4>
+<p>将调度器的单步迭代函数 <code>step()</code>（在代码库中对应 <code>_step_batched()</code>）重构为两阶段循环：</p>
+<ol>
+<li><strong>Phase 1（准入与 Prefill）</strong>：在 <code>len(self.running) + len(to_prefill) &lt; self.max_running</code> 约束下，从 <code>waiting</code> 队首准入新请求并逐条执行 <code>prefill()</code>。若首 Token 尚未触发终止条件，将其追加进 <code>self.running</code>；</li>
+<li><strong>Phase 2（全量 Batched Decode）</strong>：对<strong>所有</strong>正在运行的请求（包含刚刚在 Phase 1 完成 Prefill 的新请求）执行单次 <code>batched_decode()</code> 前向传播；</li>
+<li><strong>即时退役与槽位释放</strong>：凡是在本步达到 <code>max_new_tokens</code> 或生成停止符（Stop Token）的请求，立即从 <code>self.running</code> 移除并释放其 KV Cache；空出的并发槽位在<strong>紧接着的下一次 <code>step()</code></strong> 立即可被等待队列中的新请求填补。</li>
+</ol>
+<p>这意味着运行批次的成员构成在<strong>每一次迭代</strong>都会动态演化——新请求刚结束 Prefill 就能在同一 <code>step()</code> 内无缝合流进 Decode 批次，已完成请求的槽位也在下一 <code>step()</code> 瞬间释放，没有任何请求需要等待整批排空。</p>
+<h4>为什么迭代级批处理至关重要</h4>
+<p>对比<strong>静态批处理</strong>（Static Batching）与<strong>迭代级连续批处理</strong>（Continuous Batching）在变长生成负载下的时间线：</p>
+<pre><code class="hljs language-text">【静态批处理 Static Batching：整批被最长请求锁死】
+Slot 0 (Req A, out=4):  [P][D][D][D][─────── 空置气泡 Bubble ───────]  │ 直到全批结束才接新请求
+Slot 1 (Req B, out=10): [P][D][D][D][D][D][D][D][D][D]                │
+Slot 2 (Req C, out=6):  [P][D][D][D][D][D][─── 空置气泡 Bubble ───]    │
+Slot 3 (Req D, out=3):  [P][D][D][───────── 空置气泡 Bubble ─────────] │
+
+【迭代级连续批处理 Continuous Batching：槽位在下一 step() 立即重填】
+Slot 0: [P_A][D][D][D] │ [P_E][D][D][D][D][D] │ [P_H][D]...
+Slot 1: [P_B][D][D][D][D][D][D][D][D][D]      │ [P_I][D]...
+Slot 2: [P_C][D][D][D][D][D] │ [P_G][D][D][D][D]...
+Slot 3: [P_D][D][D]    │ [P_F][D][D][D][D][D][D][D]...
+</code></pre>
+<p>若以 $O_i$ 表示批次内第 $i$ 条请求的输出长度，静态批处理的理论槽位浪费比例（Bubble Ratio）为：</p>
+<p>\[\text{Bubble}_{\text{static}} = 1 - \frac{\frac{1}{B}\sum_{i=1}^{B} O_i}{\max_{1 \le i \le B} O_i}\]</p>
+<p>在 <code>bench_serving.py</code> 默认配置 <code>--randomness 0.5</code>（输出长度在 $[O/2, O]$ 均匀分布）、$B = 16$ 时，样本均值为 $0.75 O$，最大值期望为 $\left(0.5 + 0.5 \cdot \frac{B}{B+1}\right) O \approx 0.971 O$，静态批处理将白白浪费约 <strong>$22.7\%$</strong> 的有效槽位；若 <code>--randomness 0.0</code>（$[1, O]$ 均匀分布），空置率更是攀升至 <strong>$47\%$</strong> 左右。迭代级批处理直接带来三大核心收益：</p>
+<ul>
+<li><strong>降低首字延迟（TTFT，Time-to-First-Token）</strong>：新到达请求无需等待旧批最长请求结束，排队时间大幅缩短；</li>
+<li><strong>消除 GPU 空闲时间（GPU Idle Time）</strong>：只要等待队列仍有请求，运行批次始终贴近 <code>max_running</code> 满载；</li>
+<li><strong>压低尾延迟（Tail Latency）</strong>：短生成请求完成后立即返回流式终帧并释放槽位，不再被同批长生成请求“绑架”。</li>
 </ul>
 <blockquote>
-<p><strong>配额提示（Note）</strong>：新项目可能需要先申请提升 GPU 配额（<code>GPUs (all regions)</code>：<code>0/0 → 1</code>）。该配额申请通常会自动审批，耗时仅需数分钟。</p>
+<p><strong>细微行为与后续演进注记</strong>：在 Milestone 1 的 <code>_step_batched()</code> 中，新准入请求在 Phase 1 完成 Prefill 产出第 1 个 Token 后，会直接进入同一轮 <code>step()</code> 的 Phase 2，因此它在单次 <code>step()</code> 内会连续产出第 1 和第 2 个 Token。此外，当突发多个长 Prompt 同时到达时，Phase 1 逐条串行 Prefill 仍会拉长存量 Decode 请求的该步间隔（即 <strong>Prefill–Decode 干扰</strong>），这一结构性瓶颈将在 <a href="../lec06-disaggregation/">Lecture 06：PD 分离与混批</a> 和 <a href="../milestone3-chunked-radix/">Milestone 3：分块 Prefill 与 Radix 前缀缓存</a> 中通过 Chunked Prefill 解决。</p>
 </blockquote>
-<figure class="book-figure"><img src="../assets/images/03-vm-configuration.png" alt="VM 配置界面：选择 NVIDIA T4 / L4 GPU、1 块 GPU 及 Spot 实例配置" loading="lazy" /><figcaption>VM 配置界面：选择 NVIDIA T4 / L4 GPU、1 块 GPU 及 Spot 实例配置</figcaption></figure>
-<figure class="book-figure"><img src="../assets/images/04-vm-image.png" alt="VM 存储与系统镜像配置：选择 Deep Learning 镜像与 100 GB 启动盘" loading="lazy" /><figcaption>VM 存储与系统镜像配置：选择 Deep Learning 镜像与 100 GB 启动盘</figcaption></figure>
+<h3 id="15-验证命令验收指标与修改文件清单validation-amp-files-to-modify">1.5 验证命令、验收指标与修改文件清单（Validation &amp; Files to Modify）</h3>
+<p>使用配套的服务基准测试脚本验证加速效果（同时应搭配 <code>bench_accuracy.py</code> 做精度回归）：</p>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># Start the server</span>
+python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507 --dtype bfloat16
+
+<span class="hljs-comment"># Run benchmark</span>
+python -m benchmark.bench_serving --input-len 512 --output-len 256 --concurrencies 1,4,8,16
+</code></pre>
+<blockquote>
+<p><strong>模式标志提醒</strong>：在课程完整参考代码中，<code>--mode</code> 默认值为 <code>paged</code>（Milestone 2）；进行 Milestone 1 基线与连续批处理对比实验时，需分别显式传入 <code>--mode baseline</code> 与 <code>--mode batched</code>。若实验机为 NVIDIA T4（Turing 架构，无原生 BF16 Tensor Core），应改用 <code>--dtype float16</code>。</p>
+</blockquote>
+<p><strong>与 Baseline 对比的核心验收指标</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">指标（Metric）</th>
+<th style="text-align:left">观测重点与验收标准（Where to look）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Generation throughput (tok/s)</strong></td>
+<td style="text-align:left">应随并发度显著扩展，在 <code>conc=16</code> 时达到基线的 <strong>5–7×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>TTFT p50</strong></td>
+<td style="text-align:left">应与基线持平或略优（连续批处理显著减少队头等待）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Completion latency p50</strong></td>
+<td style="text-align:left">在较高并发下应大幅下降</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Milestone 1 需修改的文件清单</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">文件（File）</th>
+<th style="text-align:left">修改内容（Changes）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>miniengine/model.py</code></td>
+<td style="text-align:left">为 <code>Attention</code>、<code>TransformerBlock</code>、<code>TransformerModel</code>、<code>CausalLM</code> 的 <code>forward</code> 方法添加 <code>attention_mask</code> 参数</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/engine.py</code></td>
+<td style="text-align:left">新增 <code>batched_decode()</code> 方法</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>miniengine/scheduler.py</code></td>
+<td style="text-align:left">重写 <code>step()</code>（即实现 <code>_step_batched()</code>）以支持批处理与迭代级连续批处理</td>
+</tr>
+</tbody>
+</table></div>
 <hr>
-<h2 id="2-miniengine-代码库总览与快速上手readmemd-amp-pyprojecttoml">2. MiniEngine 代码库总览与快速上手（<code>README.md</code> &amp; <code>pyproject.toml</code>）</h2>
-<p><strong>MiniEngine</strong> 是一个面向教学的极简 LLM 服务引擎，灵感来源于 <a href="https://github.com/sgl-project/mini-sglang">mini-sglang</a>。引擎对外提供兼容 OpenAI 的 HTTP API，其架构设计使<strong>调度器（Scheduler）</strong>成为贯穿系列实验的核心优化目标。</p>
-<h3 id="21-系统架构与模块分工">2.1 系统架构与模块分工</h3>
+<h2 id="2-gcp-gpu-虚拟机环境配置指南setup-vmreadmemd">2. GCP GPU 虚拟机环境配置指南（<code>setup-vm/README.md</code>）</h2>
+<p>开始基准评测与代码改造前，需按官方 <code>setup-vm/README.md</code> 流程在 Google Cloud Platform（GCP）上申请课程教育算力额度并创建 GPU 虚拟机实例。</p>
+<h3 id="step-1申请-gcp-教育算力额度claim-your-gcp-education-credits">Step 1：申请 GCP 教育算力额度（Claim your GCP Education Credits）</h3>
+<p>访问教育优惠券申请页面，填写姓名与学校邮箱以获取抵扣码：</p>
+<ul>
+<li><strong>优惠券申请链接</strong>：https://gcp.secure.force.com/GCPEDU?cid=uux3Hqhg5gw72jUo2afeGBrKmtVmmk9Pko70Zpjren3HkwerIBnW%2FVP4av8adauz/</li>
+</ul>
+<figure class="book-figure"><img src="../assets/images/01-coupon-request.png" alt="优惠券申请表单：填写姓名与学校邮箱以领取 GCP 教育抵扣券" loading="lazy" /><figcaption>优惠券申请表单：填写姓名与学校邮箱以领取 GCP 教育抵扣券</figcaption></figure>
+<h3 id="step-2兑换教育额度apply-the-credits">Step 2：兑换教育额度（Apply the Credits）</h3>
+<p>前往 GCP 教育额度兑换页面，填入邮件收到的优惠券代码完成账单绑定：</p>
+<ul>
+<li><strong>额度兑换页面</strong>：https://console.cloud.google.com/education</li>
+</ul>
+<figure class="book-figure"><img src="../assets/images/02-credit-application.png" alt="GCP 教育额度兑换界面：输入收到的 Coupon Code 完成绑定" loading="lazy" /><figcaption>GCP 教育额度兑换界面：输入收到的 Coupon Code 完成绑定</figcaption></figure>
+<h3 id="step-3创建-gpu-虚拟机实例create-a-vm-with-gpu">Step 3：创建 GPU 虚拟机实例（Create a VM with GPU）</h3>
+<p>在 Compute Engine 中按以下规格创建虚拟机实例：</p>
+<ul>
+<li><strong>区域</strong>（Region）：<code>us-central1</code>（其他支持目标 GPU 的区域同样可行）</li>
+<li><strong>可用区</strong>（Zone）：任意（any）</li>
+<li><strong>GPU 型号</strong>（GPU type）：NVIDIA T4 或 <strong>NVIDIA L4</strong></li>
+<li><strong>GPU 数量</strong>（Number of GPUs）：<code>1</code></li>
+<li><strong>机器类型</strong>（Machine type）：推荐选择 <code>highmem</code> 实例（宿主机内存 <strong>&gt; 20 GB</strong>），避免模型权重加载与分词/数据集缓存引发主机 OOM</li>
+<li><strong>供货模式</strong>（Provision）：选择 <strong>Spot</strong>（抢占式实例）以获得更好的 GPU 库存可用性与更低成本</li>
+<li><strong>磁盘</strong>（Disk）：推荐 <strong>100 GB</strong> 存储空间（存放 HuggingFace 模型权重分片、WildChat/MMLU 数据集与 Python 环境）</li>
+<li><strong>系统镜像</strong>（Image）：推荐 <strong>Deep Learning VM Image</strong>（预装 NVIDIA 驱动、CUDA 工具链与常用科学计算库，大幅简化环境初始化）</li>
+</ul>
+<blockquote>
+<p><strong>GPU 配额提示（Note）</strong>：新建 GCP 项目默认 GPU 配额可能为 <code>0</code>，需要先在 IAM &amp; Admin → Quotas 中申请提升 <code>GPUs (all regions)</code> 配额（<code>0/0 → 1</code>）。该申请通常由系统自动审批，仅需数分钟即可生效。</p>
+</blockquote>
+<figure class="book-figure"><img src="../assets/images/03-vm-configuration.png" alt="VM 配置界面：选择 NVIDIA T4 / L4 GPU、1 块 GPU 与 Spot 供货模式" loading="lazy" /><figcaption>VM 配置界面：选择 NVIDIA T4 / L4 GPU、1 块 GPU 与 Spot 供货模式</figcaption></figure>
+<figure class="book-figure"><img src="../assets/images/04-vm-image.png" alt="VM 存储与系统镜像配置：选择 Deep Learning 镜像与 100 GB 启动盘" loading="lazy" /><figcaption>VM 存储与系统镜像配置：选择 Deep Learning 镜像与 100 GB 启动盘</figcaption></figure>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">GPU 型号</th>
+<th style="text-align:left">架构与算力代际</th>
+<th style="text-align:left">显存容量与带宽</th>
+<th style="text-align:left">数据精度支持</th>
+<th style="text-align:left">课程里程碑适配建议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>NVIDIA T4</strong></td>
+<td style="text-align:left">Turing（SM 7.5）</td>
+<td style="text-align:left">$16\text{ GB}$ GDDR6 / $300\text{ GB/s}$</td>
+<td style="text-align:left">FP16 Tensor Core（无原生 BF16）</td>
+<td style="text-align:left">可完成 Milestone 1（须传 <code>--dtype float16</code>）；M2 的 FlashAttention-2 需要 SM 8.0+</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>NVIDIA L4</strong></td>
+<td style="text-align:left">Ada Lovelace（SM 8.9）</td>
+<td style="text-align:left">$24\text{ GB}$ GDDR6 / $300\text{ GB/s}$</td>
+<td style="text-align:left">原生 BF16 / FP16 / FP8</td>
+<td style="text-align:left"><strong>全里程碑官方基准卡</strong>，完整支持 <code>--dtype bfloat16</code>、FlashAttention-2 与 FlashInfer</td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h2 id="3-miniengine-架构总览依赖与快速启动readmemd-amp-pyprojecttoml">3. MiniEngine 架构总览、依赖与快速启动（<code>README.md</code> &amp; <code>pyproject.toml</code>）</h2>
+<p><strong>MiniEngine</strong> 是一个面向教学的极简 LLM 推理服务引擎，设计灵感源自 <a href="https://github.com/sgl-project/mini-sglang">mini-sglang</a>。引擎对外暴露兼容 OpenAI 规范的 HTTP API，并刻意将<strong>调度器</strong>（Scheduler）解耦为贯穿四个里程碑的核心优化靶点。</p>
+<h3 id="31-系统架构与模块分工">3.1 系统架构与模块分工</h3>
 <pre><code class="hljs language-text">┌──────────┐     ┌─────────────┐     ┌───────────┐
-│  Client  │────▶│ HTTP Server │────▶│ Scheduler │
-│(curl/py) │◀────│  (FastAPI)  │◀────│  (Thread) │
+│  Client   │────▶│  HTTP Server │────▶│ Scheduler  │
+│ (curl/py) │◀────│  (FastAPI)   │◀────│  (Thread)  │
 └──────────┘     └─────────────┘     └─────┬─────┘
                                            │
                                      ┌─────▼─────┐
-                                     │   Engine  │
-                                     │(HF Model) │
+                                     │   Engine   │
+                                     │ (HF Model) │
                                      └───────────┘
 </code></pre>
 <div class="table-wrap"><table>
@@ -128,7 +326,7 @@
 <tr>
 <th style="text-align:left">模块</th>
 <th style="text-align:left">文件路径</th>
-<th style="text-align:left">核心职责</th>
+<th style="text-align:left">职责说明</th>
 </tr>
 </thead>
 <tbody>
@@ -145,12 +343,12 @@
 <tr>
 <td style="text-align:left"><strong>engine</strong></td>
 <td style="text-align:left"><code>miniengine/engine.py</code></td>
-<td style="text-align:left">封装 <code>model.CausalLM</code>——负责分词、Prefill、单请求与批处理 Decode</td>
+<td style="text-align:left">封装 <code>model.CausalLM</code>——负责分词、Prefill、单请求 Decode 与批处理 Decode（以及后续 M2 的分页推理与 CUDA Graph）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>sampler</strong></td>
 <td style="text-align:left"><code>miniengine/sampler.py</code></td>
-<td style="text-align:left">GPU 端采样：Top-k / Top-p（Nucleus）/ Temperature / Repetition Penalty</td>
+<td style="text-align:left">Top-k / Top-p / Temperature / Repetition Penalty 采样</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>scheduler</strong></td>
@@ -160,12 +358,11 @@
 <tr>
 <td style="text-align:left"><strong>server</strong></td>
 <td style="text-align:left"><code>miniengine/server.py</code></td>
-<td style="text-align:left">兼容 OpenAI API 的 FastAPI 服务器，支持 SSE 流式输出</td>
+<td style="text-align:left">兼容 OpenAI API 的 FastAPI 服务器，支持 SSE 流式推送</td>
 </tr>
 </tbody>
 </table></div>
-<h3 id="22-依赖规格pyprojecttoml与快速启动">2.2 依赖规格（<code>pyproject.toml</code>）与快速启动</h3>
-<p><code>pyproject.toml</code> 定义了最低 Python 版本（<code>&gt;=3.10</code>）、核心运行时依赖与可选基准测试依赖：</p>
+<h3 id="32-项目依赖规格pyprojecttoml">3.2 项目依赖规格（<code>pyproject.toml</code>）</h3>
 <pre><code class="hljs language-toml"><span class="hljs-section">[build-system]</span>
 <span class="hljs-attr">requires</span> = [<span class="hljs-string">&quot;setuptools&gt;=68.0&quot;</span>, <span class="hljs-string">&quot;wheel&quot;</span>]
 <span class="hljs-attr">build-backend</span> = <span class="hljs-string">&quot;setuptools.build_meta&quot;</span>
@@ -194,15 +391,18 @@
 
 <span class="hljs-section">[project.scripts]</span>
 <span class="hljs-attr">miniengine</span> = <span class="hljs-string">&quot;miniengine.__main__:main&quot;</span>
+
+<span class="hljs-section">[tool.setuptools.packages.find]</span>
+<span class="hljs-attr">where</span> = [<span class="hljs-string">&quot;.&quot;</span>]
 </code></pre>
-<p>安装与快速冒烟测试命令：</p>
-<pre><code class="hljs language-bash"><span class="hljs-comment"># 以可编辑模式安装（修改源码即时生效）</span>
+<h3 id="33-快速启动quick-start">3.3 快速启动（Quick Start）</h3>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># Install</span>
 pip install -e .
 
-<span class="hljs-comment"># 启动服务（首次运行会自动从 HuggingFace 下载模型权重）</span>
+<span class="hljs-comment"># Launch (downloads model on first run)</span>
 python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507
 
-<span class="hljs-comment"># 使用 curl 发送流式对话请求进行测试</span>
+<span class="hljs-comment"># Test with curl</span>
 curl http://localhost:8000/v1/chat/completions \
   -H <span class="hljs-string">&quot;Content-Type: application/json&quot;</span> \
   -d <span class="hljs-string">&#x27;{
@@ -213,16 +413,55 @@ curl http://localhost:8000/v1/chat/completions \
   }&#x27;</span>
 </code></pre>
 <hr>
-<h2 id="3-starter-codebase-核心模块源码精解">3. Starter Codebase 核心模块源码精解</h2>
-<p>为确保后续里程碑改造时做到“零盲区”，本节完整解析并保留 MiniEngine 核心模块的源码结构与关键实现。</p>
-<h3 id="31-包入口与-cli-启动器initpy-amp-mainpy">3.1 包入口与 CLI 启动器（<code>__init__.py</code> &amp; <code>__main__.py</code>）</h3>
-<p><code>miniengine/__init__.py</code> 声明版本号 <code>__version__ = &quot;0.1.0&quot;</code>。<code>miniengine/__main__.py</code> 负责解析命令行参数、实例化 <code>Engine</code> 与 <code>Scheduler</code>、绑定 <code>server</code> 模块全局对象，并在后台启动调度器线程后拉起 <code>uvicorn</code>：</p>
-<pre><code class="hljs language-python"><span class="hljs-keyword">def</span> <span class="hljs-title function_">parse_args</span>() -&gt; argparse.Namespace:
+<h2 id="4-全模块源码精解一入口数据结构采样器调度器与服务层">4. 全模块源码精解（一）：入口、数据结构、采样器、调度器与服务层</h2>
+<p>为使后续四个里程碑的迭代改造做到完全透明，本节与第 5、6 节完整保留并逐行解析 MiniEngine 的全部核心源码。</p>
+<h3 id="41-包入口与-cli-启动装配initpy-amp-mainpy">4.1 包入口与 CLI 启动装配（<code>__init__.py</code> &amp; <code>__main__.py</code>）</h3>
+<p><code>miniengine/__init__.py</code> 仅定义包描述与版本号：</p>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;MiniEngine - A minimal LLM serving engine for educational purposes.&quot;&quot;&quot;</span>
+
+__version__ = <span class="hljs-string">&quot;0.1.0&quot;</span>
+</code></pre>
+<p><code>miniengine/__main__.py</code> 是命令行入口，统一承接 Milestone 1（<code>baseline</code> / <code>batched</code>）与 Milestone 2（<code>paged</code> / <code>torch_compile</code> / <code>cuda_graph</code>）的全部启动参数，并在启动 <code>uvicorn</code> HTTP 服务前完成 <code>Engine</code>、<code>Scheduler</code> 与 <code>server</code> 模块全局引用的装配及调度器后台线程的拉起：</p>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;
+CLI entry point — launch the MiniEngine server.
+
+Usage:
+    # Milestone 1 baseline
+    python -m miniengine --model Qwen/Qwen3-8B --mode batched
+
+    # Milestone 2: paged + torch.compile
+    python -m miniengine --model Qwen/Qwen3-8B \
+        --mode paged --mem-fraction-static 0.85 \
+        --page-size 32 --torch-compile
+
+    # Plus extra-credit CUDA graphs
+    python -m miniengine --model Qwen/Qwen3-8B \
+        --mode paged --mem-fraction-static 0.85 \
+        --page-size 32 --torch-compile \
+        --cuda-graph --cuda-graph-batch-sizes 1,2,4,8,16,32
+&quot;&quot;&quot;</span>
+
+<span class="hljs-keyword">from</span> __future__ <span class="hljs-keyword">import</span> annotations
+
+<span class="hljs-keyword">import</span> argparse
+<span class="hljs-keyword">import</span> logging
+
+<span class="hljs-keyword">import</span> torch
+<span class="hljs-keyword">import</span> uvicorn
+
+<span class="hljs-keyword">from</span> miniengine.engine <span class="hljs-keyword">import</span> Engine, ATTENTION_BACKENDS
+<span class="hljs-keyword">from</span> miniengine.scheduler <span class="hljs-keyword">import</span> Scheduler
+<span class="hljs-keyword">from</span> miniengine <span class="hljs-keyword">import</span> server <span class="hljs-keyword">as</span> srv
+
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">parse_args</span>() -&gt; argparse.Namespace:
     p = argparse.ArgumentParser(
         prog=<span class="hljs-string">&quot;miniengine&quot;</span>,
         description=<span class="hljs-string">&quot;Minimal LLM serving engine&quot;</span>,
     )
-    p.add_argument(<span class="hljs-string">&quot;--model&quot;</span>, <span class="hljs-built_in">type</span>=<span class="hljs-built_in">str</span>, required=<span class="hljs-literal">True</span>, <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;HuggingFace model id or local path&quot;</span>)
+    p.add_argument(
+        <span class="hljs-string">&quot;--model&quot;</span>, <span class="hljs-built_in">type</span>=<span class="hljs-built_in">str</span>, required=<span class="hljs-literal">True</span>, <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;HuggingFace model id or local path&quot;</span>
+    )
     p.add_argument(<span class="hljs-string">&quot;--host&quot;</span>, <span class="hljs-built_in">type</span>=<span class="hljs-built_in">str</span>, default=<span class="hljs-string">&quot;0.0.0.0&quot;</span>)
     p.add_argument(<span class="hljs-string">&quot;--port&quot;</span>, <span class="hljs-built_in">type</span>=<span class="hljs-built_in">int</span>, default=<span class="hljs-number">8000</span>)
     p.add_argument(
@@ -247,17 +486,162 @@ curl http://localhost:8000/v1/chat/completions \
         <span class="hljs-string">&quot;batched (iteration-level batching, milestone 1), &quot;</span>
         <span class="hljs-string">&quot;or paged (paged KV + flash_attn varlen, milestone 2)&quot;</span>,
     )
-    <span class="hljs-comment"># 后续还包括 M2 分页内存池与 CUDA Graph 参数：</span>
-    <span class="hljs-comment"># --page-size (default 256), --attention-backend (default &quot;flashinfer&quot;),</span>
-    <span class="hljs-comment"># --flashinfer-workspace-mb (default 128), --mem-fraction-static,</span>
-    <span class="hljs-comment"># --kv-pool-gb, --activation-reserve-gb (default 4.0), --max-position (default 16384),</span>
-    <span class="hljs-comment"># --torch-compile, --cuda-graph, --cuda-graph-batch-sizes (&quot;1,2,4,8,16,32&quot;),</span>
-    <span class="hljs-comment"># --cuda-graph-max-pages (default 32)</span>
+
+    <span class="hljs-comment"># ── Milestone-2 paged-mode flags ───────────────────────────────────</span>
+    p.add_argument(
+        <span class="hljs-string">&quot;--page-size&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">int</span>,
+        default=<span class="hljs-number">256</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: tokens per KV page.  flashinfer (default backend) &quot;</span>
+        <span class="hljs-string">&quot;works with any page size, including small ones (16, 32).  &quot;</span>
+        <span class="hljs-string">&quot;flash_attn 2.x typically requires page_size %% 256 == 0.&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--attention-backend&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">str</span>,
+        default=<span class="hljs-string">&quot;flashinfer&quot;</span>,
+        choices=<span class="hljs-built_in">list</span>(ATTENTION_BACKENDS),
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: attention kernel backend.  flashinfer (default) &quot;</span>
+        <span class="hljs-string">&quot;supports any page size and has a tensor-core decode kernel; &quot;</span>
+        <span class="hljs-string">&quot;flash_attn varlen is battle-tested but requires &quot;</span>
+        <span class="hljs-string">&quot;page_size %% 256 == 0 in standard builds.&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--flashinfer-workspace-mb&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">int</span>,
+        default=<span class="hljs-number">128</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: scratch buffer size for flashinfer wrappers (MB)&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--mem-fraction-static&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">float</span>,
+        default=<span class="hljs-literal">None</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: fraction of total GPU memory pre-allocated for static &quot;</span>
+        <span class="hljs-string">&quot;tensors (model weights + KV pool).  Pool capacity is derived from &quot;</span>
+        <span class="hljs-string">&quot;this; e.g. 0.85 leaves ~15%% for activations.&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--kv-pool-gb&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">float</span>,
+        default=<span class="hljs-literal">None</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: explicit KV-pool size in GB (overrides --mem-fraction-static)&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--activation-reserve-gb&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">float</span>,
+        default=<span class="hljs-number">4.0</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: fallback VRAM held back from the pool for forward &quot;</span>
+        <span class="hljs-string">&quot;activations when neither --mem-fraction-static nor --kv-pool-gb &quot;</span>
+        <span class="hljs-string">&quot;is set&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--max-position&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">int</span>,
+        default=<span class="hljs-number">16384</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: max RoPE position; cos/sin tables are sized at engine init&quot;</span>,
+    )
+
+    <span class="hljs-comment"># ── Milestone-2 accelerator flags (additive) ───────────────────────</span>
+    p.add_argument(
+        <span class="hljs-string">&quot;--torch-compile&quot;</span>,
+        action=<span class="hljs-string">&quot;store_true&quot;</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;Enable torch.compile on per-layer MLP and RMSNorm sub-modules&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--cuda-graph&quot;</span>,
+        action=<span class="hljs-string">&quot;store_true&quot;</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;Capture decode CUDA graphs at fixed batch sizes (requires --mode paged)&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--cuda-graph-batch-sizes&quot;</span>,
+        default=<span class="hljs-string">&quot;1,2,4,8,16,32&quot;</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: comma-separated bucket batch sizes to capture&quot;</span>,
+    )
+    p.add_argument(
+        <span class="hljs-string">&quot;--cuda-graph-max-pages&quot;</span>,
+        <span class="hljs-built_in">type</span>=<span class="hljs-built_in">int</span>,
+        default=<span class="hljs-number">32</span>,
+        <span class="hljs-built_in">help</span>=<span class="hljs-string">&quot;paged: max KV pages per sequence the captured graph supports&quot;</span>,
+    )
     <span class="hljs-keyword">return</span> p.parse_args()
+
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">main</span>() -&gt; <span class="hljs-literal">None</span>:
+    args = parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        <span class="hljs-built_in">format</span>=<span class="hljs-string">&quot;%(asctime)s %(levelname)-8s %(name)s  %(message)s&quot;</span>,
+        datefmt=<span class="hljs-string">&quot;%H:%M:%S&quot;</span>,
+    )
+    logger = logging.getLogger(<span class="hljs-string">&quot;miniengine&quot;</span>)
+
+    dtype = <span class="hljs-built_in">getattr</span>(torch, args.dtype)
+    logger.info(
+        <span class="hljs-string">&quot;Initializing engine  model=%s  dtype=%s  mode=%s&quot;</span>,
+        args.model,
+        args.dtype,
+        args.mode,
+    )
+
+    bs_list = (
+        [<span class="hljs-built_in">int</span>(x) <span class="hljs-keyword">for</span> x <span class="hljs-keyword">in</span> args.cuda_graph_batch_sizes.split(<span class="hljs-string">&quot;,&quot;</span>) <span class="hljs-keyword">if</span> x.strip()]
+        <span class="hljs-keyword">if</span> args.cuda_graph
+        <span class="hljs-keyword">else</span> <span class="hljs-literal">None</span>
+    )
+
+    engine = Engine(
+        model_path=args.model,
+        dtype=dtype,
+        device=args.device,
+        mode=args.mode,
+        torch_compile=args.torch_compile,
+        cuda_graph=args.cuda_graph,
+        page_size=args.page_size,
+        mem_fraction_static=args.mem_fraction_static,
+        kv_pool_gb=args.kv_pool_gb,
+        activation_reserve_gb=args.activation_reserve_gb,
+        max_position=args.max_position,
+        cuda_graph_batch_sizes=bs_list,
+        cuda_graph_max_pages=args.cuda_graph_max_pages,
+        attention_backend=args.attention_backend,
+        flashinfer_workspace_mb=args.flashinfer_workspace_mb,
+    )
+    sched = Scheduler(engine=engine, max_running=args.max_running, mode=args.mode)
+
+    <span class="hljs-comment"># Wire up the server module globals</span>
+    srv.engine = engine
+    srv.scheduler = sched
+    srv.model_id = args.model
+
+    <span class="hljs-comment"># Start scheduler background thread</span>
+    sched.start()
+
+    logger.info(<span class="hljs-string">&quot;Starting server on %s:%d&quot;</span>, args.host, args.port)
+    <span class="hljs-keyword">try</span>:
+        uvicorn.run(srv.app, host=args.host, port=args.port, log_level=<span class="hljs-string">&quot;info&quot;</span>)
+    <span class="hljs-keyword">finally</span>:
+        sched.stop()
+
+
+<span class="hljs-keyword">if</span> __name__ == <span class="hljs-string">&quot;__main__&quot;</span>:
+    main()
 </code></pre>
-<h3 id="32-核心数据结构minienginecorepy">3.2 核心数据结构（<code>miniengine/core.py</code>）</h3>
-<p>所有请求在系统中的流转路径为：<code>Client request → Server → Scheduler → Engine → Scheduler → Server → Client response</code>。<code>core.py</code> 完整源码如下：</p>
-<pre><code class="hljs language-python"><span class="hljs-keyword">import</span> queue
+<h3 id="42-核心数据结构minienginecorepy">4.2 核心数据结构（<code>miniengine/core.py</code>）</h3>
+<p>全系统数据流严格遵循：<code>Client request → Server → Scheduler → Engine → Scheduler → Server → Client response</code>。<code>core.py</code> 定义了跨层共享的不可变/可变状态模型，其设计刻意保持对底层 KV 存储模式（连续张量 vs. 分页表）无感知——在分页模式下，页表状态留在 <code>Engine._paged_state</code> 内部，确保 <code>Request</code> 接口跨里程碑稳定。</p>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;
+Core data structures for the serving engine.
+
+These structures flow through the entire system:
+  Client request → Server → Scheduler → Engine → Scheduler → Server → Client response
+
+Key types:
+  - SamplingParams: controls token generation (temperature, top_k, top_p, etc.)
+  - Request: tracks the full lifecycle of a single generation request
+  - TokenOutput: a single streamed token delivered to the client
+&quot;&quot;&quot;</span>
+
+<span class="hljs-keyword">import</span> queue
 <span class="hljs-keyword">import</span> time
 <span class="hljs-keyword">from</span> dataclasses <span class="hljs-keyword">import</span> dataclass, field
 <span class="hljs-keyword">from</span> enum <span class="hljs-keyword">import</span> Enum, auto
@@ -267,8 +651,8 @@ curl http://localhost:8000/v1/chat/completions \
 <span class="hljs-keyword">class</span> <span class="hljs-title class_">RequestStatus</span>(<span class="hljs-title class_ inherited__">Enum</span>):
     <span class="hljs-string">&quot;&quot;&quot;Lifecycle states for a generation request.&quot;&quot;&quot;</span>
 
-    WAITING = auto()   <span class="hljs-comment"># Queued, not yet scheduled</span>
-    RUNNING = auto()   <span class="hljs-comment"># Actively being prefilled or decoded</span>
+    WAITING = auto()  <span class="hljs-comment"># Queued, not yet scheduled</span>
+    RUNNING = auto()  <span class="hljs-comment"># Actively being prefilled or decoded</span>
     FINISHED = auto()  <span class="hljs-comment"># Generation complete</span>
 
 
@@ -307,8 +691,14 @@ curl http://localhost:8000/v1/chat/completions \
     <span class="hljs-comment"># Streaming output channel — scheduler pushes, server consumes</span>
     token_queue: queue.Queue = field(default_factory=queue.Queue)
 
-    <span class="hljs-comment"># Milestone 3 perf counters (set by scheduler; read by server)</span>
+    <span class="hljs-comment"># ── Milestone 3 perf counters (set by scheduler; read by server) ───</span>
+    <span class="hljs-comment"># Number of prompt tokens served from the radix prefix cache.  Stays</span>
+    <span class="hljs-comment"># 0 when the cache is disabled or the lookup missed.  Surfaced in</span>
+    <span class="hljs-comment"># the response&#x27;s ``usage`` block so clients can record per-request</span>
+    <span class="hljs-comment"># cache effectiveness.</span>
     cache_hit_tokens: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+
+    <span class="hljs-comment"># ── Derived properties ─────────────────────────────────────────────</span>
 
 <span class="hljs-meta">    @property</span>
     <span class="hljs-keyword">def</span> <span class="hljs-title function_">num_input_tokens</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">int</span>:
@@ -331,9 +721,24 @@ curl http://localhost:8000/v1/chat/completions \
     token_text: <span class="hljs-built_in">str</span>
     finished: <span class="hljs-built_in">bool</span>
 </code></pre>
-<h3 id="33-gpu-端-token-采样器minienginesamplerpy">3.3 GPU 端 Token 采样器（<code>miniengine/sampler.py</code>）</h3>
-<p><code>sampler.py</code> 接收形状为 <code>(1, vocab_size)</code> 的末位置 logits 张量，依次执行重复惩罚（Repetition Penalty）、贪婪解码（<code>temperature == 0</code>）、温度缩放、Top-k 截断、Top-p（Nucleus）核过滤以及多项式采样（<code>torch.multinomial</code>），最终通过 <code>.item()</code> 返回单个 Python <code>int</code>：</p>
-<pre><code class="hljs language-python"><span class="hljs-keyword">import</span> torch
+<h3 id="43-gpu-端-token-采样器minienginesamplerpy">4.3 GPU 端 Token 采样器（<code>miniengine/sampler.py</code>）</h3>
+<p><code>sampler.py</code> 接收形状为 <code>(1, vocab_size)</code> 的 GPU logits 张量，串联执行五道变换并返回单个 Python <code>int</code>：</p>
+<ol>
+<li><strong>重复惩罚</strong>（Repetition Penalty，当 <code>penalty != 1.0</code>）：对已在 <code>output_ids</code> 中出现过的 Token 得分 $s_v$ 执行分段压缩——正得分除以 $p$，负得分乘以 $p$（$s'_v = s_v / p$ 若 $s_v > 0$，否则 $s'_v = s_v \cdot p$），保证正负值均向概率下降方向移动；</li>
+<li><strong>贪婪解码</strong>（<code>temperature == 0</code>）：直接 <code>argmax</code> 返回确定性最高分 Token（基准测试 <code>bench_serving.py</code> 与 <code>bench_accuracy.py</code> 均使用 <code>temperature=0</code>）；</li>
+<li><strong>温度缩放</strong>：$z_v \leftarrow z_v / T$；</li>
+<li><strong>Top-$k$ 过滤</strong>：保留前 $k$ 大 logit，其余置 $-\infty$；</li>
+<li><strong>Top-$p$（Nucleus）核过滤</strong>：降序排序后，使用「扣除当前项的累计概率」<code>cumulative_probs - probs &gt;= top_p</code> 构造掩码，确保即便排名第一的 Token 概率本身已超过 <code>top_p</code>，也至少保留 1 个有效候选，杜绝全 $-\infty$ 引发的 <code>NaN</code>。</li>
+</ol>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;
+Token sampling utilities.
+
+Supports greedy, temperature scaling, top-k, top-p (nucleus), and
+repetition penalty.  All functions operate on a (batch=1, vocab) logits
+tensor on GPU and return a single Python int token id.
+&quot;&quot;&quot;</span>
+
+<span class="hljs-keyword">import</span> torch
 <span class="hljs-keyword">from</span> miniengine.core <span class="hljs-keyword">import</span> SamplingParams
 
 
@@ -358,24 +763,41 @@ curl http://localhost:8000/v1/chat/completions \
     params: SamplingParams,
     output_ids: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
 </span>) -&gt; <span class="hljs-built_in">int</span>:
+    <span class="hljs-string">&quot;&quot;&quot;
+    Sample one token from logits using the given SamplingParams.
+
+    Args:
+        logits: shape (1, vocab_size), raw model output on the last position
+        params: sampling configuration
+        output_ids: previously generated tokens (for repetition penalty)
+
+    Returns:
+        A single token id (int).
+    &quot;&quot;&quot;</span>
     logits = logits.clone()
 
+    <span class="hljs-comment"># Repetition penalty</span>
     <span class="hljs-keyword">if</span> output_ids:
         logits = apply_repetition_penalty(logits, output_ids, params.repetition_penalty)
 
+    <span class="hljs-comment"># Greedy</span>
     <span class="hljs-keyword">if</span> params.temperature == <span class="hljs-number">0</span>:
         <span class="hljs-keyword">return</span> logits.argmax(dim=-<span class="hljs-number">1</span>).item()
 
+    <span class="hljs-comment"># Temperature scaling</span>
     logits = logits / params.temperature
 
+    <span class="hljs-comment"># Top-k filtering</span>
     <span class="hljs-keyword">if</span> params.top_k &gt; <span class="hljs-number">0</span>:
         k = <span class="hljs-built_in">min</span>(params.top_k, logits.size(-<span class="hljs-number">1</span>))
         threshold = torch.topk(logits, k, dim=-<span class="hljs-number">1</span>).values[..., -<span class="hljs-number">1</span>, <span class="hljs-literal">None</span>]
         logits = logits.masked_fill(logits &lt; threshold, <span class="hljs-built_in">float</span>(<span class="hljs-string">&quot;-inf&quot;</span>))
 
+    <span class="hljs-comment"># Top-p (nucleus) filtering</span>
     <span class="hljs-keyword">if</span> <span class="hljs-number">0</span> &lt; params.top_p &lt; <span class="hljs-number">1.0</span>:
         sorted_logits, sorted_indices = torch.sort(logits, descending=<span class="hljs-literal">True</span>, dim=-<span class="hljs-number">1</span>)
         cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-<span class="hljs-number">1</span>), dim=-<span class="hljs-number">1</span>)
+        <span class="hljs-comment"># Mask tokens with cumulative prob above top_p (keep at least one)</span>
         mask = cumulative_probs - torch.softmax(sorted_logits, dim=-<span class="hljs-number">1</span>) &gt;= params.top_p
         sorted_logits = sorted_logits.masked_fill(mask, <span class="hljs-built_in">float</span>(<span class="hljs-string">&quot;-inf&quot;</span>))
         logits = sorted_logits.scatter(-<span class="hljs-number">1</span>, sorted_indices, sorted_logits)
@@ -383,13 +805,129 @@ curl http://localhost:8000/v1/chat/completions \
     probs = torch.softmax(logits, dim=-<span class="hljs-number">1</span>)
     <span class="hljs-keyword">return</span> torch.multinomial(probs, num_samples=<span class="hljs-number">1</span>).item()
 </code></pre>
-<h3 id="34-调度器骨架与-m1-调度循环miniengineschedulerpy">3.4 调度器骨架与 M1 调度循环（<code>miniengine/scheduler.py</code>）</h3>
-<p><code>Scheduler</code> 运行在独立的后台守护线程（<code>_loop</code>）中，空闲时以 <code>5 ms</code>（<code>time.sleep(0.005)</code>）休眠避免忙等；通过 <code>threading.Lock</code> 保护与 HTTP 服务线程共享的 <code>waiting</code> 双端队列。</p>
-<ul>
-<li><strong><code>_step_baseline()</code></strong>：最朴素的基线实现——每次仅从 <code>waiting</code> 队首弹出 <strong>1 条</strong>请求，执行 <code>prefill(req)</code>，然后在内部 <code>while</code> 循环中逐 token 调用 <code>decode_step(req)</code> 直至结束，再返回。</li>
-<li><strong><code>_step_batched()</code></strong>：Milestone 1 的目标实现——分为 Phase 1（准入并逐条 Prefill）与 Phase 2（对全部 <code>running</code> 请求执行单次 <code>batched_decode</code>），实现迭代级连续批处理。</li>
-</ul>
-<pre><code class="hljs language-python">    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_step_baseline</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">list</span>[Request]:
+<blockquote>
+<p><strong>同步开销观察</strong>：<code>sample_token</code> 末尾的 <code>.item()</code> 会触发一次 GPU→CPU 隐式设备同步。在 Milestone 1 中，<code>batched_decode</code> 在 Python <code>for</code> 循环中逐条请求调用 <code>sample_token</code>，每步产生 $B$ 次小规模核函数与同步点。在 <code>conc=16</code> 下相对 36 层大权重读取耗时仍属次要，但这也是生产级引擎（如 vLLM、SGLang）引入批量向量化采样与异步 Overlap 调度的直接动因。</p>
+</blockquote>
+<h3 id="44-请求调度器与两阶段连续批处理miniengineschedulerpy">4.4 请求调度器与两阶段连续批处理（<code>miniengine/scheduler.py</code>）</h3>
+<p><code>Scheduler</code> 运行在独立的后台守护线程（<code>daemon=True</code>）中，通过 <code>threading.Lock</code> 与 FastAPI 协程线程安全共享 <code>self.waiting</code> 双端队列。关键并发设计在于<strong>细粒度加锁</strong>：<code>self._lock</code> 只保护 <code>waiting</code> 的 <code>append</code> / <code>popleft</code> 微秒级临界区，绝不包裹耗时的 <code>prefill()</code> 与 <code>batched_decode()</code>，从而保证 HTTP 接收请求与 SSE 推送完全不被 GPU 前向阻塞。空闲时以 <code>5 ms</code>（<code>time.sleep(0.005)</code>）休眠避免 CPU 忙等。</p>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;
+Request scheduler — the core orchestrator of the serving engine.
+
+The scheduler sits between the HTTP server and the model engine:
+
+    Server  ──add_request()──▶  Scheduler  ──prefill/decode──▶  Engine
+      ▲                            │
+      └─── token_queue (stream) ◄──┘
+
+It runs in a background thread, repeatedly calling step() which:
+  1. Admits waiting requests and prefills them  (WAITING → RUNNING)
+  2. Runs one decode step on every running request
+  3. Retires finished requests                    (RUNNING → FINISHED)
+
+&quot;&quot;&quot;</span>
+
+<span class="hljs-keyword">from</span> __future__ <span class="hljs-keyword">import</span> annotations
+
+<span class="hljs-keyword">import</span> logging
+<span class="hljs-keyword">import</span> threading
+<span class="hljs-keyword">import</span> time
+<span class="hljs-keyword">from</span> collections <span class="hljs-keyword">import</span> deque
+
+<span class="hljs-keyword">from</span> miniengine.core <span class="hljs-keyword">import</span> Request, RequestStatus, TokenOutput
+<span class="hljs-keyword">from</span> miniengine.engine <span class="hljs-keyword">import</span> Engine
+
+logger = logging.getLogger(__name__)
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">Scheduler</span>:
+    <span class="hljs-string">&quot;&quot;&quot;
+    FCFS scheduler with two modes:
+
+      baseline : process one request to completion before the next.
+      batched  : iteration-level batching — admit + prefill many requests,
+                 then advance all running requests by one token in a
+                 single batched forward pass.  New requests can join the
+                 batch the same step they finish prefill.
+
+    Public API (thread-safe):
+        add_request(req)   — enqueue a new request
+        start()            — launch the background scheduling loop
+        stop()             — gracefully shut down
+    &quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, engine: Engine, max_running: <span class="hljs-built_in">int</span> = <span class="hljs-number">16</span>, mode: <span class="hljs-built_in">str</span> = <span class="hljs-string">&quot;paged&quot;</span></span>):
+        <span class="hljs-variable language_">self</span>.engine = engine
+        <span class="hljs-variable language_">self</span>.max_running = max_running
+        <span class="hljs-variable language_">self</span>.mode = mode
+
+        <span class="hljs-comment"># Queues</span>
+        <span class="hljs-variable language_">self</span>.waiting: deque[Request] = deque()
+        <span class="hljs-variable language_">self</span>.running: <span class="hljs-built_in">list</span>[Request] = []
+
+        <span class="hljs-comment"># Thread control</span>
+        <span class="hljs-variable language_">self</span>._lock = threading.Lock()
+        <span class="hljs-variable language_">self</span>._running_flag = <span class="hljs-literal">False</span>
+        <span class="hljs-variable language_">self</span>._thread: threading.Thread | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>
+
+        <span class="hljs-comment"># Stats</span>
+        <span class="hljs-variable language_">self</span>.total_finished: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+        <span class="hljs-variable language_">self</span>.total_generated_tokens: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+
+    <span class="hljs-comment"># ── Public API (thread-safe) ────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">add_request</span>(<span class="hljs-params">self, request: Request</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Enqueue a request for scheduling.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">with</span> <span class="hljs-variable language_">self</span>._lock:
+            <span class="hljs-variable language_">self</span>.waiting.append(request)
+            logger.info(
+                <span class="hljs-string">&quot;Enqueued request %s  (prompt_len=%d, waiting=%d)&quot;</span>,
+                request.request_id,
+                request.num_input_tokens,
+                <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.waiting),
+            )
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">start</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Start the scheduler loop in a background daemon thread.&quot;&quot;&quot;</span>
+        <span class="hljs-variable language_">self</span>._running_flag = <span class="hljs-literal">True</span>
+        <span class="hljs-variable language_">self</span>._thread = threading.Thread(target=<span class="hljs-variable language_">self</span>._loop, daemon=<span class="hljs-literal">True</span>)
+        <span class="hljs-variable language_">self</span>._thread.start()
+        logger.info(<span class="hljs-string">&quot;Scheduler started&quot;</span>)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">stop</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Signal the scheduler to stop and wait for the thread to join.&quot;&quot;&quot;</span>
+        <span class="hljs-variable language_">self</span>._running_flag = <span class="hljs-literal">False</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>._thread <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>:
+            <span class="hljs-variable language_">self</span>._thread.join(timeout=<span class="hljs-number">5.0</span>)
+        logger.info(<span class="hljs-string">&quot;Scheduler stopped&quot;</span>)
+
+    <span class="hljs-comment"># ── Main loop ───────────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_loop</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-keyword">while</span> <span class="hljs-variable language_">self</span>._running_flag:
+            has_work = <span class="hljs-built_in">bool</span>(<span class="hljs-variable language_">self</span>.waiting) <span class="hljs-keyword">or</span> <span class="hljs-built_in">bool</span>(<span class="hljs-variable language_">self</span>.running)
+            <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> has_work:
+                time.sleep(<span class="hljs-number">0.005</span>)  <span class="hljs-comment"># idle sleep to avoid busy-waiting</span>
+                <span class="hljs-keyword">continue</span>
+            <span class="hljs-keyword">try</span>:
+                <span class="hljs-variable language_">self</span>.step()
+            <span class="hljs-keyword">except</span> Exception:
+                logger.exception(<span class="hljs-string">&quot;Scheduler step failed&quot;</span>)
+
+    <span class="hljs-comment"># ── Scheduling step ─────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">step</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">list</span>[Request]:
+        <span class="hljs-string">&quot;&quot;&quot;
+        One scheduling iteration.  Behaviour depends on self.mode.
+
+        Returns list of requests that finished in this step.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.mode == <span class="hljs-string">&quot;baseline&quot;</span>:
+            <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>._step_baseline()
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.mode == <span class="hljs-string">&quot;paged&quot;</span>:
+            <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>._step_paged()
+        <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>._step_batched()
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_step_baseline</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">list</span>[Request]:
         <span class="hljs-string">&quot;&quot;&quot;One request to completion per step. Maximally naive.&quot;&quot;&quot;</span>
         finished: <span class="hljs-built_in">list</span>[Request] = []
 
@@ -420,7 +958,7 @@ curl http://localhost:8000/v1/chat/completions \
         &quot;&quot;&quot;</span>
         finished: <span class="hljs-built_in">list</span>[Request] = []
 
-        <span class="hljs-comment"># Phase 1: admit + prefill</span>
+        <span class="hljs-comment"># ── Phase 1: admit + prefill ────────────────────────────────────</span>
         <span class="hljs-keyword">with</span> <span class="hljs-variable language_">self</span>._lock:
             to_prefill: <span class="hljs-built_in">list</span>[Request] = []
             <span class="hljs-keyword">while</span> (
@@ -438,7 +976,7 @@ curl http://localhost:8000/v1/chat/completions \
             <span class="hljs-keyword">else</span>:
                 <span class="hljs-variable language_">self</span>.running.append(req)
 
-        <span class="hljs-comment"># Phase 2: batched decode</span>
+        <span class="hljs-comment"># ── Phase 2: batched decode ─────────────────────────────────────</span>
         <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.running:
             token_ids = <span class="hljs-variable language_">self</span>.engine.batched_decode(<span class="hljs-variable language_">self</span>.running)
             still_running: <span class="hljs-built_in">list</span>[Request] = []
@@ -452,35 +990,515 @@ curl http://localhost:8000/v1/chat/completions \
             <span class="hljs-variable language_">self</span>.running = still_running
 
         <span class="hljs-keyword">return</span> finished
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_step_paged</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">list</span>[Request]:
+        <span class="hljs-string">&quot;&quot;&quot;
+        Paged-mode step — same shape as ``_step_batched`` but:
+
+          - admission is gated by KV-pool page availability,
+          - prefill is varlen-batched (one packed forward for all admissions),
+          - decode is paged + flash_attn (with optional CUDA graph),
+          - finishing a request frees its KV pages via
+            ``engine.free_paged_state``.
+        &quot;&quot;&quot;</span>
+        finished: <span class="hljs-built_in">list</span>[Request] = []
+        pool = <span class="hljs-variable language_">self</span>.engine.pool
+        <span class="hljs-keyword">assert</span> pool <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>, <span class="hljs-string">&quot;scheduler in paged mode but engine has no KV pool&quot;</span>
+
+        <span class="hljs-comment"># ── Phase 1: admit + batched paged prefill ──────────────────────</span>
+        <span class="hljs-keyword">with</span> <span class="hljs-variable language_">self</span>._lock:
+            to_prefill: <span class="hljs-built_in">list</span>[Request] = []
+            <span class="hljs-keyword">while</span> (
+                <span class="hljs-variable language_">self</span>.waiting
+                <span class="hljs-keyword">and</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.running) + <span class="hljs-built_in">len</span>(to_prefill) &lt; <span class="hljs-variable language_">self</span>.max_running
+            ):
+                req = <span class="hljs-variable language_">self</span>.waiting[<span class="hljs-number">0</span>]
+                <span class="hljs-keyword">if</span> pool.num_free &lt; pool.pages_needed(<span class="hljs-built_in">len</span>(req.input_ids)):
+                    <span class="hljs-keyword">break</span>  <span class="hljs-comment"># can&#x27;t fit; wait for pages to free</span>
+                to_prefill.append(<span class="hljs-variable language_">self</span>.waiting.popleft())
+
+        <span class="hljs-keyword">if</span> to_prefill:
+            <span class="hljs-keyword">for</span> req <span class="hljs-keyword">in</span> to_prefill:
+                req.status = RequestStatus.RUNNING
+            <span class="hljs-keyword">for</span> req, token_id <span class="hljs-keyword">in</span> <span class="hljs-built_in">zip</span>(
+                to_prefill, <span class="hljs-variable language_">self</span>.engine.paged_batched_prefill(to_prefill)
+            ):
+                req.output_ids.append(token_id)
+                <span class="hljs-variable language_">self</span>._stream_token(req, token_id)
+                <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>._check_finished(req, token_id):
+                    <span class="hljs-variable language_">self</span>._finish_request(req, finished)
+                <span class="hljs-keyword">else</span>:
+                    <span class="hljs-variable language_">self</span>.running.append(req)
+
+        <span class="hljs-comment"># ── Phase 2: paged batched decode ───────────────────────────────</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.running:
+            token_ids = <span class="hljs-variable language_">self</span>.engine.paged_batched_decode(<span class="hljs-variable language_">self</span>.running)
+            still_running: <span class="hljs-built_in">list</span>[Request] = []
+            <span class="hljs-keyword">for</span> req, token_id <span class="hljs-keyword">in</span> <span class="hljs-built_in">zip</span>(<span class="hljs-variable language_">self</span>.running, token_ids):
+                req.output_ids.append(token_id)
+                <span class="hljs-variable language_">self</span>._stream_token(req, token_id)
+                <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>._check_finished(req, token_id):
+                    <span class="hljs-variable language_">self</span>._finish_request(req, finished)
+                <span class="hljs-keyword">else</span>:
+                    still_running.append(req)
+            <span class="hljs-variable language_">self</span>.running = still_running
+
+        <span class="hljs-keyword">return</span> finished
+
+    <span class="hljs-comment"># ── Helpers ─────────────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_check_finished</span>(<span class="hljs-params">self, req: Request, token_id: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">bool</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Decide whether a request should stop generating.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> req.is_finished:
+            <span class="hljs-keyword">return</span> <span class="hljs-literal">True</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.engine.is_stop_token(token_id):
+            <span class="hljs-keyword">return</span> <span class="hljs-literal">True</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-literal">False</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_stream_token</span>(<span class="hljs-params">self, req: Request, token_id: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Push a generated token into the request&#x27;s streaming queue.&quot;&quot;&quot;</span>
+        text = <span class="hljs-variable language_">self</span>.engine.decode_token(token_id)
+        req.token_queue.put(
+            TokenOutput(token_id=token_id, token_text=text, finished=<span class="hljs-literal">False</span>)
+        )
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_finish_request</span>(<span class="hljs-params">self, req: Request, finished_list: <span class="hljs-built_in">list</span>[Request]</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Mark a request as finished and free its resources.&quot;&quot;&quot;</span>
+        req.status = RequestStatus.FINISHED
+        req.kv_cache = <span class="hljs-literal">None</span>  <span class="hljs-comment"># release GPU memory (baseline / batched modes)</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.mode == <span class="hljs-string">&quot;paged&quot;</span>:
+            <span class="hljs-variable language_">self</span>.engine.free_paged_state(req)
+        req.token_queue.put(TokenOutput(token_id=-<span class="hljs-number">1</span>, token_text=<span class="hljs-string">&quot;&quot;</span>, finished=<span class="hljs-literal">True</span>))
+        finished_list.append(req)
+
+        <span class="hljs-variable language_">self</span>.total_finished += <span class="hljs-number">1</span>
+        <span class="hljs-variable language_">self</span>.total_generated_tokens += req.num_output_tokens
+        logger.info(
+            <span class="hljs-string">&quot;Finished request %s  (output_len=%d, running=%d, waiting=%d)&quot;</span>,
+            req.request_id,
+            req.num_output_tokens,
+            <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.running),
+            <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.waiting),
+        )
 </code></pre>
-<p>当请求结束时，<code>_finish_request()</code> 将状态置为 <code>RequestStatus.FINISHED</code>，清空 <code>req.kv_cache = None</code> 释放 GPU 显存（在 <code>paged</code> 模式下则调用 <code>self.engine.free_paged_state(req)</code>），并向 <code>req.token_queue</code> 放入结束哨兵 <code>TokenOutput(token_id=-1, token_text=&quot;&quot;, finished=True)</code>。</p>
-<h3 id="35-http-服务层miniengineserverpy">3.5 HTTP 服务层（<code>miniengine/server.py</code>）</h3>
-<p><code>server.py</code> 刻意保持极薄，仅负责 HTTP 协议与内部 <code>Request</code> 对象的双向转换，暴露四个端点：</p>
+<h3 id="45-openai-兼容-http-服务层miniengineserverpy">4.5 OpenAI 兼容 HTTP 服务层（<code>miniengine/server.py</code>）</h3>
+<p><code>server.py</code> 刻意保持极薄，仅完成 HTTP JSON/SSE 协议与内部 <code>Request</code> 对象的双向转换，暴露四个端点：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">HTTP 端点</th>
+<th style="text-align:left">作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>GET /health</code></td>
+<td style="text-align:left">存活性探针，返回 <code>{&quot;status&quot;: &quot;ok&quot;}</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>GET /v1/models</code></td>
+<td style="text-align:left">返回当前加载的 <code>model_id</code>（<code>bench_serving.py</code> 启动时自动探测此接口）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>GET /cache_stats</code></td>
+<td style="text-align:left">返回 Milestone 3 Radix 前缀缓存实时命中与淘汰指标；未启用时返回 <code>{&quot;enabled&quot;: False}</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>POST /v1/chat/completions</code></td>
+<td style="text-align:left">套用 Chat Template 分词、封装 <code>Request</code> 入队，并按 <code>stream</code> 标志返回 SSE 流或完整 JSON</td>
+</tr>
+</tbody>
+</table></div>
+<p>由于 <code>Request.token_queue</code> 是标准库阻塞队列 <code>queue.Queue</code>（由同步后台线程写入），而 FastAPI 运行在单线程 <code>asyncio</code> 事件循环中，<code>_stream_response</code> 与 <code>_collect_full_response</code> 必须通过 <code>await loop.run_in_executor(None, req.token_queue.get)</code> 将阻塞读取卸载到默认线程池，防止卡死整个异步服务器：</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">async</span> <span class="hljs-keyword">def</span> <span class="hljs-title function_">_stream_response</span>(<span class="hljs-params">req: Request, model: <span class="hljs-built_in">str</span></span>) -&gt; AsyncGenerator[<span class="hljs-built_in">str</span>, <span class="hljs-literal">None</span>]:
+    <span class="hljs-string">&quot;&quot;&quot;Yield SSE chunks as tokens arrive from the scheduler.
+
+    The final chunk includes ``usage`` with prefix-cache hit information
+    so clients can record cache effectiveness per request.
+    &quot;&quot;&quot;</span>
+    loop = asyncio.get_event_loop()
+    <span class="hljs-keyword">while</span> <span class="hljs-literal">True</span>:
+        output: TokenOutput = <span class="hljs-keyword">await</span> loop.run_in_executor(<span class="hljs-literal">None</span>, req.token_queue.get)
+        <span class="hljs-keyword">if</span> output.finished:
+            chunk = _make_stream_chunk(
+                req.request_id,
+                model,
+                content=<span class="hljs-string">&quot;&quot;</span>,
+                finish_reason=<span class="hljs-string">&quot;stop&quot;</span>,
+                usage=_usage_from_request(req),
+            )
+            <span class="hljs-keyword">yield</span> <span class="hljs-string">f&quot;data: <span class="hljs-subst">{json.dumps(chunk)}</span>\n\n&quot;</span>
+            <span class="hljs-keyword">yield</span> <span class="hljs-string">&quot;data: [DONE]\n\n&quot;</span>
+            <span class="hljs-keyword">return</span>
+        chunk = _make_stream_chunk(req.request_id, model, content=output.token_text)
+        <span class="hljs-keyword">yield</span> <span class="hljs-string">f&quot;data: <span class="hljs-subst">{json.dumps(chunk)}</span>\n\n&quot;</span>
+
+
+<span class="hljs-keyword">async</span> <span class="hljs-keyword">def</span> <span class="hljs-title function_">_collect_full_response</span>(<span class="hljs-params">req: Request</span>) -&gt; <span class="hljs-built_in">tuple</span>[<span class="hljs-built_in">str</span>, <span class="hljs-built_in">dict</span>]:
+    <span class="hljs-string">&quot;&quot;&quot;Block until the request finishes; return (text, usage dict).&quot;&quot;&quot;</span>
+    loop = asyncio.get_event_loop()
+    parts: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">str</span>] = []
+    <span class="hljs-keyword">while</span> <span class="hljs-literal">True</span>:
+        output: TokenOutput = <span class="hljs-keyword">await</span> loop.run_in_executor(<span class="hljs-literal">None</span>, req.token_queue.get)
+        <span class="hljs-keyword">if</span> output.finished:
+            <span class="hljs-keyword">return</span> <span class="hljs-string">&quot;&quot;</span>.join(parts), _usage_from_request(req)
+        parts.append(output.token_text)
+
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">_usage_from_request</span>(<span class="hljs-params">req: Request</span>) -&gt; <span class="hljs-built_in">dict</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Build the OpenAI-style ``usage`` block straight off the request.
+
+    ``cache_hit_tokens`` is our extension — number of prompt tokens
+    served from the radix prefix cache (page-aligned).
+    &quot;&quot;&quot;</span>
+    p = req.num_input_tokens
+    c = req.num_output_tokens
+    <span class="hljs-keyword">return</span> {
+        <span class="hljs-string">&quot;prompt_tokens&quot;</span>: p,
+        <span class="hljs-string">&quot;completion_tokens&quot;</span>: c,
+        <span class="hljs-string">&quot;total_tokens&quot;</span>: p + c,
+        <span class="hljs-string">&quot;cache_hit_tokens&quot;</span>: req.cache_hit_tokens,
+    }
+</code></pre>
+<hr>
+<h2 id="5-全模块源码精解二纯-pytorch-qwen3-模型minienginemodelpy">5. 全模块源码精解（二）：纯 PyTorch Qwen3 模型（<code>miniengine/model.py</code>）</h2>
+<p><code>miniengine/model.py</code> 完全不依赖 HuggingFace <code>transformers</code> 的任何模型前向代码，仅用 <code>nn.Module</code> 与 <code>nn.Linear</code> 裸写 Qwen3 架构（权重层级命名与 HuggingFace Checkpoint 严格对齐，以便直接 <code>load_state_dict</code> 加载 safetensors）。以 <strong>Qwen3-4B</strong> 为参考，整体网络拓扑如下：</p>
+<pre><code class="hljs language-text">Embedding(151936, 2560)
+36 × TransformerBlock:
+    RMSNorm → Attention(GQA 32:8 + QK-Norm + RoPE) → Residual
+    → RMSNorm → SwiGLU MLP(2560 → 9728 → 2560) → Residual
+RMSNorm
+LM Head (tied with Embedding)
+</code></pre>
+<h3 id="51-模型配置与分页上下文数据类">5.1 模型配置与分页上下文数据类</h3>
+<p>需要特别注意 Qwen3-4B 的两个架构细节：一是 <code>head_dim = 128</code> 显式配置，<strong>不等于</strong> <code>hidden_size // num_attention_heads</code>（$2560 / 32 = 80$），因此 <code>q_proj</code> 输出维度为 $32 \times 128 = 4096$、<code>o_proj</code> 输入维度亦为 $4096$；二是 <code>rope_theta = 5_000_000.0</code> 支持最高 256K 上下文窗口。</p>
+<pre><code class="hljs language-python"><span class="hljs-meta">@dataclass</span>
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">FlashInferContext</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Per-forward bundle threaded through the model for the flashinfer
+    paged backend.  Shared across all transformer layers in a forward —
+    metadata is identical for each layer, only the K/V tensors differ.
+
+    The wrapper itself (``BatchPrefillWithPagedKVCacheWrapper`` or
+    ``BatchDecodeWithPagedKVCacheWrapper``) has already had ``plan()``
+    called by the engine; layers just call ``run()`` with their layer&#x27;s
+    K/V pool tensors.
+    &quot;&quot;&quot;</span>
+
+    wrapper: <span class="hljs-type">Any</span>  <span class="hljs-comment"># flashinfer Batch{Prefill,Decode}WithPagedKVCacheWrapper</span>
+    <span class="hljs-comment"># append_paged_kv_cache args — same for every layer in this forward</span>
+    batch_indices: torch.Tensor   <span class="hljs-comment"># (T,) int32  — request idx per token</span>
+    positions: torch.Tensor       <span class="hljs-comment"># (T,) int32  — slot offset within request</span>
+    kv_indptr: torch.Tensor       <span class="hljs-comment"># (B+1,) int32 — page-table prefix sums</span>
+    kv_indices: torch.Tensor      <span class="hljs-comment"># (total_pages,) int32 — flat page list</span>
+    kv_last_page_len: torch.Tensor  <span class="hljs-comment"># (B,) int32 — fill of last page</span>
+
+
+<span class="hljs-meta">@dataclass</span>
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">ModelConfig</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Model architecture config, loaded from HuggingFace config.json.&quot;&quot;&quot;</span>
+
+    vocab_size: <span class="hljs-built_in">int</span> = <span class="hljs-number">151936</span>
+    hidden_size: <span class="hljs-built_in">int</span> = <span class="hljs-number">2560</span>
+    intermediate_size: <span class="hljs-built_in">int</span> = <span class="hljs-number">9728</span>
+    num_hidden_layers: <span class="hljs-built_in">int</span> = <span class="hljs-number">36</span>
+    num_attention_heads: <span class="hljs-built_in">int</span> = <span class="hljs-number">32</span>
+    num_key_value_heads: <span class="hljs-built_in">int</span> = <span class="hljs-number">8</span>
+    head_dim: <span class="hljs-built_in">int</span> = <span class="hljs-number">128</span>  <span class="hljs-comment"># explicit, NOT hidden_size // num_heads</span>
+    rms_norm_eps: <span class="hljs-built_in">float</span> = <span class="hljs-number">1e-6</span>
+    rope_theta: <span class="hljs-built_in">float</span> = <span class="hljs-number">5_000_000.0</span>
+    max_position_embeddings: <span class="hljs-built_in">int</span> = <span class="hljs-number">262144</span>
+    tie_word_embeddings: <span class="hljs-built_in">bool</span> = <span class="hljs-literal">True</span>
+
+<span class="hljs-meta">    @classmethod</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">from_pretrained</span>(<span class="hljs-params">cls, model_path: <span class="hljs-built_in">str</span></span>) -&gt; ModelConfig:
+        <span class="hljs-keyword">from</span> transformers <span class="hljs-keyword">import</span> AutoConfig
+
+        hf = AutoConfig.from_pretrained(model_path, trust_remote_code=<span class="hljs-literal">True</span>)
+        <span class="hljs-keyword">return</span> cls(
+            vocab_size=hf.vocab_size,
+            hidden_size=hf.hidden_size,
+            intermediate_size=hf.intermediate_size,
+            num_hidden_layers=hf.num_hidden_layers,
+            num_attention_heads=hf.num_attention_heads,
+            num_key_value_heads=hf.num_key_value_heads,
+            head_dim=<span class="hljs-built_in">getattr</span>(hf, <span class="hljs-string">&quot;head_dim&quot;</span>, hf.hidden_size // hf.num_attention_heads),
+            rms_norm_eps=hf.rms_norm_eps,
+            rope_theta=<span class="hljs-built_in">getattr</span>(hf, <span class="hljs-string">&quot;rope_theta&quot;</span>, <span class="hljs-number">10000.0</span>),
+            max_position_embeddings=<span class="hljs-built_in">getattr</span>(hf, <span class="hljs-string">&quot;max_position_embeddings&quot;</span>, <span class="hljs-number">4096</span>),
+            tie_word_embeddings=<span class="hljs-built_in">getattr</span>(hf, <span class="hljs-string">&quot;tie_word_embeddings&quot;</span>, <span class="hljs-literal">False</span>),
+        )
+</code></pre>
+<h3 id="52-rmsnorm-与-rotaryembeddingrope">5.2 <code>RMSNorm</code> 与 <code>RotaryEmbedding</code>（RoPE）</h3>
+<p><code>RMSNorm</code> 强制在 FP32 下计算均方根方差再转回输入精度，避免 BF16 仅有 7 位尾数导致的平方累加精度坍塌：</p>
+<p>\[\text{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\frac{1}{d}\sum_{j=1}^{d} x_j^2 + \epsilon}} \odot \mathbf{w}\]</p>
+<p><code>RotaryEmbedding</code> 同时提供两套前向接口：</p>
 <ul>
-<li><code>GET /health</code>：存活性检查，返回 <code>{&quot;status&quot;: &quot;ok&quot;}</code>。</li>
-<li><code>GET /v1/models</code>：返回当前加载的 <code>model_id</code>。</li>
-<li><code>GET /cache_stats</code>：返回 Radix 前缀缓存实时统计（未启用时返回 <code>{&quot;enabled&quot;: False}</code>）。</li>
-<li><code>POST /v1/chat/completions</code>：
-<ol>
-<li>调用 <code>engine.tokenize_messages()</code> 套用 Chat Template 并编码为 <code>input_ids</code>。</li>
-<li>构造 <code>SamplingParams</code> 与 <code>Request</code>，调用 <code>scheduler.add_request(req)</code> 入队。</li>
-<li>若 <code>stream=True</code>，通过 <code>StreamingResponse(_stream_response(...), media_type=&quot;text/event-stream&quot;)</code> 以 SSE 逐 token 推送；内部借助 <code>await loop.run_in_executor(None, req.token_queue.get)</code> 在线程池中安全等待阻塞队列 <code>queue.Queue</code>，避免卡死 FastAPI 异步事件循环。在终帧附上 <code>usage</code>（含 <code>prompt_tokens</code>、<code>completion_tokens</code>、<code>total_tokens</code>、<code>cache_hit_tokens</code>）及 <code>data: [DONE]</code>。</li>
-<li>若 <code>stream=False</code>，收集全部输出后返回标准 <code>chat.completion</code> JSON 响应。</li>
-</ol>
-</li>
+<li><strong>懒加载动态扩容 <code>forward()</code></strong>（Milestone 1 <code>baseline</code> / <code>batched</code> 使用）：先调用 <code>position_ids.max().item()</code> 检查最大位置，按需倍增缓存 <code>cos</code>/<code>sin</code> 表，避免初始化时为 256K 长度预先浪费显存；</li>
+<li><strong>零分配纯 GPU 索引 <code>preallocate()</code> + <code>forward_indexed()</code></strong>（Milestone 2 <code>paged</code> 使用）：彻底消除 <code>.item()</code> 同步，满足 <code>torch.compile</code> 与 CUDA Graph 捕获对无主机同步的硬约束。</li>
 </ul>
-<h3 id="36-纯-pytorch-qwen3-模型实现minienginemodelpy">3.6 纯 PyTorch Qwen3 模型实现（<code>miniengine/model.py</code>）</h3>
-<p><code>model.py</code> 不依赖 <code>transformers</code> 的任何模型类（仅在 <code>ModelConfig.from_pretrained</code> 中读取 <code>AutoConfig</code>），直接使用 <code>nn.Module</code> 与 <code>nn.Linear</code> 构造与 HuggingFace safetensors 权重键名完全一致的 Qwen3 架构：</p>
+<p>此外，<code>apply_rotary_emb</code> 显式执行 <code>.to(x.dtype)</code>，防止 FP32 的 <code>cos</code>/<code>sin</code> 表把 BF16 的 <code>q</code>/<code>k</code> 隐式类型提升为 FP32。</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">class</span> <span class="hljs-title class_">RMSNorm</span>(nn.Module):
+    <span class="hljs-string">&quot;&quot;&quot;Root Mean Square Layer Normalization.&quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, dim: <span class="hljs-built_in">int</span>, eps: <span class="hljs-built_in">float</span> = <span class="hljs-number">1e-6</span></span>):
+        <span class="hljs-built_in">super</span>().__init__()
+        <span class="hljs-variable language_">self</span>.weight = nn.Parameter(torch.ones(dim))
+        <span class="hljs-variable language_">self</span>.eps = eps
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward</span>(<span class="hljs-params">self, x: torch.Tensor</span>) -&gt; torch.Tensor:
+        <span class="hljs-comment"># Variance in fp32 — bf16 mean-of-squares loses too much precision.</span>
+        input_dtype = x.dtype
+        x = x.to(torch.float32)
+        x = x * torch.rsqrt(x.<span class="hljs-built_in">pow</span>(<span class="hljs-number">2</span>).mean(-<span class="hljs-number">1</span>, keepdim=<span class="hljs-literal">True</span>) + <span class="hljs-variable language_">self</span>.eps)
+        <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>.weight * x.to(input_dtype)
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">RotaryEmbedding</span>(nn.Module):
+    <span class="hljs-string">&quot;&quot;&quot;
+    Rotary Position Embedding (RoPE).
+
+    Precomputes and caches cos/sin tables, indexed by position_ids at
+    forward time.  The cache grows on-demand so we never allocate for the
+    full 256K context upfront.
+    &quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, head_dim: <span class="hljs-built_in">int</span>, theta: <span class="hljs-built_in">float</span> = <span class="hljs-number">10000.0</span></span>):
+        <span class="hljs-built_in">super</span>().__init__()
+        <span class="hljs-variable language_">self</span>.head_dim = head_dim
+        <span class="hljs-variable language_">self</span>.theta = theta
+        inv_freq = <span class="hljs-number">1.0</span> / (theta ** (torch.arange(<span class="hljs-number">0</span>, head_dim, <span class="hljs-number">2</span>).<span class="hljs-built_in">float</span>() / head_dim))
+        <span class="hljs-variable language_">self</span>.register_buffer(<span class="hljs-string">&quot;inv_freq&quot;</span>, inv_freq, persistent=<span class="hljs-literal">False</span>)
+        <span class="hljs-variable language_">self</span>._cos: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>
+        <span class="hljs-variable language_">self</span>._sin: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>
+        <span class="hljs-variable language_">self</span>._cached_len: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+
+<span class="hljs-meta">    @torch.no_grad()</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward</span>(<span class="hljs-params">self, position_ids: torch.Tensor</span>) -&gt; <span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]:
+        <span class="hljs-string">&quot;&quot;&quot;
+        Args:
+            position_ids: (batch, seq_len) integer positions.
+
+        Returns:
+            cos, sin each of shape (batch, 1, seq_len, head_dim) —
+            broadcastable over the head dimension.
+        &quot;&quot;&quot;</span>
+        max_pos = <span class="hljs-built_in">int</span>(position_ids.<span class="hljs-built_in">max</span>().item()) + <span class="hljs-number">1</span>
+
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>._cos <span class="hljs-keyword">is</span> <span class="hljs-literal">None</span> <span class="hljs-keyword">or</span> max_pos &gt; <span class="hljs-variable language_">self</span>._cached_len:
+            length = <span class="hljs-built_in">max</span>(max_pos, <span class="hljs-variable language_">self</span>._cached_len * <span class="hljs-number">2</span>, <span class="hljs-number">256</span>)
+            t = torch.arange(
+                length, device=<span class="hljs-variable language_">self</span>.inv_freq.device, dtype=<span class="hljs-variable language_">self</span>.inv_freq.dtype
+            )
+            freqs = torch.outer(t, <span class="hljs-variable language_">self</span>.inv_freq)  <span class="hljs-comment"># (length, head_dim/2)</span>
+            emb = torch.cat([freqs, freqs], dim=-<span class="hljs-number">1</span>)  <span class="hljs-comment"># (length, head_dim)</span>
+            <span class="hljs-variable language_">self</span>._cos = emb.cos()
+            <span class="hljs-variable language_">self</span>._sin = emb.sin()
+            <span class="hljs-variable language_">self</span>._cached_len = length
+
+        <span class="hljs-comment"># Index into cache: (batch, seq_len, head_dim) → add head dim</span>
+        cos = <span class="hljs-variable language_">self</span>._cos[position_ids].unsqueeze(<span class="hljs-number">2</span>)  <span class="hljs-comment"># (batch, seq_len, 1, head_dim)</span>
+        sin = <span class="hljs-variable language_">self</span>._sin[position_ids].unsqueeze(<span class="hljs-number">2</span>)
+        <span class="hljs-keyword">return</span> cos, sin
+
+<span class="hljs-meta">    @torch.no_grad()</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">preallocate</span>(<span class="hljs-params">self, max_pos: <span class="hljs-built_in">int</span>, device, dtype</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Pre-grow cos/sin tables to cover positions up to ``max_pos``.
+
+        Called once by paged mode at engine init so the steady-state
+        forward path stays allocation-free and synchronisation-free
+        (no ``.item()`` on `position_ids`).  That makes the path safe
+        for ``torch.compile`` and CUDA-graph capture.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> (
+            <span class="hljs-variable language_">self</span>._cos <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>
+            <span class="hljs-keyword">and</span> <span class="hljs-variable language_">self</span>._cached_len &gt;= max_pos
+            <span class="hljs-keyword">and</span> <span class="hljs-variable language_">self</span>._cos.device == torch.device(device)
+        ):
+            <span class="hljs-keyword">return</span>
+        length = <span class="hljs-built_in">max</span>(max_pos, <span class="hljs-variable language_">self</span>._cached_len * <span class="hljs-number">2</span>, <span class="hljs-number">256</span>)
+        t = torch.arange(length, device=device, dtype=dtype)
+        freqs = torch.outer(t, <span class="hljs-variable language_">self</span>.inv_freq.to(device=device, dtype=dtype))
+        emb = torch.cat([freqs, freqs], dim=-<span class="hljs-number">1</span>)
+        <span class="hljs-variable language_">self</span>._cos = emb.cos()
+        <span class="hljs-variable language_">self</span>._sin = emb.sin()
+        <span class="hljs-variable language_">self</span>._cached_len = length
+
+<span class="hljs-meta">    @torch.no_grad()</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward_indexed</span>(<span class="hljs-params">
+        self, position_ids: torch.Tensor
+    </span>) -&gt; <span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]:
+        <span class="hljs-string">&quot;&quot;&quot;Pure-GPU gather variant of forward(); requires ``preallocate``.
+
+        Shape returned matches the lazy ``forward`` path *minus* the
+        head-broadcast dim — the paged attention call inserts that
+        explicitly so the trace stays graph-capture friendly.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>._cos[position_ids], <span class="hljs-variable language_">self</span>._sin[position_ids]
+
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">_rotate_half</span>(<span class="hljs-params">x: torch.Tensor</span>) -&gt; torch.Tensor:
+    <span class="hljs-string">&quot;&quot;&quot;Rotate the second half of the last dimension.&quot;&quot;&quot;</span>
+    x1, x2 = x.chunk(<span class="hljs-number">2</span>, dim=-<span class="hljs-number">1</span>)
+    <span class="hljs-keyword">return</span> torch.cat([-x2, x1], dim=-<span class="hljs-number">1</span>)
+
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">apply_rotary_emb</span>(<span class="hljs-params">
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+</span>) -&gt; torch.Tensor:
+    <span class="hljs-string">&quot;&quot;&quot;
+    Apply RoPE to x.
+
+    x:   (batch, num_heads, seq_len, head_dim)
+    cos: (batch, seq_len, 1, head_dim)  — broadcast over heads
+    sin: same shape as cos
+    &quot;&quot;&quot;</span>
+    <span class="hljs-comment"># Cast cos/sin to x.dtype — fp32 cos/sin would silently promote q/k.</span>
+    cos = cos.transpose(<span class="hljs-number">1</span>, <span class="hljs-number">2</span>).to(x.dtype)
+    sin = sin.transpose(<span class="hljs-number">1</span>, <span class="hljs-number">2</span>).to(x.dtype)
+    <span class="hljs-keyword">return</span> x * cos + _rotate_half(x) * sin
+</code></pre>
+<h3 id="53-attention-模块qk-normgqa-与-milestone-1-的-attentionmask-改造">5.3 <code>Attention</code> 模块：QK-Norm、GQA 与 Milestone 1 的 <code>attention_mask</code> 改造</h3>
+<p><code>Attention.forward</code> 是 Milestone 1 在模型层面的核心改动位置：</p>
 <ul>
-<li><strong>默认配置（以 Qwen3-4B 为参考）</strong>：<code>vocab_size=151936</code>、<code>hidden_size=2560</code>、<code>intermediate_size=9728</code>、<code>num_hidden_layers=36</code>、<code>num_attention_heads=32</code>、<code>num_key_value_heads=8</code>（4:1 GQA）、<code>head_dim=128</code>（显式指定，不等于 <code>hidden_size // num_heads = 80</code>）、<code>rms_norm_eps=1e-6</code>、<code>rope_theta=5_000_000.0</code>、<code>tie_word_embeddings=True</code>。</li>
-<li><strong>零 CPU 拷贝加载（Meta Device + <code>assign=True</code>）</strong>：<code>Engine.__init__</code> 在 <code>with torch.device(&quot;meta&quot;):</code> 上下文中构建 <code>CausalLM</code>，随后 <code>load_weights()</code> 通过 <code>safetensors.torch.load_file(..., device=device)</code> 直接把分片权重加载到 GPU 并使用 <code>model.load_state_dict(..., assign=True)</code> 原地替换元张量；最后为非持久化 buffer <code>RotaryEmbedding.inv_freq</code> 重新物化 GPU 张量。</li>
-<li><strong><code>RMSNorm</code></strong>：在 <code>float32</code> 下计算 <code>x.pow(2).mean(-1, keepdim=True)</code> 与 <code>torch.rsqrt</code>，再转回 <code>input_dtype</code> 乘以 <code>self.weight</code>，避免 BF16 下精度坍塌。</li>
-<li><strong>逐头 QK-Norm 与 RoPE</strong>：<code>Attention.forward</code> 在线性投影并 reshape 为 <code>(batch, heads, seq_len, head_dim)</code> 后，先对 <code>q</code> 和 <code>k</code> 施加 <code>self.q_norm(q)</code> 与 <code>self.k_norm(k)</code>，再调用 <code>apply_rotary_emb(q, cos, sin)</code>（内部将 <code>cos</code>/<code>sin</code> 转回 <code>x.dtype</code> 防止 FP32 隐式提升）。</li>
-<li><strong>GQA 展开与可选 <code>attention_mask</code></strong>：在非分页路径下，若传入 <code>kv_cache</code>，先沿 <code>dim=2</code> 拼接历史与当前 K/V，然后通过 <code>expand</code> + <code>reshape</code> 将 KV 头数从 <code>num_kv_heads</code> 扩展至 <code>num_heads</code>。若提供了 <code>attention_mask</code>，调用 <code>F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)</code>；否则根据 <code>is_causal = kv_cache is None and seq_len &gt; 1</code> 回退至原生因果核。</li>
-<li><strong>SwiGLU MLP</strong>：<code>self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))</code>。</li>
+<li><strong>Qwen3 逐头 QK-Norm</strong>：投影并转置为 <code>(batch, heads, seq_len, head_dim)</code> 后，先分别对 <code>q</code> 与 <code>k</code> 施加 <code>self.q_norm</code>、<code>self.k_norm</code>，再施加 RoPE；</li>
+<li><strong>非分页路径（Milestone 1）</strong>：当传入 <code>kv_cache</code> 时，沿序列维 <code>dim=2</code> 追加当前步的新 <code>k</code>、<code>v</code> 并记为 <code>new_kv</code>（注意此时仍是未展开 GQA 的 <code>num_kv_heads</code> 形状，不额外占显存）；随后通过 <code>expand</code> + <code>reshape</code> 将 KV 头展开至 <code>num_heads</code>；最后判断 <code>if attention_mask is not None:</code>——在批处理 Decode 时使用显式浮点掩码 <code>attn_mask=attention_mask</code>，在单请求 Prefill 或无掩码单请求 Decode 时回退至 <code>is_causal = kv_cache is None and seq_len &gt; 1</code>；</li>
+<li><strong>分页路径（Milestone 2 前瞻挂钩）</strong>：当传入 <code>kv_pool</code> 时，走 <code>flashinfer</code>（<code>append_paged_kv_cache</code> + <code>wrapper.run</code>）或 <code>flash_attn_varlen_func</code>（<code>index_copy_</code> + <code>block_table</code>），与 Milestone 1 的 <code>kv_cache</code> 路径完全正交。</li>
 </ul>
 <pre><code class="hljs language-python"><span class="hljs-keyword">class</span> <span class="hljs-title class_">Attention</span>(nn.Module):
-    <span class="hljs-comment"># ... 省略 __init__ 与 paged 分支 ...</span>
+    <span class="hljs-string">&quot;&quot;&quot;
+    Multi-head attention with Grouped Query Attention (GQA), QK-Norm,
+    and Rotary Position Embeddings.
+
+    Q projects to  num_attention_heads  × head_dim
+    K projects to  num_key_value_heads  × head_dim
+    V projects to  num_key_value_heads  × head_dim
+    O projects back to hidden_size
+    &quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, config: ModelConfig</span>):
+        <span class="hljs-built_in">super</span>().__init__()
+        <span class="hljs-variable language_">self</span>.num_heads = config.num_attention_heads
+        <span class="hljs-variable language_">self</span>.num_kv_heads = config.num_key_value_heads
+        <span class="hljs-variable language_">self</span>.head_dim = config.head_dim
+        <span class="hljs-variable language_">self</span>.num_kv_groups = <span class="hljs-variable language_">self</span>.num_heads // <span class="hljs-variable language_">self</span>.num_kv_heads
+
+        <span class="hljs-variable language_">self</span>.q_proj = nn.Linear(
+            config.hidden_size, <span class="hljs-variable language_">self</span>.num_heads * <span class="hljs-variable language_">self</span>.head_dim, bias=<span class="hljs-literal">False</span>
+        )
+        <span class="hljs-variable language_">self</span>.k_proj = nn.Linear(
+            config.hidden_size, <span class="hljs-variable language_">self</span>.num_kv_heads * <span class="hljs-variable language_">self</span>.head_dim, bias=<span class="hljs-literal">False</span>
+        )
+        <span class="hljs-variable language_">self</span>.v_proj = nn.Linear(
+            config.hidden_size, <span class="hljs-variable language_">self</span>.num_kv_heads * <span class="hljs-variable language_">self</span>.head_dim, bias=<span class="hljs-literal">False</span>
+        )
+        <span class="hljs-variable language_">self</span>.o_proj = nn.Linear(
+            <span class="hljs-variable language_">self</span>.num_heads * <span class="hljs-variable language_">self</span>.head_dim, config.hidden_size, bias=<span class="hljs-literal">False</span>
+        )
+
+        <span class="hljs-comment"># Qwen3: RMSNorm on Q and K after projection (per-head)</span>
+        <span class="hljs-variable language_">self</span>.q_norm = RMSNorm(<span class="hljs-variable language_">self</span>.head_dim, eps=config.rms_norm_eps)
+        <span class="hljs-variable language_">self</span>.k_norm = RMSNorm(<span class="hljs-variable language_">self</span>.head_dim, eps=config.rms_norm_eps)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward</span>(<span class="hljs-params">
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: <span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        attention_mask: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        <span class="hljs-comment"># ── paged-mode kwargs (all optional, additive) ─────────────────</span>
+        kv_pool: <span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        <span class="hljs-comment"># flash_attn paged-varlen path</span>
+        slot_mapping: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        cu_seqlens_q: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        cu_seqlens_k: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        max_seqlen_q: <span class="hljs-built_in">int</span> | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        max_seqlen_k: <span class="hljs-built_in">int</span> | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        block_table: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        <span class="hljs-comment"># flashinfer paged path (single bundled context, see engine.py)</span>
+        fi_ctx: <span class="hljs-string">&quot;FlashInferContext | None&quot;</span> = <span class="hljs-literal">None</span>,
+    </span>) -&gt; <span class="hljs-built_in">tuple</span>[torch.Tensor, <span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span>]:
+        bsz, seq_len, _ = hidden.shape
+
+        <span class="hljs-comment"># Project Q, K, V and reshape to (batch, heads, seq_len, head_dim)</span>
+        q = (
+            <span class="hljs-variable language_">self</span>.q_proj(hidden)
+            .view(bsz, seq_len, <span class="hljs-variable language_">self</span>.num_heads, <span class="hljs-variable language_">self</span>.head_dim)
+            .transpose(<span class="hljs-number">1</span>, <span class="hljs-number">2</span>)
+        )
+        k = (
+            <span class="hljs-variable language_">self</span>.k_proj(hidden)
+            .view(bsz, seq_len, <span class="hljs-variable language_">self</span>.num_kv_heads, <span class="hljs-variable language_">self</span>.head_dim)
+            .transpose(<span class="hljs-number">1</span>, <span class="hljs-number">2</span>)
+        )
+        v = (
+            <span class="hljs-variable language_">self</span>.v_proj(hidden)
+            .view(bsz, seq_len, <span class="hljs-variable language_">self</span>.num_kv_heads, <span class="hljs-variable language_">self</span>.head_dim)
+            .transpose(<span class="hljs-number">1</span>, <span class="hljs-number">2</span>)
+        )
+
+        <span class="hljs-comment"># QK-Norm</span>
+        q = <span class="hljs-variable language_">self</span>.q_norm(q)
+        k = <span class="hljs-variable language_">self</span>.k_norm(k)
+
+        <span class="hljs-comment"># RoPE</span>
+        q = apply_rotary_emb(q, cos, sin)
+        k = apply_rotary_emb(k, cos, sin)
+
+        <span class="hljs-comment"># ── Paged paths (flash_attn or flashinfer) ─────────────────────</span>
+        <span class="hljs-keyword">if</span> kv_pool <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>:
+            <span class="hljs-comment"># q/k/v are (1, num_heads, T, head_dim) with bsz == 1; both</span>
+            <span class="hljs-comment"># backends want (T, num_heads, head_dim).</span>
+            T = seq_len
+            q_v = q[<span class="hljs-number">0</span>].transpose(<span class="hljs-number">0</span>, <span class="hljs-number">1</span>).contiguous()
+            k_v = k[<span class="hljs-number">0</span>].transpose(<span class="hljs-number">0</span>, <span class="hljs-number">1</span>).contiguous()
+            v_v = v[<span class="hljs-number">0</span>].transpose(<span class="hljs-number">0</span>, <span class="hljs-number">1</span>).contiguous()
+            k_pool, v_pool = kv_pool
+
+            <span class="hljs-keyword">if</span> fi_ctx <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>:
+                <span class="hljs-comment"># flashinfer path: append_paged_kv_cache scatters K/V into</span>
+                <span class="hljs-comment"># the pool by (batch_indices, positions); the wrapper&#x27;s</span>
+                <span class="hljs-comment"># ``run`` then reads back via the planned page table.</span>
+                <span class="hljs-keyword">from</span> flashinfer <span class="hljs-keyword">import</span> append_paged_kv_cache
+
+                append_paged_kv_cache(
+                    k_v,
+                    v_v,
+                    batch_indices=fi_ctx.batch_indices,
+                    positions=fi_ctx.positions,
+                    paged_kv_cache=(k_pool, v_pool),
+                    kv_indices=fi_ctx.kv_indices,
+                    kv_indptr=fi_ctx.kv_indptr,
+                    kv_last_page_len=fi_ctx.kv_last_page_len,
+                    kv_layout=<span class="hljs-string">&quot;NHD&quot;</span>,
+                )
+                out = fi_ctx.wrapper.run(q_v, (k_pool, v_pool))
+            <span class="hljs-keyword">else</span>:
+                <span class="hljs-comment"># flash_attn varlen path</span>
+                <span class="hljs-keyword">from</span> flash_attn <span class="hljs-keyword">import</span> flash_attn_varlen_func
+
+                <span class="hljs-comment"># Scatter freshly computed K/V into pool slots; the kernel</span>
+                <span class="hljs-comment"># reads them back via block_table.</span>
+                k_pool.view(-<span class="hljs-number">1</span>, <span class="hljs-variable language_">self</span>.num_kv_heads, <span class="hljs-variable language_">self</span>.head_dim).index_copy_(
+                    <span class="hljs-number">0</span>, slot_mapping, k_v
+                )
+                v_pool.view(-<span class="hljs-number">1</span>, <span class="hljs-variable language_">self</span>.num_kv_heads, <span class="hljs-variable language_">self</span>.head_dim).index_copy_(
+                    <span class="hljs-number">0</span>, slot_mapping, v_v
+                )
+
+                out = flash_attn_varlen_func(
+                    q_v,
+                    k_pool,
+                    v_pool,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=max_seqlen_k,
+                    causal=<span class="hljs-literal">True</span>,
+                    block_table=block_table,
+                )  <span class="hljs-comment"># (T, num_heads, head_dim)</span>
+            <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>.o_proj(out.reshape(<span class="hljs-number">1</span>, T, -<span class="hljs-number">1</span>)), <span class="hljs-literal">None</span>
+
         <span class="hljs-comment"># Append to KV cache</span>
         <span class="hljs-keyword">if</span> kv_cache <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>:
             k = torch.cat([kv_cache[<span class="hljs-number">0</span>], k], dim=<span class="hljs-number">2</span>)
@@ -506,10 +1524,339 @@ curl http://localhost:8000/v1/chat/completions \
         out = out.transpose(<span class="hljs-number">1</span>, <span class="hljs-number">2</span>).contiguous().view(bsz, seq_len, -<span class="hljs-number">1</span>)
         <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>.o_proj(out), new_kv
 </code></pre>
-<h3 id="37-执行引擎与-batched-decodeminiengineenginepy">3.7 执行引擎与 Batched Decode（<code>miniengine/engine.py</code>）</h3>
-<p><code>Engine</code> 封装了分词（<code>tokenize_messages</code> 会尝试对 Qwen3 传入 <code>enable_thinking=False</code>）、停止符集合构建（<code>eos_token_id</code>、<code>pad_token_id</code>、<code>&lt;|im_end|&gt;</code>、<code>&lt;|endoftext|&gt;</code>、<code>&lt;|end|&gt;</code>）、单请求 <code>prefill</code> / <code>decode_step</code> 以及 Milestone 1 核心方法 <code>batched_decode</code>：</p>
+<h3 id="54-mlptransformerblocktransformermodel-与-causallm">5.4 <code>MLP</code>、<code>TransformerBlock</code>、<code>TransformerModel</code> 与 <code>CausalLM</code></h3>
+<p><code>attention_mask</code> 自顶向下穿过 <code>CausalLM → TransformerModel → TransformerBlock → Attention</code>。在 <code>CausalLM</code> 中，若 <code>tie_word_embeddings=True</code>（如 Qwen3-4B），直接复用 <code>embed_tokens.weight</code> 计算 <code>F.linear(hidden, weight)</code> 节省约 $151{,}936 \times 2560 \times 2\text{ B} \approx 778\text{ MB}$ 显存；可选的 <code>logits_indices</code> 供分页批处理 Prefill 在进 LM Head 前先按各序列末位置 gather 隐状态，避免物化 <code>(1, total_tokens, 151936)</code> 巨型临时张量。</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">class</span> <span class="hljs-title class_">MLP</span>(nn.Module):
+    <span class="hljs-string">&quot;&quot;&quot;SwiGLU feed-forward: down(silu(gate(x)) * up(x)).&quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, config: ModelConfig</span>):
+        <span class="hljs-built_in">super</span>().__init__()
+        <span class="hljs-variable language_">self</span>.gate_proj = nn.Linear(
+            config.hidden_size, config.intermediate_size, bias=<span class="hljs-literal">False</span>
+        )
+        <span class="hljs-variable language_">self</span>.up_proj = nn.Linear(
+            config.hidden_size, config.intermediate_size, bias=<span class="hljs-literal">False</span>
+        )
+        <span class="hljs-variable language_">self</span>.down_proj = nn.Linear(
+            config.intermediate_size, config.hidden_size, bias=<span class="hljs-literal">False</span>
+        )
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward</span>(<span class="hljs-params">self, x: torch.Tensor</span>) -&gt; torch.Tensor:
+        <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>.down_proj(F.silu(<span class="hljs-variable language_">self</span>.gate_proj(x)) * <span class="hljs-variable language_">self</span>.up_proj(x))
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">TransformerBlock</span>(nn.Module):
+    <span class="hljs-string">&quot;&quot;&quot;Pre-norm transformer layer: LN → Attn → residual → LN → MLP → residual.&quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, config: ModelConfig</span>):
+        <span class="hljs-built_in">super</span>().__init__()
+        <span class="hljs-variable language_">self</span>.self_attn = Attention(config)
+        <span class="hljs-variable language_">self</span>.mlp = MLP(config)
+        <span class="hljs-variable language_">self</span>.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        <span class="hljs-variable language_">self</span>.post_attention_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward</span>(<span class="hljs-params">
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: <span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        attention_mask: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        **paged_kwargs,
+    </span>) -&gt; <span class="hljs-built_in">tuple</span>[torch.Tensor, <span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span>]:
+        residual = hidden
+        hidden = <span class="hljs-variable language_">self</span>.input_layernorm(hidden)
+        hidden, new_kv = <span class="hljs-variable language_">self</span>.self_attn(
+            hidden, cos, sin, kv_cache, attention_mask, **paged_kwargs
+        )
+        hidden = residual + hidden
+
+        residual = hidden
+        hidden = <span class="hljs-variable language_">self</span>.post_attention_layernorm(hidden)
+        hidden = <span class="hljs-variable language_">self</span>.mlp(hidden)
+        hidden = residual + hidden
+
+        <span class="hljs-keyword">return</span> hidden, new_kv
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">TransformerModel</span>(nn.Module):
+    <span class="hljs-string">&quot;&quot;&quot;The core transformer: embedding → N layers → final norm.&quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, config: ModelConfig</span>):
+        <span class="hljs-built_in">super</span>().__init__()
+        <span class="hljs-variable language_">self</span>.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        <span class="hljs-variable language_">self</span>.layers = nn.ModuleList(
+            [TransformerBlock(config) <span class="hljs-keyword">for</span> _ <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(config.num_hidden_layers)]
+        )
+        <span class="hljs-variable language_">self</span>.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        <span class="hljs-variable language_">self</span>.rotary_emb = RotaryEmbedding(config.head_dim, theta=config.rope_theta)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward</span>(<span class="hljs-params">
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        kv_caches: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]] | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        attention_mask: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        <span class="hljs-comment"># ── paged-mode kwargs (all optional, additive) ─────────────────</span>
+        kv_pool_caches: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]] | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        <span class="hljs-comment"># flash_attn paged-varlen metadata</span>
+        slot_mapping: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        cu_seqlens_q: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        cu_seqlens_k: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        max_seqlen_q: <span class="hljs-built_in">int</span> | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        max_seqlen_k: <span class="hljs-built_in">int</span> | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        block_table: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        <span class="hljs-comment"># flashinfer paged metadata (single bundled context)</span>
+        fi_ctx: FlashInferContext | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+    </span>) -&gt; <span class="hljs-built_in">tuple</span>[torch.Tensor, <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span>]]:
+        hidden = <span class="hljs-variable language_">self</span>.embed_tokens(input_ids)
+        <span class="hljs-comment"># Paged mode uses ``forward_indexed`` (no ``.item()`` sync); the</span>
+        <span class="hljs-comment"># other modes use the lazy-grow ``forward``.  ``preallocate``</span>
+        <span class="hljs-comment"># must already have been called by the engine for paged mode.</span>
+        <span class="hljs-keyword">if</span> kv_pool_caches <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>:
+            cos, sin = <span class="hljs-variable language_">self</span>.rotary_emb.forward_indexed(position_ids)
+            cos = cos.unsqueeze(<span class="hljs-number">2</span>)  <span class="hljs-comment"># add the head broadcast dim</span>
+            sin = sin.unsqueeze(<span class="hljs-number">2</span>)
+        <span class="hljs-keyword">else</span>:
+            cos, sin = <span class="hljs-variable language_">self</span>.rotary_emb(position_ids)
+
+        new_kv_caches: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span>] = []
+        <span class="hljs-keyword">for</span> i, layer <span class="hljs-keyword">in</span> <span class="hljs-built_in">enumerate</span>(<span class="hljs-variable language_">self</span>.layers):
+            kv = kv_caches[i] <span class="hljs-keyword">if</span> kv_caches <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span> <span class="hljs-keyword">else</span> <span class="hljs-literal">None</span>
+            pool = kv_pool_caches[i] <span class="hljs-keyword">if</span> kv_pool_caches <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span> <span class="hljs-keyword">else</span> <span class="hljs-literal">None</span>
+            hidden, new_kv = layer(
+                hidden,
+                cos,
+                sin,
+                kv,
+                attention_mask,
+                kv_pool=pool,
+                slot_mapping=slot_mapping,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                block_table=block_table,
+                fi_ctx=fi_ctx,
+            )
+            new_kv_caches.append(new_kv)
+
+        hidden = <span class="hljs-variable language_">self</span>.norm(hidden)
+        <span class="hljs-keyword">return</span> hidden, new_kv_caches
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">CausalLM</span>(nn.Module):
+    <span class="hljs-string">&quot;&quot;&quot;
+    Complete causal language model: transformer + LM head.
+
+    The LM head may be tied with the embedding (Qwen3-4B) or separate.
+    &quot;&quot;&quot;</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, config: ModelConfig</span>):
+        <span class="hljs-built_in">super</span>().__init__()
+        <span class="hljs-variable language_">self</span>.config = config
+        <span class="hljs-variable language_">self</span>.model = TransformerModel(config)
+        <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> config.tie_word_embeddings:
+            <span class="hljs-variable language_">self</span>.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=<span class="hljs-literal">False</span>)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">forward</span>(<span class="hljs-params">
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        kv_caches: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]] | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        attention_mask: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        logits_indices: torch.Tensor | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>,
+        **paged_kwargs,
+    </span>) -&gt; <span class="hljs-built_in">tuple</span>[torch.Tensor, <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor] | <span class="hljs-literal">None</span>]]:
+        hidden, new_kv_caches = <span class="hljs-variable language_">self</span>.model(
+            input_ids, position_ids, kv_caches, attention_mask, **paged_kwargs
+        )
+        <span class="hljs-keyword">if</span> logits_indices <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>:
+            <span class="hljs-comment"># hidden: (1, T, hidden) — gather along the seq dim before lm_head.</span>
+            hidden = hidden[<span class="hljs-number">0</span>].index_select(<span class="hljs-number">0</span>, logits_indices).unsqueeze(<span class="hljs-number">0</span>)
+        <span class="hljs-keyword">if</span> <span class="hljs-variable language_">self</span>.config.tie_word_embeddings:
+            logits = F.linear(hidden, <span class="hljs-variable language_">self</span>.model.embed_tokens.weight)
+        <span class="hljs-keyword">else</span>:
+            logits = <span class="hljs-variable language_">self</span>.lm_head(hidden)
+        <span class="hljs-keyword">return</span> logits, new_kv_caches
+</code></pre>
+<h3 id="55-零-cpu-拷贝权重加载loadweights">5.5 零 CPU 拷贝权重加载（<code>load_weights</code>）</h3>
+<p>为适配 GCP 虚拟机有限的主机内存，<code>Engine.__init__</code> 先在 <code>with torch.device(&quot;meta&quot;):</code> 下创建仅占元数据的空骨架，随后由 <code>load_weights()</code> 把 safetensors 分片直接载入 GPU 显存并以 <code>assign=True</code> 原地替换元张量，完全跳过 FP32 CPU 副本。最后必须显式重建非持久化 buffer <code>RotaryEmbedding.inv_freq</code>（因为 Checkpoint 不包含该键，替换后它仍留在 <code>meta</code> 设备上）。</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">def</span> <span class="hljs-title function_">load_weights</span>(<span class="hljs-params">
+    model: CausalLM,
+    model_path: <span class="hljs-built_in">str</span>,
+    dtype: torch.dtype = torch.bfloat16,
+    device: <span class="hljs-built_in">str</span> = <span class="hljs-string">&quot;cuda&quot;</span>,
+</span>) -&gt; <span class="hljs-literal">None</span>:
+    <span class="hljs-string">&quot;&quot;&quot;
+    Load weights from HuggingFace safetensors into the model.
+
+    Handles both single-file and sharded checkpoints.  Weight names in the
+    checkpoint match our module hierarchy exactly (by design), so we can
+    use load_state_dict() directly.
+    &quot;&quot;&quot;</span>
+    <span class="hljs-keyword">from</span> huggingface_hub <span class="hljs-keyword">import</span> snapshot_download
+    <span class="hljs-keyword">from</span> safetensors.torch <span class="hljs-keyword">import</span> load_file
+
+    logger.info(<span class="hljs-string">&quot;Downloading / locating model files for %s …&quot;</span>, model_path)
+    local_path = Path(
+        snapshot_download(
+            model_path,
+            allow_patterns=[<span class="hljs-string">&quot;*.safetensors&quot;</span>, <span class="hljs-string">&quot;*.json&quot;</span>],
+        )
+    )
+
+    <span class="hljs-comment"># Gather all safetensor shard files</span>
+    st_files = <span class="hljs-built_in">sorted</span>(local_path.glob(<span class="hljs-string">&quot;model*.safetensors&quot;</span>))
+    <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> st_files:
+        <span class="hljs-comment"># Fallback: some repos use a single &quot;model.safetensors&quot;</span>
+        st_files = <span class="hljs-built_in">sorted</span>(local_path.glob(<span class="hljs-string">&quot;*.safetensors&quot;</span>))
+    <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> st_files:
+        <span class="hljs-keyword">raise</span> FileNotFoundError(<span class="hljs-string">f&quot;No safetensors files in <span class="hljs-subst">{local_path}</span>&quot;</span>)
+
+    logger.info(<span class="hljs-string">&quot;Loading %d safetensors shard(s) …&quot;</span>, <span class="hljs-built_in">len</span>(st_files))
+
+    <span class="hljs-comment"># Load shards straight to the target device — avoids a full CPU copy.</span>
+    state_dict: <span class="hljs-built_in">dict</span>[<span class="hljs-built_in">str</span>, torch.Tensor] = {}
+    <span class="hljs-keyword">for</span> f <span class="hljs-keyword">in</span> st_files:
+        <span class="hljs-keyword">for</span> key, tensor <span class="hljs-keyword">in</span> load_file(<span class="hljs-built_in">str</span>(f), device=device).items():
+            state_dict[key] = tensor.to(dtype=dtype)
+
+    <span class="hljs-comment"># Drop checkpoint keys the model doesn&#x27;t expect.</span>
+    model_keys = <span class="hljs-built_in">set</span>(model.state_dict().keys())
+    extra = <span class="hljs-built_in">set</span>(state_dict.keys()) - model_keys
+    <span class="hljs-keyword">for</span> key <span class="hljs-keyword">in</span> extra:
+        <span class="hljs-keyword">del</span> state_dict[key]
+    <span class="hljs-keyword">if</span> extra:
+        logger.info(<span class="hljs-string">&quot;Skipped %d unexpected checkpoint keys&quot;</span>, <span class="hljs-built_in">len</span>(extra))
+
+    <span class="hljs-keyword">if</span> <span class="hljs-string">&quot;lm_head.weight&quot;</span> <span class="hljs-keyword">in</span> model_keys <span class="hljs-keyword">and</span> <span class="hljs-string">&quot;lm_head.weight&quot;</span> <span class="hljs-keyword">not</span> <span class="hljs-keyword">in</span> state_dict:
+        logger.info(<span class="hljs-string">&quot;Tying lm_head.weight to embed_tokens.weight&quot;</span>)
+        state_dict[<span class="hljs-string">&quot;lm_head.weight&quot;</span>] = state_dict[<span class="hljs-string">&quot;model.embed_tokens.weight&quot;</span>]
+
+    <span class="hljs-comment"># assign=True: replace meta tensors in-place rather than copy_ into them.</span>
+    missing, unexpected = model.load_state_dict(state_dict, strict=<span class="hljs-literal">False</span>, assign=<span class="hljs-literal">True</span>)
+    <span class="hljs-keyword">del</span> state_dict
+    <span class="hljs-keyword">if</span> missing:
+        logger.warning(<span class="hljs-string">&quot;Missing keys after load: %s&quot;</span>, missing)
+    <span class="hljs-keyword">if</span> unexpected:
+        logger.warning(<span class="hljs-string">&quot;Unexpected keys after load: %s&quot;</span>, unexpected)
+
+    <span class="hljs-comment"># RoPE inv_freq is a non-persistent buffer (not in checkpoint), so it&#x27;s</span>
+    <span class="hljs-comment"># still on the meta device after assign=True — materialize it now.</span>
+    <span class="hljs-keyword">for</span> module <span class="hljs-keyword">in</span> model.modules():
+        <span class="hljs-keyword">if</span> <span class="hljs-built_in">isinstance</span>(module, RotaryEmbedding):
+            module.inv_freq = <span class="hljs-number">1.0</span> / (
+                module.theta
+                ** (
+                    torch.arange(
+                        <span class="hljs-number">0</span>, module.head_dim, <span class="hljs-number">2</span>, device=device, dtype=torch.float32
+                    )
+                    / module.head_dim
+                )
+            )
+    logger.info(
+        <span class="hljs-string">&quot;Weights loaded — %d parameters on %s (%s)&quot;</span>,
+        <span class="hljs-built_in">sum</span>(p.numel() <span class="hljs-keyword">for</span> p <span class="hljs-keyword">in</span> model.parameters()),
+        device,
+        dtype,
+    )
+</code></pre>
+<hr>
+<h2 id="6-全模块源码精解三执行引擎与显存管理演进enginepy-amp-kvmemorypoolpy">6. 全模块源码精解（三）：执行引擎与显存管理演进（<code>engine.py</code> &amp; <code>kv_memory_pool.py</code>）</h2>
+<h3 id="61-engine-初始化停止符构建与分词接口">6.1 <code>Engine</code> 初始化、停止符构建与分词接口</h3>
+<p><code>Engine</code> 充当调度器下层的黑盒执行引擎，统一封装了模型加载、分词（针对 Qwen3 自动尝试传入 <code>enable_thinking=False</code> 关闭默认长思维链输出）、多源停止符集合构建（<code>eos_token_id</code>、<code>pad_token_id</code>、<code>&lt;|im_end|&gt;</code>、<code>&lt;|endoftext|&gt;</code>、<code>&lt;|end|&gt;</code>）、单请求 <code>prefill()</code> / <code>decode_step()</code>、Milestone 1 核心 <code>batched_decode()</code>，以及 Milestone 2 分页路径的 <code>KVMemoryPool</code> 初始化、<code>torch.compile</code> 逐层编译与 <code>CudaGraphRunner</code> 捕获。</p>
+<pre><code class="hljs language-python">    <span class="hljs-keyword">def</span> <span class="hljs-title function_">tokenize_messages</span>(<span class="hljs-params">self, messages: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">dict</span>[<span class="hljs-built_in">str</span>, <span class="hljs-built_in">str</span>]]</span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]:
+        <span class="hljs-string">&quot;&quot;&quot;Apply the model&#x27;s chat template and tokenize into ids.&quot;&quot;&quot;</span>
+        kwargs: <span class="hljs-built_in">dict</span>[<span class="hljs-built_in">str</span>, <span class="hljs-type">Any</span>] = <span class="hljs-built_in">dict</span>(
+            tokenize=<span class="hljs-literal">False</span>,
+            add_generation_prompt=<span class="hljs-literal">True</span>,
+        )
+        <span class="hljs-comment"># Qwen3 models support enable_thinking; silently ignore if unsupported</span>
+        <span class="hljs-keyword">try</span>:
+            text = <span class="hljs-variable language_">self</span>.tokenizer.apply_chat_template(
+                messages, enable_thinking=<span class="hljs-literal">False</span>, **kwargs
+            )
+        <span class="hljs-keyword">except</span> TypeError:
+            text = <span class="hljs-variable language_">self</span>.tokenizer.apply_chat_template(messages, **kwargs)
+        <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>.tokenizer.encode(text, add_special_tokens=<span class="hljs-literal">False</span>)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">decode_token</span>(<span class="hljs-params">self, token_id: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">str</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Decode a single token id back to a string.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-variable language_">self</span>.tokenizer.decode([token_id], skip_special_tokens=<span class="hljs-literal">True</span>)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">is_stop_token</span>(<span class="hljs-params">self, token_id: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">bool</span>:
+        <span class="hljs-keyword">return</span> token_id <span class="hljs-keyword">in</span> <span class="hljs-variable language_">self</span>.stop_token_ids
+</code></pre>
+<h3 id="62-prefilldecodestep-与-milestone-1-核心-batcheddecode">6.2 <code>prefill</code>、<code>decode_step</code> 与 Milestone 1 核心 <code>batched_decode</code></h3>
+<p>以下为 <code>miniengine/engine.py</code> 中基线路径与 Milestone 1 批处理解码路径的完整源码：</p>
 <pre><code class="hljs language-python"><span class="hljs-meta">    @torch.inference_mode()</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">prefill</span>(<span class="hljs-params">self, request: Request</span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;
+        Run the prefill phase for one request.
+
+        Processes the full prompt in a single forward pass, stores the
+        resulting KV cache on the request, and samples the first output
+        token.
+
+        Returns:
+            The first generated token id.
+        &quot;&quot;&quot;</span>
+        input_ids = torch.tensor(
+            [request.input_ids], dtype=torch.long, device=<span class="hljs-variable language_">self</span>.device
+        )
+        seq_len = input_ids.shape[<span class="hljs-number">1</span>]
+        position_ids = torch.arange(seq_len, device=<span class="hljs-variable language_">self</span>.device).unsqueeze(<span class="hljs-number">0</span>)
+
+        logits, kv_caches = <span class="hljs-variable language_">self</span>.model(input_ids, position_ids, kv_caches=<span class="hljs-literal">None</span>)
+        request.kv_cache = kv_caches
+
+        <span class="hljs-comment"># Sample from the last position</span>
+        <span class="hljs-keyword">return</span> sample_token(
+            logits[:, -<span class="hljs-number">1</span>, :], request.sampling_params, request.output_ids
+        )
+
+<span class="hljs-meta">    @torch.inference_mode()</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">decode_step</span>(<span class="hljs-params">self, request: Request</span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;
+        Run one decode step for a request that has already been prefilled.
+
+        Feeds the last generated token through the model together with the
+        cached KV values, updates the cache, and samples the next token.
+
+        Returns:
+            The next generated token id.
+        &quot;&quot;&quot;</span>
+        input_ids = torch.tensor(
+            [[request.output_ids[-<span class="hljs-number">1</span>]]], dtype=torch.long, device=<span class="hljs-variable language_">self</span>.device
+        )
+        <span class="hljs-comment"># Position = current KV cache length (= num tokens already processed)</span>
+        cache_len = request.kv_cache[<span class="hljs-number">0</span>][<span class="hljs-number">0</span>].shape[<span class="hljs-number">2</span>]  <span class="hljs-comment"># layer 0, key tensor, seq dim</span>
+        position_ids = torch.tensor([[cache_len]], device=<span class="hljs-variable language_">self</span>.device)
+
+        logits, kv_caches = <span class="hljs-variable language_">self</span>.model(
+            input_ids, position_ids, kv_caches=request.kv_cache
+        )
+        request.kv_cache = kv_caches
+
+        <span class="hljs-keyword">return</span> sample_token(
+            logits[:, -<span class="hljs-number">1</span>, :], request.sampling_params, request.output_ids
+        )
+
+    <span class="hljs-comment"># ── Batched decode ──────────────────────────────────────────────────</span>
+
+<span class="hljs-meta">    @torch.inference_mode()</span>
     <span class="hljs-keyword">def</span> <span class="hljs-title function_">batched_decode</span>(<span class="hljs-params">self, requests: <span class="hljs-built_in">list</span>[Request]</span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]:
+        <span class="hljs-string">&quot;&quot;&quot;
+        Decode one token for each request in a single forward pass.
+
+        Pads per-request KV caches to the longest in the batch, builds a
+        float attention mask that ignores padding, runs the model once,
+        then extracts each request&#x27;s actual KV (real prefix + new token)
+        and samples its next token.
+        &quot;&quot;&quot;</span>
         <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> requests:
             <span class="hljs-keyword">return</span> []
 
@@ -588,43 +1935,299 @@ curl http://localhost:8000/v1/chat/completions \
             )
         <span class="hljs-keyword">return</span> token_ids
 </code></pre>
-<hr>
-<h2 id="4-基准测试套件规格benchservingpy-amp-benchaccuracypy">4. 基准测试套件规格（<code>bench_serving.py</code> &amp; <code>bench_accuracy.py</code>）</h2>
-<p>两套基准脚本均以异步 HTTP 客户端形式向<strong>已启动的 MiniEngine 服务</strong>发送请求，用于量化吞吐/延迟收益并校验精度零退化。</p>
-<h3 id="41-服务吞吐与延迟基准benchmarkbenchservingpy">4.1 服务吞吐与延迟基准（<code>benchmark/bench_serving.py</code>）</h3>
-<p>从 <a href="https://huggingface.co/datasets/allenai/WildChat-1M">WildChat-1M</a> 流式数据集采样真实用户 Prompt，并按指定分布截断或填充至目标输入长度，发送 <code>stream: true</code>、<code>temperature: 0</code> 请求。支持<strong>闭环并发扫描</strong>（固定异步 worker 池）与<strong>开环泊松到达</strong>（按指数分布间隔 $\text{Exp}(1/r)$ 发压，真实暴露排队延迟与过载行为）。</p>
-<pre><code class="hljs language-bash"><span class="hljs-comment"># 默认配置：1024 输入 / 512 输出，randomness 0.5，扫描并发 1→32</span>
-python -m benchmark.bench_serving
-
-<span class="hljs-comment"># 自定义输入输出长度与长度随机度</span>
-python -m benchmark.bench_serving --input-len 512 --output-len 256 --randomness 0.5
-
-<span class="hljs-comment"># 指定并发档位与每档总请求数</span>
-python -m benchmark.bench_serving --concurrencies 1,4,16 --num-requests 50
-
-<span class="hljs-comment"># 开环泊松到达模式：8 req/s 或速率扫描</span>
-python -m benchmark.bench_serving --request-rate 8 --num-requests 200
-python -m benchmark.bench_serving --request-rates 1,2,4,8 --num-requests 200
-</code></pre>
-<p><strong>关键参数说明：</strong></p>
+<p>下表追踪 <code>batched_decode</code> 每一步的精确张量形状与关键实现细节：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">参数</th>
-<th style="text-align:left">默认值</th>
-<th style="text-align:left">说明</th>
+<th style="text-align:left">执行步骤</th>
+<th style="text-align:left">张量名称</th>
+<th style="text-align:left">张量形状</th>
+<th style="text-align:left">关键实现约束</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">1. 末 Token 堆叠</td>
+<td style="text-align:left"><code>input_ids</code></td>
+<td style="text-align:left"><code>(B, 1)</code></td>
+<td style="text-align:left">取每条请求 <code>req.output_ids[-1]</code>（Prefill 已写入第 1 个 Token）</td>
+</tr>
+<tr>
+<td style="text-align:left">2. 位置编码索引</td>
+<td style="text-align:left"><code>position_ids</code></td>
+<td style="text-align:left"><code>(B, 1)</code></td>
+<td style="text-align:left">取各请求自身历史长度 <code>cl</code>（绝非 <code>max_cache_len</code>）</td>
+</tr>
+<tr>
+<td style="text-align:left">3. 逐层右填充</td>
+<td style="text-align:left"><code>padded_kv_caches[l]</code></td>
+<td style="text-align:left"><code>(B, H_kv, L_max, d_h)</code></td>
+<td style="text-align:left"><code>F.pad(k, (0, 0, 0, pad_len))</code> 按最后一维倒序两两成对：<code>head_dim</code> 补 <code>(0, 0)</code>，<code>seq_len</code> 补 <code>(0, pad_len)</code></td>
+</tr>
+<tr>
+<td style="text-align:left">4. 注意力掩码</td>
+<td style="text-align:left"><code>attention_mask</code></td>
+<td style="text-align:left"><code>(B, 1, 1, L_max + 1)</code></td>
+<td style="text-align:left">dtype 须与模型 <code>self.dtype</code> 一致；仅区间 <code>[cl, L_max)</code> 置 <code>-inf</code>，末位 <code>L_max</code> 保持 <code>0</code></td>
+</tr>
+<tr>
+<td style="text-align:left">5. 模型前向输出</td>
+<td style="text-align:left"><code>logits</code> / <code>new_kv_caches[l]</code></td>
+<td style="text-align:left"><code>(B, 1, V)</code> / <code>(B, H_kv, L_max + 1, d_h)</code></td>
+<td style="text-align:left">内部拼接新 K/V 后长度为 <code>L_max + 1</code></td>
+</tr>
+<tr>
+<td style="text-align:left">6. 剥离空洞写回</td>
+<td style="text-align:left"><code>req.kv_cache[l]</code></td>
+<td style="text-align:left"><code>(1, H_kv, cl + 1, d_h)</code></td>
+<td style="text-align:left">拼接 <code>[:, :, :cl, :]</code> 与 <code>[:, :, -1:, :]</code>，禁止残留中间零填充</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="63-m1-动态显存局限与分页池预演minienginekvmemorypoolpy">6.3 M1 动态显存局限与分页池预演（<code>miniengine/kv_memory_pool.py</code>）</h3>
+<p>尽管 Milestone 1 通过连续批处理将 <code>conc=16</code> 吞吐提升了 5–7×，但其基于按需分配与右填充的实现仍存在四重结构性瓶颈：</p>
+<ol>
+<li><strong>三倍瞬时 KV 显存峰值与冗余搬运</strong>：每步 Decode 都要经历「旧逐请求张量 → <code>F.pad</code> + <code>torch.cat</code> 堆叠批张量 → 模型内 <code>torch.cat</code> 追加新 Token → 切片 <code>torch.cat</code> 还原逐请求张量」三次全量拷贝，导致每步产生高达 $3\times$ 的瞬时 KV 显存占用与大量无谓 HBM 读写；</li>
+<li><strong>CUDA Caching Allocator 外部碎片</strong>：不同长度请求的变长张量每步都在重新申请与释放，高并发长序列下极易因显存碎片触发 OOM 或 allocator 垃圾回收停顿；</li>
+<li><strong>显式掩码迫使 SDPA 降级且计算填充区</strong>：传入自定义浮点 <code>attn_mask</code> 会阻止 PyTorch SDPA 走最快的 FlashAttention 路径，同时填充空洞的零值依然参与显存读取与点积计算；</li>
+<li><strong>高层数双层 Python 循环发射开销</strong>：$N_{\text{layers}} \times B$ 次独立的 <code>F.pad</code>/<code>torch.cat</code> 在 $N_{\text{layers}} = 36, B = 16$ 时每步产生上千次微小 CUDA Kernel 启动，拉高 CPU 调度占比。</li>
+</ol>
+<p>为此，<code>miniengine/kv_memory_pool.py</code> 实现了预分配的分页 KV 显存池 <code>KVMemoryPool</code>，并在 <code>engine.py</code> 中配合 <code>_PagedState</code>、<code>paged_batched_prefill</code>、<code>paged_batched_decode</code> 与 <code>CudaGraphRunner</code> 构成完整的 Milestone 2 架构。其核心设计有三点：</p>
+<ul>
+<li><strong>页主序张量布局</strong> <code>(num_pages, page_size, num_kv_heads, head_dim)</code>：直接匹配 <code>flash_attn_varlen_func</code> 与 <code>flashinfer</code>（<code>kv_layout=&quot;NHD&quot;</code>）内核边界，无需任何转置；同时 <code>view(-1, num_kv_heads, head_dim)</code> 将前两维展平为全局槽位空间，可通过 <code>slot_mapping = page_idx * page_size + offset</code> 直接原地写入；</li>
+<li><strong>保留零号草稿页</strong>（<code>SCRATCH_PAGE = 0</code>）：永不分配给真实请求，专门吸收 CUDA Graph 欠满批次填充槽位的丢弃 K/V 写入，避免写越界或覆盖有效请求的 KV；</li>
+<li><strong>预算推导容量</strong>（<code>from_budget</code>）：根据 <code>--mem-fraction-static</code> 或 <code>--kv-pool-gb</code> 折算出的字节预算，按单页字节数 $2 \cdot N_{\text{layers}} \cdot H_{\text{kv}} \cdot \text{page\_size} \cdot d_h \cdot b_{\text{kv}}$ 整除得出池容量，且强制不低于 16 页。</li>
+</ul>
+<p><code>miniengine/kv_memory_pool.py</code> 完整源码如下（分页模式调度、FlashInfer/FlashAttention 双后端对接与 CUDA Graph 捕获详见 <a href="../milestone2-paged-kv/">Milestone 2：分页 KV Cache 与 CUDA Graph</a>）：</p>
+<pre><code class="hljs language-python"><span class="hljs-string">&quot;&quot;&quot;Pre-allocated paged KV cache memory pool — Milestone 2, Part A.
+
+The pool owns a fixed amount of GPU memory, divided into equal-size
+**pages**.  Each page holds the KV state for `page_size` tokens for one
+layer.  Requests acquire pages as their KV grows and return them when
+they finish; the cache itself never reallocates.
+
+Storage layout
+--------------
+Per layer we keep two tensors
+
+    K, V  :  (num_pages, page_size, num_kv_heads, head_dim)
+
+i.e. page-major.  This shape was chosen because:
+
+* `flash_attn_varlen_func` (and `flash_attn_with_kvcache`) accepts a
+  *block table* whose entries are page indices into a tensor with this
+  exact layout (`(num_pages, page_size, num_kv_heads, head_dim)`),
+  so no reshape/transpose at the kernel boundary.
+* `view(-1, num_kv_heads, head_dim)` flattens the first two dims into a
+  global slot space, so a per-token `slot_mapping` (`page_idx * page_size
+  + offset`) writes directly into the right cell with `index_copy_`.
+
+Page 0 is reserved as a graph-padding scratch sink.  Under-full
+CUDA-graph batches address this page at distinct offsets so their
+throwaway K/V writes never clobber a real request&#x27;s KV.
+&quot;&quot;&quot;</span>
+
+<span class="hljs-keyword">from</span> __future__ <span class="hljs-keyword">import</span> annotations
+
+<span class="hljs-keyword">import</span> logging
+<span class="hljs-keyword">import</span> math
+
+<span class="hljs-keyword">import</span> torch
+
+logger = logging.getLogger(__name__)
+
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">KVMemoryPool</span>:
+    <span class="hljs-string">&quot;&quot;&quot;Pre-allocated paged KV cache pool.
+
+    Args:
+        num_pages:    Total pages in the pool (capacity).  Page 0 is
+                      reserved as a CUDA-graph scratch sink, so the
+                      number of pages actually handed out is
+                      ``num_pages - 1``.
+        page_size:    Tokens per page.  Tunable knob — exposed as
+                      ``--page-size`` on the CLI.
+        num_layers:   Number of transformer layers.
+        num_kv_heads: KV heads per layer (GQA).
+        head_dim:     Per-head dimension.
+        dtype:        KV dtype (typically bfloat16).
+        device:       e.g. ``&quot;cuda&quot;``.
+    &quot;&quot;&quot;</span>
+
+    SCRATCH_PAGE = <span class="hljs-number">0</span>  <span class="hljs-comment"># never handed out — graph padding writes here</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">
+        self,
+        num_pages: <span class="hljs-built_in">int</span>,
+        page_size: <span class="hljs-built_in">int</span>,
+        num_layers: <span class="hljs-built_in">int</span>,
+        num_kv_heads: <span class="hljs-built_in">int</span>,
+        head_dim: <span class="hljs-built_in">int</span>,
+        dtype: torch.dtype,
+        device: <span class="hljs-built_in">str</span>,
+    </span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-keyword">if</span> num_pages &lt; <span class="hljs-number">2</span>:
+            <span class="hljs-keyword">raise</span> ValueError(
+                <span class="hljs-string">f&quot;KV pool needs at least 2 pages (1 scratch + 1 usable), got <span class="hljs-subst">{num_pages}</span>&quot;</span>
+            )
+
+        <span class="hljs-variable language_">self</span>.num_pages = num_pages
+        <span class="hljs-variable language_">self</span>.page_size = page_size
+        <span class="hljs-variable language_">self</span>.num_layers = num_layers
+        <span class="hljs-variable language_">self</span>.num_kv_heads = num_kv_heads
+        <span class="hljs-variable language_">self</span>.head_dim = head_dim
+        <span class="hljs-variable language_">self</span>.dtype = dtype
+        <span class="hljs-variable language_">self</span>.device = device
+
+        shape = (num_pages, page_size, num_kv_heads, head_dim)
+        <span class="hljs-variable language_">self</span>.k_caches = [
+            torch.zeros(shape, dtype=dtype, device=device) <span class="hljs-keyword">for</span> _ <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers)
+        ]
+        <span class="hljs-variable language_">self</span>.v_caches = [
+            torch.zeros(shape, dtype=dtype, device=device) <span class="hljs-keyword">for</span> _ <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers)
+        ]
+
+        <span class="hljs-comment"># Free list: every page except the reserved scratch page.</span>
+        <span class="hljs-variable language_">self</span>._free: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = <span class="hljs-built_in">list</span>(<span class="hljs-built_in">range</span>(<span class="hljs-number">1</span>, num_pages))
+
+        elem = torch.tensor([], dtype=dtype).element_size()
+        bytes_total = (
+            <span class="hljs-number">2</span> * num_layers * num_pages * page_size * num_kv_heads * head_dim * elem
+        )
+        logger.info(
+            <span class="hljs-string">&quot;KVMemoryPool: %d pages × %d tokens (%.2f GB total, %d usable pages)&quot;</span>,
+            num_pages,
+            page_size,
+            bytes_total / <span class="hljs-number">1e9</span>,
+            <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>._free),
+        )
+
+    <span class="hljs-comment"># ── Allocation API ─────────────────────────────────────────────────</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">allocate</span>(<span class="hljs-params">self, num_pages: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]:
+        <span class="hljs-string">&quot;&quot;&quot;Reserve ``num_pages`` pages and return their indices.
+
+        Raises ``RuntimeError`` if the pool cannot satisfy the request.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> num_pages &lt; <span class="hljs-number">0</span>:
+            <span class="hljs-keyword">raise</span> ValueError(<span class="hljs-string">f&quot;num_pages must be non-negative, got <span class="hljs-subst">{num_pages}</span>&quot;</span>)
+        <span class="hljs-keyword">if</span> num_pages == <span class="hljs-number">0</span>:
+            <span class="hljs-keyword">return</span> []
+        <span class="hljs-keyword">if</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>._free) &lt; num_pages:
+            <span class="hljs-keyword">raise</span> RuntimeError(
+                <span class="hljs-string">f&quot;KV pool exhausted: requested <span class="hljs-subst">{num_pages}</span>, &quot;</span>
+                <span class="hljs-string">f&quot;have <span class="hljs-subst">{<span class="hljs-built_in">len</span>(self._free)}</span> free pages&quot;</span>
+            )
+        out = <span class="hljs-variable language_">self</span>._free[:num_pages]
+        <span class="hljs-variable language_">self</span>._free = <span class="hljs-variable language_">self</span>._free[num_pages:]
+        <span class="hljs-keyword">return</span> out
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">free</span>(<span class="hljs-params">self, page_indices: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Return the listed pages to the free pool.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> page_indices:
+            <span class="hljs-keyword">return</span>
+        <span class="hljs-variable language_">self</span>._free.extend(page_indices)
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">pages_needed</span>(<span class="hljs-params">self, seq_len: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;How many pages are required to store ``seq_len`` tokens.&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">if</span> seq_len &lt;= <span class="hljs-number">0</span>:
+            <span class="hljs-keyword">return</span> <span class="hljs-number">0</span>
+        <span class="hljs-keyword">return</span> math.ceil(seq_len / <span class="hljs-variable language_">self</span>.page_size)
+
+    <span class="hljs-comment"># ── Introspection ──────────────────────────────────────────────────</span>
+
+<span class="hljs-meta">    @property</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">num_free</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Pages currently available for allocation (excludes scratch).&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>._free)
+
+<span class="hljs-meta">    @property</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">kv_caches</span>(<span class="hljs-params">self</span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">tuple</span>[torch.Tensor, torch.Tensor]]:
+        <span class="hljs-string">&quot;&quot;&quot;Per-layer ``(K, V)`` cache tensors.
+
+        The attention path holds references to these and indexes into
+        them via per-request page tables.  The shape is stable for the
+        whole lifetime of the pool: no reallocation, no resizing, no
+        swapping the tensors out after construction.
+        &quot;&quot;&quot;</span>
+        <span class="hljs-keyword">return</span> <span class="hljs-built_in">list</span>(<span class="hljs-built_in">zip</span>(<span class="hljs-variable language_">self</span>.k_caches, <span class="hljs-variable language_">self</span>.v_caches))
+
+    <span class="hljs-comment"># ── Construction helpers ───────────────────────────────────────────</span>
+
+<span class="hljs-meta">    @classmethod</span>
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">from_budget</span>(<span class="hljs-params">
+        cls,
+        num_layers: <span class="hljs-built_in">int</span>,
+        num_kv_heads: <span class="hljs-built_in">int</span>,
+        head_dim: <span class="hljs-built_in">int</span>,
+        page_size: <span class="hljs-built_in">int</span>,
+        dtype: torch.dtype,
+        device: <span class="hljs-built_in">str</span>,
+        bytes_budget: <span class="hljs-built_in">int</span>,
+    </span>) -&gt; <span class="hljs-string">&quot;KVMemoryPool&quot;</span>:
+        <span class="hljs-string">&quot;&quot;&quot;Convenience: derive ``num_pages`` from a memory budget.
+
+        Picks the largest ``num_pages`` whose total K+V allocation fits
+        in ``bytes_budget``.  A floor of 16 pages is enforced so the
+        pool is always usable; if the budget is below that the caller
+        should bump it (or surface an OOM later).
+        &quot;&quot;&quot;</span>
+        elem = torch.tensor([], dtype=dtype).element_size()
+        bytes_per_page = (
+            <span class="hljs-number">2</span> * num_layers * num_kv_heads * page_size * head_dim * elem
+        )
+        num_pages = <span class="hljs-built_in">max</span>(<span class="hljs-number">16</span>, bytes_budget // bytes_per_page)
+        <span class="hljs-keyword">return</span> cls(
+            num_pages=<span class="hljs-built_in">int</span>(num_pages),
+            page_size=page_size,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            device=device,
+        )
+</code></pre>
+<hr>
+<h2 id="7-基准评测套件与工程排错清单benchmark">7. 基准评测套件与工程排错清单（<code>benchmark/</code>）</h2>
+<p>仓库配套提供两套异步 HTTP 基准测试脚本，均面向<strong>已经启动运行的 MiniEngine 服务</strong>发压：一套用于量化服务吞吐与延迟（<code>bench_serving.py</code>），一套用于精度零退化回归（<code>bench_accuracy.py</code>）。</p>
+<h3 id="71-服务吞吐与延迟基准benchmarkbenchservingpy">7.1 服务吞吐与延迟基准（<code>benchmark/bench_serving.py</code>）</h3>
+<p><code>bench_serving.py</code> 从 <a href="https://huggingface.co/datasets/allenai/WildChat-1M">WildChat-1M</a> 流式数据集中抽取真实用户 Prompt（过滤掉字符数不在 $(20, 50000)$ 之间的样本），经分词后按目标长度截断或重复追加 <code>&quot; The quick brown fox jumps over the lazy dog.&quot;</code> 填充对齐，并以 <code>stream: true</code>、<code>temperature: 0</code> 发送请求。脚本支持两种发压模型：</p>
+<ul>
+<li><strong>闭环并发扫描</strong>（Closed-Loop，默认 <code>--concurrencies</code>）：固定大小异步 worker 池消费请求队列，适合测绘系统饱和吞吐随并发度的扩展曲线；</li>
+<li><strong>开环泊松到达</strong>（Open-Loop，<code>--request-rate</code> / <code>--request-rates</code>）：相邻请求间隔服从指数分布 $\Delta t \sim \text{Exp}(1 / r)$（平均到达率 $r\text{ req/s}$），在途并发不受客户端封顶，真实暴露排队延迟与系统过载拐点。</li>
+</ul>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># Default: 1024 in / 512 out, randomness 0.5, sweep concurrency 1→32</span>
+python -m benchmark.bench_serving
+
+<span class="hljs-comment"># Custom lengths and randomness</span>
+python -m benchmark.bench_serving --input-len 512 --output-len 256 --randomness 0.5
+
+<span class="hljs-comment"># Specific concurrency levels</span>
+python -m benchmark.bench_serving --concurrencies 1,4,16 --num-requests 50
+
+<span class="hljs-comment"># Open-loop: 8 req/s Poisson arrivals, single rate or sweep</span>
+python -m benchmark.bench_serving --request-rate 8 --num-requests 200
+python -m benchmark.bench_serving --request-rates 1,2,4,8 --num-requests 200
+</code></pre>
+<p><strong>关键参数说明</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数（Flag）</th>
+<th style="text-align:left">默认值（Default）</th>
+<th style="text-align:left">说明（Description）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:left"><code>--base-url</code></td>
 <td style="text-align:left"><code>http://localhost:8000</code></td>
-<td style="text-align:left">服务端地址</td>
+<td style="text-align:left">目标 MiniEngine 服务地址</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--model</code></td>
-<td style="text-align:left">自动从 <code>/v1/models</code> 检测</td>
-<td style="text-align:left">用于加载分词器构造精确长度请求</td>
+<td style="text-align:left">自动调用 <code>/v1/models</code> 探测</td>
+<td style="text-align:left">用于加载对应分词器构造精确 Token 长度</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--input-len</code></td>
@@ -639,12 +2242,12 @@ python -m benchmark.bench_serving --request-rates 1,2,4,8 --num-requests 200
 <tr>
 <td style="text-align:left"><code>--randomness</code></td>
 <td style="text-align:left"><code>0.5</code></td>
-<td style="text-align:left">长度随机度：<code>1.0</code> = 全固定为目标长度；<code>0.0</code> = 在 <code>[1, target]</code> 均匀采样；<code>0.5</code> = 在 <code>[target/2, target]</code> 均匀采样</td>
+<td style="text-align:left">长度随机度：<code>1.0</code> = 全部使用精确目标长度；<code>0.0</code> = 在 <code>[1, target]</code> 均匀采样；<code>0.5</code> = 在 <code>[target/2, target]</code> 均匀采样</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--concurrencies</code></td>
 <td style="text-align:left"><code>1,2,4,8,16,32</code></td>
-<td style="text-align:left">闭环并发扫描档位（设置 <code>--request-rate(s)</code> 时忽略）</td>
+<td style="text-align:left">闭环并发扫描档位（指定 <code>--request-rate(s)</code> 时忽略）</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--num-requests</code></td>
@@ -654,130 +2257,80 @@ python -m benchmark.bench_serving --request-rates 1,2,4,8 --num-requests 200
 <tr>
 <td style="text-align:left"><code>--request-rate</code> / <code>--request-rates</code></td>
 <td style="text-align:left"><code>None</code></td>
-<td style="text-align:left">开环泊松到达速率（req/s），两者互斥</td>
+<td style="text-align:left">开环泊松到达速率（req/s），二者互斥</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--seed</code></td>
 <td style="text-align:left"><code>42</code></td>
-<td style="text-align:left">随机种子</td>
+<td style="text-align:left">随机数种子（固定 Prompt 与长度采样序列便于横向对比）</td>
 </tr>
 </tbody>
 </table></div>
-<p><strong>每档输出指标：</strong> <code>TTFT_p50</code> / <code>TTFT_p99</code>（首 token 延迟，ms）、<code>Compl_p50</code> / <code>Compl_p99</code>（端到端完成延迟，ms）、<code>TPOT_p50</code> / <code>TPOT_p99</code>（每输出 token 耗时，按 <code>(end - first_token) / (out_tokens - 1)</code> 计算，ms）、<code>GenTok/s</code>（生成吞吐 <code>total_out / total_time</code>）以及成功请求数 <code>OK</code>。</p>
-<h3 id="42-精度回归门禁benchmarkbenchaccuracypy">4.2 精度回归门禁（<code>benchmark/bench_accuracy.py</code>）</h3>
-<p>以 <code>temperature=0</code> 非流式请求评测 <strong>MMLU</strong>（多选题，默认 200 题、<code>max_tokens=32</code>）或 <strong>GSM8K</strong>（数学应用题，默认 100 题、<code>max_tokens=512</code>），验证批处理改造没有破坏数值与位置编码正确性：</p>
-<pre><code class="hljs language-bash"><span class="hljs-comment"># MMLU — 200 题，输出极短，评测快</span>
+<p><strong>核心汇总指标定义</strong>：</p>
+<p>\[\text{TTFT}_i = t_{\text{first}, i} - t_{\text{start}, i}, \qquad \text{Completion}_i = t_{\text{end}, i} - t_{\text{start}, i}\]</p>
+<p>\[\text{TPOT}_i = \frac{t_{\text{end}, i} - t_{\text{first}, i}}{N_{\text{out}, i} - 1} \quad (N_{\text{out}, i} > 1), \qquad \text{GenTok/s} = \frac{\sum_{i} N_{\text{out}, i}}{\max_i t_{\text{end}, i} - \min_i t_{\text{start}, i}}\]</p>
+<p>脚本按每档输出 <code>TTFT_p50</code> / <code>TTFT_p99</code>（ms）、<code>Compl_p50</code> / <code>Compl_p99</code>（ms）、<code>TPOT_p50</code> / <code>TPOT_p99</code>（ms）、<code>GenTok/s</code> 以及成功请求数 <code>OK</code>。</p>
+<h3 id="72-精度回归门禁benchmarkbenchaccuracypy">7.2 精度回归门禁（<code>benchmark/bench_accuracy.py</code>）</h3>
+<p>任何批处理与注意力掩码改动都必须通过精度回归测试，确认没有引入位置编码错位或跨请求缓存串扰。<code>bench_accuracy.py</code> 以 <code>temperature=0</code>、<code>stream=False</code>、默认并发 <code>8</code> 评测 <strong>MMLU</strong>（多选题，默认 <code>max_tokens=32</code>，正则提取独立选项字母 <code>A</code>–<code>D</code>）或 <strong>GSM8K</strong>（数学应用题，默认 <code>max_tokens=512</code>，优先解析 <code>#### &lt;number&gt;</code>）：</p>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># MMLU — 200 questions, fast (short outputs)</span>
 python -m benchmark.bench_accuracy --dataset mmlu --num-samples 200
 
-<span class="hljs-comment"># GSM8K — 100 道数学应用题</span>
+<span class="hljs-comment"># GSM8K — 100 math word problems</span>
 python -m benchmark.bench_accuracy --dataset gsm8k --num-samples 100
 
-<span class="hljs-comment"># 按学科过滤 MMLU</span>
+<span class="hljs-comment"># Filter MMLU by subject</span>
 python -m benchmark.bench_accuracy --dataset mmlu --subjects abstract_algebra,anatomy
 </code></pre>
-<p>关键参数：<code>--dataset</code>（<code>mmlu</code> / <code>gsm8k</code>）、<code>--num-samples</code>、<code>--max-tokens</code>、<code>--concurrency</code>（默认 <code>8</code>）、<code>--base-url</code>、<code>--subjects</code>。</p>
+<p>关键参数：<code>--dataset</code>（<code>mmlu</code> / <code>gsm8k</code>）、<code>--num-samples</code>（默认 <code>200</code>）、<code>--max-tokens</code>（默认 MMLU <code>32</code> / GSM8K <code>512</code>）、<code>--concurrency</code>（默认 <code>8</code>）、<code>--base-url</code>、<code>--subjects</code>。</p>
+<h3 id="73-milestone-1-常见工程缺陷排错清单">7.3 Milestone 1 常见工程缺陷排错清单</h3>
+<p>实现 Part A 与 Part B 时，以下 6 类错误最为隐蔽，建议在跑通冒烟测试后逐项核查：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">常见故障现象</th>
+<th style="text-align:left">根因定位</th>
+<th style="text-align:left">正确写法与校验手段</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">批处理输出全 <code>NaN</code> 或乱码</td>
+<td style="text-align:left">掩码切片写成 <code>cl:</code> 而非 <code>cl:max_cache_len</code>，把索引 <code>max_cache_len</code> 处的新 Token 也遮成了 <code>-inf</code>（当 <code>cl == 0</code> 时整行全 <code>-inf</code>）</td>
+<td style="text-align:left">严格限定 <code>attention_mask[i, 0, 0, cl:max_cache_len] = float(&quot;-inf&quot;)</code>，确认末位 <code>max_cache_len</code> 恒为 <code>0</code></td>
+</tr>
+<tr>
+<td style="text-align:left">单请求正常、长短混批时短请求语义崩坏</td>
+<td style="text-align:left"><code>position_ids</code> 错填成统一值 <code>max_cache_len</code> 而非各请求真实长度 <code>cl</code></td>
+<td style="text-align:left"><code>position_ids = torch.tensor([[cl] for cl in cache_lens], ...)</code>；用不同 Prompt 长度并发对比单请求贪婪输出是否逐 Token 完全一致</td>
+</tr>
+<tr>
+<td style="text-align:left">生成前几个 Token 正常、越往后越胡言乱语</td>
+<td style="text-align:left">前向后直接保存了带中间零填充的 <code>new_kv_caches</code>，导致下一步 <code>cache_len</code> 虚增且零向量混入历史</td>
+<td style="text-align:left">必须执行 <code>torch.cat([k_full[:, :, :cl, :], k_full[:, :, -1:, :]], dim=2)</code>，断言写回后长度为 <code>cl + 1</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>F.pad</code> 报错维度不匹配或显存暴涨</td>
+<td style="text-align:left">误将 <code>F.pad</code> 参数按正序维度填写，把 <code>pad_len</code> 填到了 <code>head_dim</code> 上</td>
+<td style="text-align:left">PyTorch <code>F.pad</code> 从最后一维倒序配对：对 <code>(1, kv_heads, seq_len, head_dim)</code> 传 <code>(0, 0, 0, pad_len)</code></td>
+</tr>
+<tr>
+<td style="text-align:left">SDPA 抛出 dtype 不匹配异常或性能骤降</td>
+<td style="text-align:left"><code>attention_mask</code> 未指定 <code>dtype=self.dtype</code> 而默认创建为 FP32</td>
+<td style="text-align:left">与模型保持一致精度 <code>dtype=self.dtype</code>（BF16 / FP16）</td>
+</tr>
+<tr>
+<td style="text-align:left">长时间压测显存持续爬升直至 OOM</td>
+<td style="text-align:left">请求结束时未将 <code>req.kv_cache = None</code>，已完成的 <code>Request</code> 若被引用链持有则 KV 张量无法回收</td>
+<td style="text-align:left">在 <code>_finish_request()</code> 中第一时间清空 <code>req.kv_cache = None</code></td>
+</tr>
+</tbody>
+</table></div>
 <hr>
-<h2 id="5-milestone-1-任务说明书milestonesmilestone1md">5. Milestone 1 任务说明书（<code>milestones/milestone1.md</code>）</h2>
-<h3 id="51-目标objective">5.1 目标（Objective）</h3>
-<p>将朴素调度器从<strong>一次只处理单个请求</strong>改造为<strong>在单次 GPU 前向传播中批处理多个请求</strong>，随后进一步升级为<strong>迭代级（连续）批处理（Iteration-Level / Continuous Batching）</strong>，使新到达的请求无需等待整批请求全部排空即可加入当前运行批次。</p>
-<p>在 Milestone 1 中，所有显存分配仍然按需动态进行（on-the-fly）——暂不引入内存池或分页机制。KV Cache 仍是由 PyTorch 默认 CUDA 分配器管理的逐请求连续张量。</p>
-<h3 id="52-背景background">5.2 背景（Background）</h3>
-<p>基线调度器（Baseline）采用最朴素的策略：挑选一个请求，完成其 Prefill，再将其 Decode 至结束，然后才处理下一个请求。在这种模式下，GPU 大部分时间处于空闲状态，因为每次前向传播本质上只是单序列的<strong>矩阵-向量乘法（Matrix-Vector Product）</strong>。</p>
-<p>现代 GPU 是为大规模<strong>矩阵-矩阵乘法（Matrix-Matrix Multiplication）</strong>设计的。将多个请求合并到单次前向传播中，会把细长的矩阵-向量算子转化为厚实的矩阵-矩阵算子，从而大幅提升硬件利用率。</p>
-<h3 id="53-part-a带填充的批处理前向传播batched-forward-pass">5.3 Part A：带填充的批处理前向传播（Batched Forward Pass）</h3>
-<h4>需要修改的内容</h4>
-<ol>
-<li><strong>Scheduler（<code>miniengine/scheduler.py</code>）</strong>：不再把单个请求一直跑到结束，而是从等待队列 <code>waiting</code> 中准入最多 <code>max_running</code> 条请求，对每条请求分别执行 Prefill（仍逐条进行），随后在单次批处理前向传播中<strong>同时对所有正在运行的请求执行 Decode</strong>。</li>
-<li><strong>Engine（<code>miniengine/engine.py</code>）</strong>：新增 <code>batched_decode(requests)</code> 方法，完成以下步骤：
+<h2 id="本章衔接导读">本章衔接导读</h2>
 <ul>
-<li>堆叠每条请求上一步生成的最后一个 token → 形状 <code>(batch, 1)</code></li>
-<li>将各请求的 KV Cache 填充对齐到当前批内的最大缓存长度 <code>max_cache_len</code></li>
-<li>构造注意力掩码（Attention Mask）以屏蔽填充位置</li>
-<li>执行一次批处理模型前向传播</li>
-<li>提取每条请求真实的 KV Cache（真实历史部分 + 新生成的 token）并完成采样</li>
+<li><strong>向上追溯理论</strong>：<a href="../lec05-batching/">Lecture 05：批处理与迭代级调度</a> 完整推导了 Clipper 的 AIMD 自适应批处理与 Orca 的选择性批处理（Selective Batching）架构；<a href="../lec03-serving-engines/">Lecture 03：现代推理服务引擎</a> 剖析了 PagedAttention 与 RadixAttention 的系统动机。</li>
+<li><strong>向下进入演进</strong>：完成 Milestone 1 后，即可在 <a href="../milestone2-paged-kv/">Milestone 2：分页 KV Cache 与 CUDA Graph</a> 中用 <code>KVMemoryPool</code>、FlashInfer/FlashAttention Varlen 与 CUDA Graph 彻底消除本节遗留的右填充拷贝、显存碎片与 CPU 发射瓶颈。</li>
 </ul>
-</li>
-<li><strong>Model（<code>miniengine/model.py</code>）</strong>：将可选参数 <code>attention_mask</code> 沿着 <code>Attention → TransformerBlock → TransformerModel → CausalLM</code> 链路透传。当提供 <code>attention_mask</code> 时，将其传给 <code>F.scaled_dot_product_attention(attn_mask=...)</code>；当为 <code>None</code> 时，回退到原有的 <code>is_causal</code> 逻辑。</li>
-</ol>
-<h4>核心技术细节</h4>
-<ul>
-<li><strong>填充与掩码构造（Padding）</strong>：假设一个批次内各请求的缓存长度为 <code>[100, 200, 150]</code>，需在序列维（dim=2）上将所有 KV Cache 填充到 <code>200</code>。模型内部拼接新 token 的 K/V 后，总 KV 长度为 <code>201</code>。注意力掩码形状为 <code>(batch, 1, 1, 201)</code>——需要掩盖每条请求<strong>真实缓存末尾到索引 <code>200</code> 之间</strong>的填充区间。</li>
-<li><strong>RoPE 位置编码正确性（RoPE correctness）</strong>：每条请求的 <code>position_ids</code> 必须是它<strong>自身的真实缓存长度</strong>（而非填充后的统一长度 <code>max_cache_len</code>）。旧缓存中的 K 向量在当初计算时就已经编码了正确的 RoPE；填充位置会被注意力掩码屏蔽，因此其 RoPE 值无关紧要。</li>
-<li><strong>前向后的 KV 提取（KV extraction after forward）</strong>：模型前向返回的 KV 张量形状为 <code>(batch, kv_heads, max_cache_len + 1, head_dim)</code>，中间夹着无效的填充片段。对于真实历史长度为 <code>L</code> 的第 <code>i</code> 条请求，必须截取 <code>[:, :, :L, :]</code>（旧历史）和 <code>[:, :, -1:, :]</code>（新 token）并拼接在一起，切勿把中间的零填充保留到下一步。</li>
-<li><strong>Prefill 保持非批处理（Prefill stays unbatched）</strong>：不同请求的 Prompt 长度差异很大，做批处理 Prefill 需要处理变长填充与复杂的因果掩码。解码阶段才是吞吐增益的主要来源——Prefill 只是每条请求一次性的开销。</li>
-</ul>
-<h4>预期性能提升</h4>
-<p>在并发度 <code>concurrency = 16</code> 时，批处理 Decode 应比基线实现快 <strong>5–7×</strong>，因为各线性层（QKV 投影、MLP）现在处理的是 <code>(16, ...)</code> 的批量张量，而不是 16 次独立的 <code>(1, ...)</code> 调用。</p>
-<h3 id="54-part-b连续批处理-迭代级批处理continuous-batching">5.4 Part B：连续批处理 / 迭代级批处理（Continuous Batching）</h3>
-<h4>需要修改的内容</h4>
-<p>重写调度器的 <code>step()</code>（对应代码中的 <code>_step_batched()</code>），使其按以下两阶段运行：</p>
-<ol>
-<li><strong>Phase 1</strong>：对所有新准入的请求逐条执行 Prefill（one by one）</li>
-<li><strong>Phase 2</strong>：对<strong>所有</strong>正在运行的请求（包括刚刚在 Phase 1 完成 Prefill 的新请求）执行单次批处理 Decode（<code>batched_decode</code>）</li>
-<li>凡是完成生成的请求立即从 <code>running</code> 中移除；其占用的并发槽位在<strong>下一次 <code>step()</code></strong> 立即可供新请求使用。</li>
-</ol>
-<p>这意味着批次组成在<strong>每一次迭代</strong>都会动态变化——刚刚结束 Prefill 的请求在同一 <code>step()</code> 内就能直接加入 Decode 批次，而已完成请求的槽位也会在下一 <code>step()</code> 立刻释放给等待队列。任何请求都不再需要等待整批排空才能被准入。</p>
-<h4>为什么这很重要</h4>
-<p>在静态批处理（Static Batching）下，如果一个包含 8 条请求的批次中有 1 条提前结束，它的槽位就会一直闲置，直到其余 7 条全部生成完毕。而在迭代级批处理下，等待队列中的新请求在紧接着的下一个 <code>step()</code> 就能填补空位，从而显著改善三大指标：</p>
-<ul>
-<li><strong>首字延迟（TTFT, Time-to-first-token）</strong>：新请求无需干等旧批排空，启动更快。</li>
-<li><strong>GPU 空闲时间（GPU idle time）</strong>：只要还有等待工作，批次就能持续保持满载。</li>
-<li><strong>尾延迟（Tail latency）</strong>：短请求不会被同批里的长生成请求“绑架”拖累。</li>
-</ul>
-<h3 id="55-验证方法与验收指标validation-amp-files-to-modify">5.5 验证方法与验收指标（Validation &amp; Files to Modify）</h3>
-<p>使用服务基准脚本量化对比改动前后的提升：</p>
-<pre><code class="hljs language-bash"><span class="hljs-comment"># 启动服务器（在 L4/A100 等支持 BF16 的 GPU 上推荐 bfloat16；T4 上可用 float16）</span>
-python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507 --dtype bfloat16 --mode batched
-
-<span class="hljs-comment"># 运行服务吞吐与延迟基准测试</span>
-python -m benchmark.bench_serving --input-len 512 --output-len 256 --concurrencies 1,4,8,16
-</code></pre>
-<p><strong>需与 Baseline 对比的核心指标：</strong></p>
-<div class="table-wrap"><table>
-<thead>
-<tr>
-<th style="text-align:left">指标</th>
-<th style="text-align:left">预期变化与观测位置</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td style="text-align:left"><strong>Generation throughput (tok/s)</strong></td>
-<td style="text-align:left">应随并发度显著扩展（在 <code>conc=16</code> 时达到 baseline 的 <strong>5–7×</strong>）</td>
-</tr>
-<tr>
-<td style="text-align:left"><strong>TTFT p50</strong></td>
-<td style="text-align:left">应与 baseline 持平或略优（连续批处理下排队时间减少）</td>
-</tr>
-<tr>
-<td style="text-align:left"><strong>Completion latency p50</strong></td>
-<td style="text-align:left">在较高并发下应大幅下降</td>
-</tr>
-</tbody>
-</table></div>
-<p><strong>需修改的文件清单：</strong></p>
-<div class="table-wrap"><table>
-<thead>
-<tr>
-<th style="text-align:left">文件</th>
-<th style="text-align:left">修改内容</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td style="text-align:left"><code>miniengine/model.py</code></td>
-<td style="text-align:left">为 <code>Attention</code>、<code>TransformerBlock</code>、<code>TransformerModel</code>、<code>CausalLM</code> 的 <code>forward</code> 添加 <code>attention_mask</code> 参数</td>
-</tr>
-<tr>
-<td style="text-align:left"><code>miniengine/engine.py</code></td>
-<td style="text-align:left">新增 <code>batched_decode()</code> 方法</td>
-</tr>
-<tr>
-<td style="text-align:left"><code>miniengine/scheduler.py</code></td>
-<td style="text-align:left">重写 <code>step()</code>（实现 <code>_step_batched()</code>）以支持批处理与迭代级连续批处理</td>
-</tr>
-</tbody>
-</table></div>
 </article>
       
       <nav class="chapter-pager" aria-label="章节导航">
@@ -785,7 +2338,7 @@ python -m benchmark.bench_serving --input-len 512 --output-len 256 --concurrenci
         <a class="pager-card next" href="../milestone2-paged-kv/"><span class="pager-dir">下一章 (M2) →</span><span class="pager-title">M2 Paged KV 与 CUDA Graph</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-gcp-gpu-虚拟机t4-l4环境部署setup-vmreadmemd">1. GCP GPU 虚拟机（T4 / L4）环境部署（setup-vm/README.md）</a></li><li class="toc-h3"><a href="#第一步申请-gcp-教育优惠券claim-your-gcp-education-credits">第一步：申请 GCP 教育优惠券（Claim your GCP Education Credits）</a></li><li class="toc-h3"><a href="#第二步兑换教育额度apply-the-credits">第二步：兑换教育额度（Apply the Credits）</a></li><li class="toc-h3"><a href="#第三步创建带-gpu-的虚拟机实例create-a-vm-with-gpu">第三步：创建带 GPU 的虚拟机实例（Create a VM with GPU）</a></li><li class="toc-h2"><a href="#2-miniengine-代码库总览与快速上手readmemd-amp-pyprojecttoml">2. MiniEngine 代码库总览与快速上手（README.md &amp;amp; pyproject.toml）</a></li><li class="toc-h3"><a href="#21-系统架构与模块分工">2.1 系统架构与模块分工</a></li><li class="toc-h3"><a href="#22-依赖规格pyprojecttoml与快速启动">2.2 依赖规格（pyproject.toml）与快速启动</a></li><li class="toc-h2"><a href="#3-starter-codebase-核心模块源码精解">3. Starter Codebase 核心模块源码精解</a></li><li class="toc-h3"><a href="#31-包入口与-cli-启动器initpy-amp-mainpy">3.1 包入口与 CLI 启动器（__init__.py &amp;amp; __main__.py）</a></li><li class="toc-h3"><a href="#32-核心数据结构minienginecorepy">3.2 核心数据结构（miniengine/core.py）</a></li><li class="toc-h3"><a href="#33-gpu-端-token-采样器minienginesamplerpy">3.3 GPU 端 Token 采样器（miniengine/sampler.py）</a></li><li class="toc-h3"><a href="#34-调度器骨架与-m1-调度循环miniengineschedulerpy">3.4 调度器骨架与 M1 调度循环（miniengine/scheduler.py）</a></li><li class="toc-h3"><a href="#35-http-服务层miniengineserverpy">3.5 HTTP 服务层（miniengine/server.py）</a></li><li class="toc-h3"><a href="#36-纯-pytorch-qwen3-模型实现minienginemodelpy">3.6 纯 PyTorch Qwen3 模型实现（miniengine/model.py）</a></li><li class="toc-h3"><a href="#37-执行引擎与-batched-decodeminiengineenginepy">3.7 执行引擎与 Batched Decode（miniengine/engine.py）</a></li><li class="toc-h2"><a href="#4-基准测试套件规格benchservingpy-amp-benchaccuracypy">4. 基准测试套件规格（bench_serving.py &amp;amp; bench_accuracy.py）</a></li><li class="toc-h3"><a href="#41-服务吞吐与延迟基准benchmarkbenchservingpy">4.1 服务吞吐与延迟基准（benchmark/bench_serving.py）</a></li><li class="toc-h3"><a href="#42-精度回归门禁benchmarkbenchaccuracypy">4.2 精度回归门禁（benchmark/bench_accuracy.py）</a></li><li class="toc-h2"><a href="#5-milestone-1-任务说明书milestonesmilestone1md">5. Milestone 1 任务说明书（milestones/milestone1.md）</a></li><li class="toc-h3"><a href="#51-目标objective">5.1 目标（Objective）</a></li><li class="toc-h3"><a href="#52-背景background">5.2 背景（Background）</a></li><li class="toc-h3"><a href="#53-part-a带填充的批处理前向传播batched-forward-pass">5.3 Part A：带填充的批处理前向传播（Batched Forward Pass）</a></li><li class="toc-h3"><a href="#54-part-b连续批处理-迭代级批处理continuous-batching">5.4 Part B：连续批处理 / 迭代级批处理（Continuous Batching）</a></li><li class="toc-h3"><a href="#55-验证方法与验收指标validation-amp-files-to-modify">5.5 验证方法与验收指标（Validation &amp;amp; Files to Modify）</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-milestone-1-任务说明书与系统性能建模milestonesmilestone1md">1. Milestone 1 任务说明书与系统性能建模（milestones/milestone1.md）</a></li><li class="toc-h3"><a href="#11-任务目标objective与内存假设边界">1.1 任务目标（Objective）与内存假设边界</a></li><li class="toc-h3"><a href="#12-背景background与硬件-roofline-定量建模">1.2 背景（Background）与硬件 Roofline 定量建模</a></li><li class="toc-h3"><a href="#13-part-a带填充的批处理前向传播batched-forward-pass">1.3 Part A：带填充的批处理前向传播（Batched Forward Pass）</a></li><li class="toc-h3"><a href="#14-part-b迭代级连续批处理continuous-batching-iteration-level-batching">1.4 Part B：迭代级连续批处理（Continuous Batching / Iteration-Level Batching）</a></li><li class="toc-h3"><a href="#15-验证命令验收指标与修改文件清单validation-amp-files-to-modify">1.5 验证命令、验收指标与修改文件清单（Validation &amp;amp; Files to Modify）</a></li><li class="toc-h2"><a href="#2-gcp-gpu-虚拟机环境配置指南setup-vmreadmemd">2. GCP GPU 虚拟机环境配置指南（setup-vm/README.md）</a></li><li class="toc-h3"><a href="#step-1申请-gcp-教育算力额度claim-your-gcp-education-credits">Step 1：申请 GCP 教育算力额度（Claim your GCP Education Credits）</a></li><li class="toc-h3"><a href="#step-2兑换教育额度apply-the-credits">Step 2：兑换教育额度（Apply the Credits）</a></li><li class="toc-h3"><a href="#step-3创建-gpu-虚拟机实例create-a-vm-with-gpu">Step 3：创建 GPU 虚拟机实例（Create a VM with GPU）</a></li><li class="toc-h2"><a href="#3-miniengine-架构总览依赖与快速启动readmemd-amp-pyprojecttoml">3. MiniEngine 架构总览、依赖与快速启动（README.md &amp;amp; pyproject.toml）</a></li><li class="toc-h3"><a href="#31-系统架构与模块分工">3.1 系统架构与模块分工</a></li><li class="toc-h3"><a href="#32-项目依赖规格pyprojecttoml">3.2 项目依赖规格（pyproject.toml）</a></li><li class="toc-h3"><a href="#33-快速启动quick-start">3.3 快速启动（Quick Start）</a></li><li class="toc-h2"><a href="#4-全模块源码精解一入口数据结构采样器调度器与服务层">4. 全模块源码精解（一）：入口、数据结构、采样器、调度器与服务层</a></li><li class="toc-h3"><a href="#41-包入口与-cli-启动装配initpy-amp-mainpy">4.1 包入口与 CLI 启动装配（__init__.py &amp;amp; __main__.py）</a></li><li class="toc-h3"><a href="#42-核心数据结构minienginecorepy">4.2 核心数据结构（miniengine/core.py）</a></li><li class="toc-h3"><a href="#43-gpu-端-token-采样器minienginesamplerpy">4.3 GPU 端 Token 采样器（miniengine/sampler.py）</a></li><li class="toc-h3"><a href="#44-请求调度器与两阶段连续批处理miniengineschedulerpy">4.4 请求调度器与两阶段连续批处理（miniengine/scheduler.py）</a></li><li class="toc-h3"><a href="#45-openai-兼容-http-服务层miniengineserverpy">4.5 OpenAI 兼容 HTTP 服务层（miniengine/server.py）</a></li><li class="toc-h2"><a href="#5-全模块源码精解二纯-pytorch-qwen3-模型minienginemodelpy">5. 全模块源码精解（二）：纯 PyTorch Qwen3 模型（miniengine/model.py）</a></li><li class="toc-h3"><a href="#51-模型配置与分页上下文数据类">5.1 模型配置与分页上下文数据类</a></li><li class="toc-h3"><a href="#52-rmsnorm-与-rotaryembeddingrope">5.2 RMSNorm 与 RotaryEmbedding（RoPE）</a></li><li class="toc-h3"><a href="#53-attention-模块qk-normgqa-与-milestone-1-的-attentionmask-改造">5.3 Attention 模块：QK-Norm、GQA 与 Milestone 1 的 attention_mask 改造</a></li><li class="toc-h3"><a href="#54-mlptransformerblocktransformermodel-与-causallm">5.4 MLP、TransformerBlock、TransformerModel 与 CausalLM</a></li><li class="toc-h3"><a href="#55-零-cpu-拷贝权重加载loadweights">5.5 零 CPU 拷贝权重加载（load_weights）</a></li><li class="toc-h2"><a href="#6-全模块源码精解三执行引擎与显存管理演进enginepy-amp-kvmemorypoolpy">6. 全模块源码精解（三）：执行引擎与显存管理演进（engine.py &amp;amp; kv_memory_pool.py）</a></li><li class="toc-h3"><a href="#61-engine-初始化停止符构建与分词接口">6.1 Engine 初始化、停止符构建与分词接口</a></li><li class="toc-h3"><a href="#62-prefilldecodestep-与-milestone-1-核心-batcheddecode">6.2 prefill、decode_step 与 Milestone 1 核心 batched_decode</a></li><li class="toc-h3"><a href="#63-m1-动态显存局限与分页池预演minienginekvmemorypoolpy">6.3 M1 动态显存局限与分页池预演（miniengine/kv_memory_pool.py）</a></li><li class="toc-h2"><a href="#7-基准评测套件与工程排错清单benchmark">7. 基准评测套件与工程排错清单（benchmark/）</a></li><li class="toc-h3"><a href="#71-服务吞吐与延迟基准benchmarkbenchservingpy">7.1 服务吞吐与延迟基准（benchmark/bench_serving.py）</a></li><li class="toc-h3"><a href="#72-精度回归门禁benchmarkbenchaccuracypy">7.2 精度回归门禁（benchmark/bench_accuracy.py）</a></li><li class="toc-h3"><a href="#73-milestone-1-常见工程缺陷排错清单">7.3 Milestone 1 常见工程缺陷排错清单</a></li><li class="toc-h2"><a href="#本章衔接导读">本章衔接导读</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../assets/app.js"></script>

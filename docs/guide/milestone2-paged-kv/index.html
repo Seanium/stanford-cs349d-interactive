@@ -76,241 +76,422 @@
           <a href="../../milestone2-paged-kv/">切换至完整精译版 →</a>
         </div>
       </header>
-      <article class="prose"><p>在 Milestone 1 中，迭代级连续批处理把 Decode 从串行 GEMV 推进到了并行 GEMM，但动态 <code>torch.cat</code> + <code>F.pad</code> 很快暴露出四大结构性死穴：<strong>高频显存分配碎片、无全局容量上限导致的并发 OOM、每步变化张量地址对 CUDA Graph 的封死、以及串行/填充 Prefill 的算力浪费</strong>。Milestone 2 通过<strong>静态分页显存池（<code>KVMemoryPool</code>）+ PagedAttention + 无填充打包 Prefill + 选择性 <code>torch.compile</code> + 分桶 CUDA Graph</strong>，一次性打通现代 LLM 推理引擎的内存底座与低开销执行平面。</p>
+      <article class="prose"><p><a href="../milestone1-batching/">Milestone 1</a> 用迭代级连续批处理把 Decode 线性层从访存受限的 GEMV 推向了 GEMM，但每步动态 <code>F.pad</code> + <code>torch.cat</code> 随即暴露出四项结构性瓶颈：<strong>逐迭代显存拷贝碎片、无全局 KV 容量上限引发的高并发 OOM、每步漂移的张量设备地址对 CUDA Graph 的封死，以及串行或右填充 Prefill 的算力空转</strong>。本精学指南对应 <strong>CS349D-MiniEngine Milestone 2</strong>（承接 <a href="../lec03-serving-engines/">Lecture 03</a> 分页理论与 <a href="../lec10-efficient-attention/">Lecture 10</a> 注意力内核），围绕官方源码 <code>kv_memory_pool.py</code>、<code>engine.py</code>、<code>model.py</code>、<code>scheduler.py</code> 与 <code>__main__.py</code>，从显存预算推导、页表与槽位寻址、双后端 PagedAttention、选择性 <code>torch.compile</code> 到手动分桶 CUDA Graph，完整拆解现代 LLM 推理引擎的内存底座与低开销执行平面。</p>
+<div class="guide-hero-grid">
+  <div class="guide-card accent-blue">
+    <div class="guide-card-title">1. L4 显存账本与页大小权衡</div>
+    <p>精确推导 L4 (24 GB) 运行 <code>Qwen3-8B</code> 的单 Token / 单页体积、三级预算优先级、846 可用页上限，以及 $\mathbb{E}[W]=(P-1)/2$ 内部碎片模型。</p>
+  </div>
+  <div class="guide-card accent-amber">
+    <div class="guide-card-title">2. NHD 分页池与槽位映射</div>
+    <p>剖析 <code>KVMemoryPool</code> 页主序四维布局、<code>SCRATCH_PAGE = 0</code> 保留页语义、全局一维 <code>slot_mapping</code> 公式与 <code>_PagedState</code> 状态隔离。</p>
+  </div>
+  <div class="guide-card accent-green">
+    <div class="guide-card-title">3. 打包 Prefill 与双后端注意力</div>
+    <p>推导无填充变长打包与 <code>logits_indices</code> 显存节省，逐行对照 <code>flash_attn</code> 稠密块表与 <code>flashinfer</code> CSR 两阶段规划路径。</p>
+  </div>
+  <div class="guide-card accent-red">
+    <div class="guide-card-title">4. 编译融合与分桶 CUDA Graph</div>
+    <p>从 CPU 发射墙量化 <code>torch.compile</code> 选择性融合收益，拆解 <code>CudaGraphRunner</code> 三大硬件不变量、无竞态填充偏移及两处源码陷阱。</p>
+  </div>
+</div>
 <hr>
-<h2 id="学习地图milestone-2-在全栈演进中的位置">学习地图：Milestone 2 在全栈演进中的位置</h2>
-<p>在开始推导公式与阅读代码前，先明确 Milestone 2 在 CS349D-MiniEngine 四大里程碑中的承上启下作用：</p>
+<h2 id="一milestone-2-在-miniengine-全栈演进中的定位">一、Milestone 2 在 MiniEngine 全栈演进中的定位</h2>
+<p>Milestone 2 并不只是一次局部加速，而是把引擎的 KV 状态管理从“逐请求动态张量”切换到“全局静态页池”，为后续所有高级调度原语奠定地址稳定与页级可共享的基础设施：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">演进维度</th>
-<th style="text-align:left">Milestone 1 (<code>batched</code>)</th>
-<th style="text-align:left">Milestone 2 (<code>paged</code> + <code>compile</code> + <code>cuda-graph</code>)</th>
-<th style="text-align:left">后续里程碑铺垫 (M3 / M4)</th>
+<th style="text-align:left"><a href="../milestone1-batching/">Milestone 1</a>（<code>batched</code>）</th>
+<th style="text-align:left">Milestone 2（<code>paged</code> + <code>compile</code> + <code>cuda-graph</code>）</th>
+<th style="text-align:left">后续里程碑铺垫（<a href="../milestone3-chunked-radix/">M3</a> / <a href="../milestone4-advanced/">M4</a>）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:left"><strong>KV 存储模型</strong></td>
-<td style="text-align:left">逐请求独立张量，每步 <code>F.pad</code> + <code>torch.cat</code></td>
-<td style="text-align:left"><strong>全局预分配 <code>KVMemoryPool</code></strong>，页主序 <code>(P, page_size, H_kv, D)</code>，地址永久固定</td>
-<td style="text-align:left">M3 <code>RadixCache</code> 直接复用物理页号实现零拷贝前缀共享；M4 HiCache 做页粒度 D2H/H2D 升降级</td>
+<td style="text-align:left">逐请求独立张量，每步 <code>F.pad</code> + <code>torch.cat</code> 拷贝扩容</td>
+<td style="text-align:left">全局预分配 <strong>KVMemoryPool</strong>，页主序 <code>(P, page_size, H_kv, D)</code>，设备指针终身固定</td>
+<td style="text-align:left">M3 <code>RadixCache</code> 直接复用物理页号实现零拷贝前缀共享；M4 HiCache 按页粒度做 D2H / H2D 升降级</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>容量与准入控制</strong></td>
+<td style="text-align:left">仅靠 <code>--max-running</code> 限流，无全局 KV 显存上限，高并发易 OOM</td>
+<td style="text-align:left">启动期锁死静态显存池，<code>pool.num_free</code> 提供确定性准入边界</td>
+<td style="text-align:left">M3 叠加 Decode 阶段页耗尽抢占恢复（Retraction）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>Prefill 执行</strong></td>
-<td style="text-align:left">逐条串行 <code>engine.prefill()</code></td>
-<td style="text-align:left"><strong>无填充打包批量前向 (<code>paged_batched_prefill</code>)</strong>，N 条不等长 Prompt 展平为 <code>(1, T)</code></td>
-<td style="text-align:left">M3 在打包前向上进一步施加 <code>--prefill-chunk-size</code> 预算封顶</td>
+<td style="text-align:left">准入期逐条串行 <code>engine.prefill()</code></td>
+<td style="text-align:left">无填充打包批量前向 <code>paged_batched_prefill()</code>，N 条不等长 Prompt 展平为 <code>(1, T)</code></td>
+<td style="text-align:left">M3 在打包前引入 <code>--prefill-chunk-size</code> 激活峰控预算</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>Decode 注意力</strong></td>
-<td style="text-align:left">拷贝填充至 <code>max_cache_len</code> + 浮点 <code>attention_mask</code></td>
-<td style="text-align:left"><strong>页表直接寻址</strong>（<code>flashinfer</code> 或 <code>flash_attn_varlen_func</code>），零拷贝读取离散物理页</td>
-<td style="text-align:left">M4 投机解码在验证期复用同一页表并行验证 $K+1$ 个 token</td>
+<td style="text-align:left">右填充至 <code>max_cache_len</code> + 浮点 <code>attention_mask</code></td>
+<td style="text-align:left">页表直接寻址（<code>flashinfer</code> 或 <code>flash_attn_varlen_func</code>），零拷贝读取离散物理页</td>
+<td style="text-align:left">M4 投机解码在验证期复用同一页表并行验证 $K+1$ 个 Token</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>算子发射路径</strong></td>
 <td style="text-align:left">纯 PyTorch Eager 逐算子发射</td>
-<td style="text-align:left"><strong>选择性 <code>torch.compile</code></strong>（MLP + 5 类 RMSNorm）+ <strong>分桶 <code>CudaGraphRunner</code></strong></td>
-<td style="text-align:left">消除小批大小下的 CPU Launch 墙，逼近 GPU 硬件带宽/算力极限</td>
+<td style="text-align:left">逐层选择性 <code>torch.compile</code>（MLP + 4 类 RMSNorm）+ 分桶 <code>CudaGraphRunner</code></td>
+<td style="text-align:left">击穿小算子发射与 HBM 往返墙，逼近 L4 硬件带宽/算力上限</td>
 </tr>
 </tbody>
 </table></div>
 <hr>
-<h2 id="l4-24-gb-上-qwen3-8b-的精确显存预算推导">L4 (24 GB) 上 Qwen3-8B 的精确显存预算推导</h2>
-<p>从 Milestone 2 开始，全班统一在 <strong>NVIDIA L4 (24 GB VRAM)</strong> 与 <strong><code>Qwen/Qwen3-8B</code></strong>（BF16 精度）上对标评测。在动手配置 <code>--mem-fraction-static</code> 与 <code>--page-size</code> 之前，必须先算清楚 24 GB 显存究竟能装下多少个 KV 页。</p>
-<h3 id="1-模型结构与单-token-kv-体积">1. 模型结构与单 Token KV 体积</h3>
-<p><code>Qwen/Qwen3-8B</code> 的关键架构超参数为：</p>
+<h2 id="二nvidia-l4-24-gb-上-qwen3-8b-的精确显存预算与碎片推导">二、NVIDIA L4 (24 GB) 上 Qwen3-8B 的精确显存预算与碎片推导</h2>
+<p>从 Milestone 2 起，全部官方基准测试统一在 <strong>NVIDIA L4 (24 GB GDDR6, 300 GB/s)</strong> 与 <strong><code>Qwen/Qwen3-8B</code></strong> 上执行。在编写 <code>KVMemoryPool</code> 与调整 <code>--mem-fraction-static</code>、<code>--page-size</code> 之前，必须先从模型结构与内存分配优先级建立精确的字节级账本。</p>
+<h3 id="21-模型结构单-token-与单页-kv-体积">2.1 模型结构、单 Token 与单页 KV 体积</h3>
+<p><code>miniengine/model.py</code> 中的 <code>ModelConfig.from_pretrained()</code> 直接读取 HuggingFace <code>config.json</code>。对于 <strong><code>Qwen/Qwen3-8B</code></strong>（BF16 精度），核心维度参数为：</p>
 <ul>
 <li>Transformer 层数：$L = 36$</li>
-<li>Query 注意力头数：$H_q = 32$，KV 注意力头数（GQA 4:1）：$H_{kv} = 8$</li>
-<li>单头维度：$d_h = 128$（注意：<code>Qwen3</code> 系列显式指定 <code>head_dim=128</code>，不能用 <code>hidden_size // num_attention_heads</code> 替代）</li>
-<li>数据类型：BF16，单元素占 $b_{\text{elem}} = 2\text{ B}$</li>
+<li>Query 注意力头数：$H_q = 32$，KV 注意力头数（GQA $4:1$）：$H_{\text{kv}} = 8$</li>
+<li>显式单头维度：$d_h = 128$（注意：<code>ModelConfig</code> 显式读取 <code>hf.head_dim</code>，不可用 <code>hidden_size // num_attention_heads</code> 替代；例如 Qwen3-4B 的 <code>hidden_size = 2560, H_q = 32</code> 若相除得 $80$，而真实 <code>head_dim = 128</code>）</li>
+<li>词表大小：$V = 151{,}936$，隐藏维度：$d_{\text{model}} = 4096$</li>
+<li>元素字节数：BF16 / FP16 下 $b_{\text{elem}} = 2\text{ B}$</li>
 </ul>
-<p>每个 token 在<strong>全部 36 层</strong>中需要同时保存 Key 与 Value（因子 $2$），因此单 token 的 KV 显存占用为：</p>
+<div class="formula-card">
+<div class="box-label">公式推导 1 · 单 Token KV 体积、单页字节数与 L4 物理页容量上限</div>
+<p><strong>1. 单 Token 全层 KV 显存占用</strong>：每个 Token 在全部 $L$ 层均需同时保存 Key 与 Value（系数 $2$）：</p>
 <p>\[
-\text{Bytes}_{\text{tok}} = 2 \times L \times H_{kv} \times d_h \times b_{\text{elem}} = 2 \times 36 \times 8 \times 128 \times 2 = 147{,}456\text{ B} = 144\text{ KiB}
+\text{Bytes}_{\text{tok}} = 2 \times L \times H_{\text{kv}} \times d_h \times b_{\text{elem}} = 2 \times 36 \times 8 \times 128 \times 2\text{ B} = 147{,}456\text{ B} = 144\text{ KiB}
 \]</p>
-<p>当 CLI 设置 <code>--page-size 32</code> 时，<strong>单个物理页</strong>在全部 36 层中占用的字节数（对应 <code>KVMemoryPool.from_budget</code> 中的 <code>bytes_per_page</code>）为：</p>
+<p><strong>2. 单物理页全层字节数</strong>（对应 <code>KVMemoryPool.from_budget()</code> 中的 <code>bytes_per_page</code>）：设每页容纳 $P = \text{page\_size}$ 个 Token，则：</p>
 <p>\[
-\text{Bytes}_{\text{page}}(P=32) = 32 \times 147{,}456\text{ B} = 4{,}718{,}592\text{ B} = 4.5\text{ MiB}
+\text{Bytes}_{\text{page}}(P) = P \times \text{Bytes}_{\text{tok}} = 2 \cdot L \cdot H_{\text{kv}} \cdot P \cdot d_h \cdot b_{\text{elem}}
 \]</p>
-<h3 id="2---mem-fraction-static-085-下的页数与-token-容量">2. <code>--mem-fraction-static 0.85</code> 下的页数与 Token 容量</h3>
-<p>在 <code>miniengine/engine.py</code> 中，<code>Engine.__init__</code> 先通过 <code>with torch.device(&quot;meta&quot;):</code> 构建模型骨架并用 <code>load_weights()</code> 将权重直接加载到 GPU，随后调用 <code>_compute_kv_pool_bytes()</code> 计算剩余可用显存。其三级优先级为：</p>
+<p>当 $P = 32$ 时：</p>
+<p>\[
+\text{Bytes}_{\text{page}}(32) = 32 \times 147{,}456\text{ B} = 4{,}718{,}592\text{ B} = 4.5\text{ MiB}
+\]</p>
+<p><strong>3. <code>Engine._compute_kv_pool_bytes()</code> 三级预算优先级</strong>（<code>engine.py</code> 第 286–330 行）：</p>
+<p>在 <code>Engine.__init__()</code> 中，系统先通过 <code>with torch.device(&quot;meta&quot;): self.model = CausalLM(config)</code> 在元设备构建骨架，再由 <code>load_weights(..., assign=True)</code> 将 safetensors 分片直接加载到 GPU（避免 CPU FP32 副本峰值内存，加载后单独物化非持久化缓冲区 <code>RotaryEmbedding.inv_freq</code>）。此时调用 <code>free, total = torch.cuda.mem_get_info()</code>，令 <code>used = total - free</code> 作为权重与 CUDA 运行时上下文的实测占用，按三级优先级确定 KV 池字节预算：</p>
 <ol>
-<li><code>--kv-pool-gb</code> 显式覆盖（最高优先级）；</li>
-<li><code>--mem-fraction-static</code>（官方评测参数）：<code>static_budget = int(total * mem_fraction_static)</code>，减去当前已占显存 <code>used = total - free</code>（此时恰好等于模型权重与 CUDA 上下文开销）；</li>
-<li>默认回退：<code>free - activation_reserve_gb * 1e9</code>。</li>
+<li><code>--kv-pool-gb</code> 显式指定（最高优先级）：$\text{Bytes}_{\text{budget}} = \lfloor \text{kv\_pool\_gb} \times 10^9 \rfloor$；</li>
+<li><code>--mem-fraction-static</code>（Milestone 2 官方评测参数）：
+\[\text{Bytes}_{\text{budget}} = \max\!\big(0,\; \lfloor \text{total} \times f_{\text{static}} \rfloor - \text{used}\big)\]</li>
+<li>默认回退：$\text{Bytes}_{\text{budget}} = \max\!\big(10^9,\; \lfloor \text{free} - \text{activation\_reserve\_gb} \times 10^9 \rfloor\big)$（默认保留 <code>4.0 GB</code>）。</li>
 </ol>
-<p>代入 24 GB NVIDIA L4（按工程十进制 <code>1 GB = 10^9 B</code> 计，与 <code>engine.py</code> 中 <code>/ 1e9</code> 一致）与 <code>--mem-fraction-static 0.85</code>：</p>
+<p><strong>4. 代入 NVIDIA L4 (24 GB) 与 <code>--mem-fraction-static 0.85</code></strong>（按 <code>engine.py</code> 十进制 $1\text{ GB} = 10^9\text{ B}$ 口径）：</p>
 <p>\[
-\text{Static Budget} = 24 \times 10^9 \times 0.85 = 20.4 \times 10^9\text{ B} \quad (20.4\text{ GB})
+\text{Static Budget} = 24 \times 10^9 \times 0.85 = 20.4 \times 10^9\text{ B}\quad (20.4\text{ GB})
 \]</p>
-<p>余下的 $24.0 - 20.4 = 3.6\text{ GB}$ 显存被严格预留给<strong>前向激活张量（Packed Prefill 中间态）、FlashInfer 工作区（默认 <code>128 MB</code>）以及 CUDA Graph 捕获期私有工作缓冲池（<code>graph_pool_handle</code>）</strong>。</p>
-<p><code>Qwen/Qwen3-8B</code> 拥有约 $8.19\text{B}$ 参数，BF16 权重占用 $\approx 16.4\text{ GB}$（含少量 CUDA 运行时上下文）。因此分配给 <code>KVMemoryPool</code> 的字节预算约为：</p>
+<p>余下的 $24.0 - 20.4 = 3.6\text{ GB}$ 显存被硬性留给<strong>打包 Prefill 激活张量、FlashInfer 工作区（默认 <code>128 MB</code>）以及 CUDA Graph 私有工作缓冲池（<code>graph_pool_handle</code>）</strong>。<code>Qwen/Qwen3-8B</code> 约 $8.19\text{B}$ 参数在 BF16 下连同 CUDA 上下文占 $\text{used} \approx 16.4\text{ GB}$，因此 KV 池可用字节预算与总页数（<code>from_budget</code> 施加下限 $16$ 页）为：</p>
 <p>\[
-\text{Bytes}_{\text{budget}} \approx 20.4\text{ GB} - 16.4\text{ GB} = 4.0\text{ GB} \quad (4.0 \times 10^9\text{ B})
+\text{Bytes}_{\text{budget}} \approx 20.4\text{ GB} - 16.4\text{ GB} = 4.0 \times 10^9\text{ B}
 \]</p>
-<p>调用 <code>KVMemoryPool.from_budget()</code> 计算总物理页数：</p>
 <p>\[
-\text{num\_pages} = \left\lfloor \frac{4{,}000{,}000{,}000}{4{,}718{,}592} \right\rfloor = 847\text{ 页}
+\text{num\_pages} = \max\!\left(16,\; \left\lfloor \frac{4{,}000{,}000{,}000}{4{,}718{,}592} \right\rfloor\right) = 847\text{ 页}
 \]</p>
-<p>扣除 <code>SCRATCH_PAGE = 0</code>（专用于 CUDA Graph 填充写入的保留页），实际可分配给真实请求的物理页数为：</p>
+<p>扣除永不分配的保留页 <code>SCRATCH_PAGE = 0</code>，实际可供真实请求分配的页数与总 Token 容量为：</p>
 <p>\[
-\text{usable\_pages} = 847 - 1 = 846\text{ 页}, \qquad \text{总 Token 容量} = 846 \times 32 = 27{,}072\text{ tokens}
+\text{usable\_pages} = 847 - 1 = \mathbf{846}\text{ 页}, \qquad C_{\text{tok}} = 846 \times 32 = \mathbf{27{,}072}\text{ tokens}
 \]</p>
-<blockquote>
-<p><strong>工程直觉</strong>：一台 24 GB L4 显卡跑 <code>Qwen3-8B</code> 时，整个 KV Cache 池的总容量只有约 <strong>2.7 万 tokens</strong>！在 <code>--input-len 1024 --output-len 512</code> 的评测负载下（单请求峰值 1536 tokens = 48 页），池子最多只能同时容纳 $\lfloor 846 / 48 \rfloor = 17$ 条满长请求。这直接解释了为什么 Milestone 1 在 <code>concurrency=16</code> 或 <code>32</code> 时如果不加全局池上限极其容易 OOM，也为 Milestone 3 的 Chunked Prefill 埋下了伏笔。</p>
-</blockquote>
-<h3 id="3---page-size-的内部碎片与页表权衡">3. <code>--page-size</code> 的内部碎片与页表权衡</h3>
+</div>
+<div class="intuition-box">
+<div class="box-label">系统边界推演 · 27,072 Tokens 容量墙与高并发 OOM 根因</div>
+<p>在 <code>bench_serving</code> 默认负载（<code>--input-len 1024 --output-len 512</code>）下，单条满长请求峰值占用 $1024 + 512 = 1536\text{ tokens} = 48$ 页（$P = 32$）。因此单张 24 GB L4 运行 <code>Qwen3-8B</code> 时，整个 KV 池最多只能同时容纳：</p>
+<p>\[
+B_{\max}^{\text{full}} = \left\lfloor \frac{846}{48} \right\rfloor = \mathbf{17}\text{ 条满长并发请求}
+\]</p>
+<p>这从第一性原理直接解释了两大现象：其一，Milestone 1 在 <code>concurrency = 32</code> 下若缺乏全局 KV 预算上限必然触发 OOM；其二，即便开启了 Milestone 2 静态池，当并发需求超过 $17$ 条满长请求时，准入控流（以及 <a href="../milestone3-chunked-radix/">Milestone 3</a> 的 Retraction 抢占机制）成为保持服务不崩溃的硬前提。</p>
+</div>
+<h3 id="22-页大小---page-size-的内部碎片与页表权衡">2.2 页大小 <code>--page-size</code> 的内部碎片与页表权衡</h3>
+<p>因为分页消除了物理连续要求，<strong>外部碎片归零</strong>，唯一的显存空间损耗来自每条序列最后一个未写满物理页的<strong>尾部内部碎片</strong>（Tail Internal Fragmentation）。</p>
+<div class="formula-card">
+<div class="box-label">公式推导 2 · 尾部内部碎片期望与最坏界</div>
+<p>设请求当前长度为 $S \ge 1$，页大小为 $P$，则分配页数为 $m = \lceil S / P \rceil$，尾页有效槽位数为 $u = ((S - 1) \bmod P) + 1 \in \{1, 2, \dots, P\}$，空置浪费槽位数为：</p>
+<p>\[
+W(S) = mP - S = P - u \in \{0, 1, \dots, P - 1\}
+\]</p>
+<p>若并发请求的瞬时长度对 $P$ 取模近似均匀分布，则单请求期望浪费槽位数为：</p>
+<p>\[
+\mathbb{E}[W] = \frac{1}{P} \sum_{w=0}^{P-1} w = \frac{1}{P} \cdot \frac{(P - 1) P}{2} = \frac{P - 1}{2}\text{ tokens}
+\]</p>
+<p>对于并发批大小 $B$，全系统期望尾部浪费为 $B \cdot \frac{P - 1}{2}$ tokens，最坏浪费上界为 $B(P - 1)$ tokens；而每条长度为 $S$ 的序列在页表中占用的整型表项数为 $\lceil S / P \rceil$。页大小 $P$ 本质上是在<strong>尾部内部碎片 $O(B \cdot P)$</strong> 与<strong>页表体积及内核读页寻址开销 $O(B \cdot S / P)$</strong> 之间做折中。</p>
+</div>
+<p>下表量化了 L4 (<code>Qwen3-8B</code>, $\text{Bytes}_{\text{budget}} \approx 4.0\text{ GB}$) 下四种典型 <code>--page-size</code> 的资源剖面：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:center"><code>page_size</code></th>
+<th style="text-align:center"><code>page_size</code> ($P$)</th>
 <th style="text-align:center">单页体积（36 层）</th>
-<th style="text-align:center">总可用页数（~4.0 GB）</th>
-<th style="text-align:center">单请求平均尾部浪费（$\frac{P-1}{2}$ tokens）</th>
-<th style="text-align:center">16 并发尾部总浪费</th>
-<th style="text-align:left">内核与页表特征</th>
+<th style="text-align:center">总页数 / 可用页数</th>
+<th style="text-align:center">总 Token 容量</th>
+<th style="text-align:center">1536-tok 页表项数</th>
+<th style="text-align:center">单请求期望浪费 $\frac{P-1}{2}$</th>
+<th style="text-align:center">16 并发期望总浪费</th>
+<th style="text-align:left">后端兼容性与工程特性</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:center"><strong><code>16</code></strong></td>
-<td style="text-align:center">2.25 MiB</td>
-<td style="text-align:center">1,692 页（有效）</td>
-<td style="text-align:center">7.5 tokens (1.05 MiB)</td>
-<td style="text-align:center">~120 tokens (~16.9 MiB)</td>
-<td style="text-align:left">碎片极小；页表长度翻倍，FlashInfer 解码读页索引变长</td>
+<td style="text-align:center">$2.25\text{ MiB}$</td>
+<td style="text-align:center">$1{,}695$ / $1{,}694$</td>
+<td style="text-align:center">$27{,}104$</td>
+<td style="text-align:center">$96$ 项</td>
+<td style="text-align:center">$7.5\text{ tok}$ ($1.05\text{ MiB}$)</td>
+<td style="text-align:center">$120\text{ tok}$ ($16.9\text{ MiB}$)</td>
+<td style="text-align:left">碎片最小；页表长度翻倍，仅 <code>flashinfer</code> 原生支持</td>
 </tr>
 <tr>
 <td style="text-align:center"><strong><code>32</code></strong></td>
-<td style="text-align:center">4.50 MiB</td>
-<td style="text-align:center">846 页（有效）</td>
-<td style="text-align:center">15.5 tokens (2.18 MiB)</td>
-<td style="text-align:center">~248 tokens (~34.9 MiB)</td>
-<td style="text-align:left"><strong>L4 官方推荐甜点</strong>：碎片与页表元数据开销极度均衡</td>
+<td style="text-align:center">$4.50\text{ MiB}$</td>
+<td style="text-align:center">$847$ / $846$</td>
+<td style="text-align:center">$27{,}072$</td>
+<td style="text-align:center">$48$ 项</td>
+<td style="text-align:center">$15.5\text{ tok}$ ($2.18\text{ MiB}$)</td>
+<td style="text-align:center">$248\text{ tok}$ ($34.9\text{ MiB}$)</td>
+<td style="text-align:left"><strong>官方推荐甜点</strong>：碎片低于总池 $0.9\%$，且完美满足 CUDA Graph 填充偏移安全条件</td>
 </tr>
 <tr>
 <td style="text-align:center"><strong><code>128</code></strong></td>
-<td style="text-align:center">18.0 MiB</td>
-<td style="text-align:center">210 页（有效）</td>
-<td style="text-align:center">63.5 tokens (8.93 MiB)</td>
-<td style="text-align:center">~1,016 tokens (~142.9 MiB)</td>
-<td style="text-align:left">页表极小；但短序列并发下内部碎片急剧放大</td>
+<td style="text-align:center">$18.0\text{ MiB}$</td>
+<td style="text-align:center">$211$ / $210$</td>
+<td style="text-align:center">$26{,}880$</td>
+<td style="text-align:center">$12$ 项</td>
+<td style="text-align:center">$63.5\text{ tok}$ ($8.93\text{ MiB}$)</td>
+<td style="text-align:center">$1{,}016\text{ tok}$ ($142.9\text{ MiB}$)</td>
+<td style="text-align:left">页表极小；短序列高并发下尾部碎片占比显著上升</td>
 </tr>
 <tr>
 <td style="text-align:center"><strong><code>256</code></strong></td>
-<td style="text-align:center">36.0 MiB</td>
-<td style="text-align:center">104 页（有效）</td>
-<td style="text-align:center">127.5 tokens (17.9 MiB)</td>
-<td style="text-align:center">~2,040 tokens (~286.9 MiB)</td>
-<td style="text-align:left">兼容标准 <code>flash_attn</code> 2.x 二进制包的最小对齐粒度（<code>page_size % 256 == 0</code>）</td>
+<td style="text-align:center">$36.0\text{ MiB}$</td>
+<td style="text-align:center">$105$ / $104$</td>
+<td style="text-align:center">$26{,}624$</td>
+<td style="text-align:center">$6$ 项</td>
+<td style="text-align:center">$127.5\text{ tok}$ ($17.9\text{ MiB}$)</td>
+<td style="text-align:center">$2{,}040\text{ tok}$ ($286.9\text{ MiB}$)</td>
+<td style="text-align:left">兼容标准 <code>flash_attn</code> 2.x 二进制包的最小对齐粒度（<code>page_size % 256 == 0</code>）；<code>__main__.py</code> 默认值</td>
 </tr>
 </tbody>
 </table></div>
+<blockquote>
+<p><strong>CLI 默认值对齐提示</strong>：<code>milestone2.md</code> 规范建议 <code>--page-size 32</code>，而仓库参考代码 <code>miniengine/__main__.py</code> 默认值设置为 <code>--page-size 256</code>、<code>--attention-backend flashinfer</code>、<code>--dtype float16</code>（以兼容 <code>flash_attn</code> 2.x）。在 L4 上跑 <code>Qwen3-8B</code> 官方评测时，务必显式传入 <code>--page-size 32</code> 与 <code>--mem-fraction-static 0.85</code>（以及按需指定 <code>--dtype bfloat16</code>）。</p>
+</blockquote>
 <hr>
-<h2 id="物理-kv-显存池页表与槽位映射图解">物理 KV 显存池、页表与槽位映射图解</h2>
-<h3 id="1-page-major-nhd-物理布局与逻辑页表映射">1. Page-Major NHD 物理布局与逻辑页表映射</h3>
-<p>在 <code>miniengine/kv_memory_pool.py</code> 中，每一层的 K/V 缓存张量均按 <strong>页主序（Page-Major / NHD）</strong> 预分配：</p>
+<h2 id="三part-a静态分页显存池-kvmemorypool-与槽位寻址">三、Part A：静态分页显存池 <code>KVMemoryPool</code> 与槽位寻址</h2>
+<h3 id="31-page-major-nhd-物理布局与-kvmemorypool-接口契约">3.1 Page-Major NHD 物理布局与 <code>KVMemoryPool</code> 接口契约</h3>
+<p>在 <code>miniengine/kv_memory_pool.py</code> 中，每一层 $l \in \{0, \dots, L-1\}$ 预分配一对全生命周期地址恒定的四维张量（<strong>页主序 / NHD 布局</strong>）：</p>
 <p>\[
-K_l, V_l \in \mathbb{R}^{\text{num\_pages} \times \text{page\_size} \times \text{num\_kv\_heads} \times \text{head\_dim}}
+K_l,\; V_l \in \mathbb{R}^{\text{num\_pages} \times \text{page\_size} \times H_{\text{kv}} \times d_h}
 \]</p>
-<p>该四维张量在 GPU 显存中自始至终保持同一虚地址。各请求不拥有独立 KV 张量，而是在 <code>engine._paged_state[req_id]</code> 中维护轻量级元数据 <code>_PagedState(page_table: list[int], cache_seq_len: int)</code>：</p>
-<pre><code class="hljs language-text">逻辑请求视图 (_PagedState)                       物理显存池 KVMemoryPool (Per Layer l)
-───────────────────────────                       ──────────────────────────────────────────────────
-Req A (len=67, 需 ceil(67/32)=3 页)               shape = (num_pages, page_size=32, H_kv=8, D=128)
-  page_table = [ 5, 12, 3 ]                       ┌────────────────────────────────────────────────┐
-  logical page 0 (tok 0..31)   ──────────────┐    │ Page 0: SCRATCH_PAGE (Graph 填充槽，永不分配)     │
-  logical page 1 (tok 32..63)  ──────────┐   │    ├────────────────────────────────────────────────┤
-  logical page 2 (tok 64..66)  ──────┐   │   │    │ Page 1: [空闲]  ∈ self._free                   │
-  (下步第 67 位写入 offset = 3)      │   │   │    │ Page 2: [空闲]  ∈ self._free                   │
-                                     │   │   │    │ Page 3: [Req A 逻辑页2: tok 64,65,66 | 空 29 槽] │◀─┐
-Req B (len=35, 需 ceil(35/32)=2 页)  │   │   └───▶│ Page 4: [空闲]  ∈ self._free                   │  │
-  page_table = [ 8, 19 ]             │   │        │ Page 5: [Req A 逻辑页0: tok 0..31 满页]          │  │
-  logical page 0 (tok 0..31)   ──────┼───┼───┐    │ ...                                            │  │
-  logical page 1 (tok 32..34)  ──┐   │   └───┼───▶│ Page 12:[Req A 逻辑页1: tok 32..63 满页]         │  │
-                                 │   └───────┼────┼────────────────────────────────────────────────┘  │
-                                 │           └───▶│ Page 8: [Req B 逻辑页0: tok 0..31 满页]             │
-                                 └───────────────▶│ Page 19:[Req B 逻辑页1: tok 32..34 | 空 29 槽]      │
-                                                  └────────────────────────────────────────────────┘
-</code></pre>
-<h3 id="2-全局槽位映射公式slot-mapping">2. 全局槽位映射公式（Slot Mapping）</h3>
-<p>为了在写入新计算出的 K/V 时绕开昂贵的双层循环索引，<code>model.py</code>（第 357–362 行）将池张量的前两维 <code>(num_pages, page_size)</code> 原地视图展平为全局一维槽位数组：</p>
-<pre><code class="hljs language-python">k_pool.view(-<span class="hljs-number">1</span>, <span class="hljs-variable language_">self</span>.num_kv_heads, <span class="hljs-variable language_">self</span>.head_dim).index_copy_(<span class="hljs-number">0</span>, slot_mapping, k_v)
-</code></pre>
-<p>对于逻辑位置为 <code>pos</code>（$0 \le \text{pos} < \text{seq\_len}$）的任意 token，其在全局展平槽位空间中的唯一物理下标为：</p>
-<p>\[
-\text{block\_id} = \text{page\_table}\!\left[\left\lfloor \frac{\text{pos}}{\text{page\_size}} \right\rfloor\right], \qquad \text{offset} = \text{pos} \bmod \text{page\_size}
-\]</p>
-<p>\[
-\text{slot} = \text{block\_id} \times \text{page\_size} + \text{offset}
-\]</p>
-<p>以上图 Req A 为例，当它在 Decode 阶段生成第 67 个 token（<code>pos = 67</code>, <code>page_size = 32</code>）时：</p>
-<ul>
-<li><code>67 // 32 = 2</code> → 查 <code>page_table[2] = 3</code>；</li>
-<li><code>67 % 32 = 3</code> → 物理页内偏移为 3；</li>
-<li><code>slot = 3 * 32 + 3 = 99</code>。<code>index_copy_</code> 直接将 <code>(1, 8, 128)</code> 的新 K/V 向量精准写入全局第 99 号槽位。</li>
-</ul>
-<hr>
-<h2 id="pagedattention-与无填充打包预填充代码全路径剖析">PagedAttention 与无填充打包预填充代码全路径剖析</h2>
-<p>MiniEngine 在 <code>engine.py</code> 与 <code>model.py</code> 中同时支持 <strong><code>flashinfer</code>（默认，支持任意 <code>--page-size</code>）</strong> 与 <strong><code>flash_attn</code>（标准 2.x 构建要求 <code>page_size % 256 == 0</code>）</strong> 两大 PagedAttention 后端。</p>
-<h3 id="1-无填充打包批量-prefillpagedbatchedprefill">1. 无填充打包批量 Prefill（<code>paged_batched_prefill</code>）</h3>
-<p>假设同一调度步内从 <code>waiting</code> 队列准入 3 条 Prompt，长度分别为 $L = [120, 45, 310]$：</p>
+<p>选择 <strong>Page-Major NHD</strong> 而非 <code>(num_pages, H_kv, page_size, d_h)</code>（HND）有两个直接硬件与接口原因：</p>
 <ol>
-<li><strong>一次性展平打包（Zero Padding）</strong>：<code>engine.py</code> 第 533–536 行将 3 条序列直接拼接为长度为 $T = 120 + 45 + 310 = 475$ 的一维序列 <code>input_ids</code>（形状 <code>(1, 475)</code>）和独立从 0 开始计数的 <code>position_ids</code>（<code>[0..119, 0..44, 0..309]</code>）。相比右填充至 <code>3 × 310 = 930</code>，直接省去 <strong>49%</strong> 的 QKV 投影、RoPE、MLP 矩阵乘算力。</li>
-<li><strong>因果边界隔离（<code>cu_seqlens</code>）</strong>：构造前缀和张量 <code>cu = [0, 120, 165, 475]</code>，告知 FlashAttention / FlashInfer 内核在 <code>[0, 120)</code>、<code>[120, 165)</code>、<code>[165, 475)</code> 三个区间内各自独立做因果自注意力，<strong>绝不跨请求发生 Attention 串扰</strong>。</li>
-<li><strong>末位 <code>logits_indices</code> 裁剪</strong>：<code>CausalLM.forward</code>（<code>model.py</code> 第 587–594 行）在送入 <code>lm_head</code>（权重形状 <code>(151936, 4096)</code>）之前，通过 <code>last_idx = (cu[1:] - 1).long() = [119, 164, 474]</code> 对 <code>hidden</code> 做 <code>index_select</code>，仅投影 3 个末尾 token 而非全部 475 个 token，避免长 Prompt 批量 Prefill 时 <code>logits</code> 张量（<code>T × 151936 × 2 B</code>）吃光激活显存。</li>
+<li><strong>零转置对接注意力内核</strong>：<code>flash_attn_varlen_func</code>（<code>block_table</code> 模式）与 <code>flashinfer</code>（<code>kv_layout=&quot;NHD&quot;</code>）均原生接受 <code>(num_pages, page_size, num_kv_heads, head_dim)</code> 布局，在内核边界无需任何 <code>transpose</code> 或 <code>contiguous</code> 拷贝。</li>
+<li><strong>一维展平零开销散射写入</strong>：<code>k_pool.view(-1, num_kv_heads, head_dim)</code> 不触发任何数据拷贝，直接将前两维 <code>(num_pages, page_size)</code> 视图展平为连续的一维全局槽位数组 <code>[0, num_pages * page_size)</code>，单次 <code>index_copy_(0, slot_mapping, k_v)</code> 即可将整批 Token 的新 K/V 散射写入各自物理槽位。</li>
 </ol>
-<h3 id="2-双后端元数据映射对照表">2. 双后端元数据映射对照表</h3>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">阶段 / 操作</th>
+<th style="text-align:left">符号 / 方法</th>
+<th style="text-align:left"><code>kv_memory_pool.py</code> 核心行为与不变量</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>SCRATCH_PAGE = 0</code></td>
+<td style="text-align:left"><strong>第 0 号页永久保留作 CUDA Graph 填充垃圾桶</strong>，启动时被排除在 <code>self._free</code> 之外，绝不分配给真实请求。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>__init__(...)</code></td>
+<td style="text-align:left">校验 <code>num_pages &gt;= 2</code>（至少 1 页保留 + 1 页可用）；逐层创建 <code>torch.zeros((num_pages, page_size, H_kv, d_h))</code>；初始化 <code>self._free = list(range(1, num_pages))</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>allocate(num_pages)</code></td>
+<td style="text-align:left">校验 <code>num_pages &gt;= 0</code>；若 <code>num_pages == 0</code> 返回 <code>[]</code>；若 <code>len(self._free) &lt; num_pages</code> 抛出 <code>RuntimeError(&quot;KV pool exhausted&quot;)</code>；否则弹出前 <code>num_pages</code> 个页号返回。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>free(page_indices)</code></td>
+<td style="text-align:left">将已完成请求持有的物理页号列表通过 <code>self._free.extend(page_indices)</code> 归还空闲池。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>pages_needed(seq_len)</code></td>
+<td style="text-align:left">当 <code>seq_len &lt;= 0</code> 返回 <code>0</code>，否则返回 <code>math.ceil(seq_len / self.page_size)</code>。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>num_free</code> / <code>kv_caches</code></td>
+<td style="text-align:left"><code>num_free</code> 返回可用空闲页数（不含 Page 0）；<code>kv_caches</code> 返回 <code>list(zip(self.k_caches, self.v_caches))</code>，底层张量对象与虚拟地址全程永不变更。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>from_budget(...)</code></td>
+<td style="text-align:left">类方法工厂：计算 <code>bytes_per_page</code>，令 <code>num_pages = max(16, bytes_budget // bytes_per_page)</code> 构造池实例。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="32-模式无关的状态隔离与全局槽位映射图解">3.2 模式无关的状态隔离与全局槽位映射图解</h3>
+<p>为了让 <code>miniengine/core.py</code> 中的公共数据结构 <code>Request</code> 在 <code>baseline</code>、<code>batched</code> 与 <code>paged</code> 三种模式下保持完全兼容，<code>engine.py</code> 没有在 <code>Request</code> 上塞入页表字段，而是在引擎内部维护 <code>self._paged_state: dict[str, _PagedState]</code>，每条活跃请求仅对应一条极轻量的簿记记录：</p>
+<pre><code class="hljs language-python"><span class="hljs-meta">@dataclass</span>
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">_PagedState</span>:
+    page_table: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = field(default_factory=<span class="hljs-built_in">list</span>)  <span class="hljs-comment"># 逻辑页号 -&gt; 物理页号</span>
+    cache_seq_len: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>                               <span class="hljs-comment"># 已写入 KV 池的真实 Token 数</span>
+</code></pre>
+<p>当请求结束时，调度器 <code>_finish_request()</code> 调用 <code>engine.free_paged_state(req)</code> 弹出 <code>_PagedState</code> 并将 <code>s.page_table</code> 全部归还 <code>KVMemoryPool</code>。</p>
+<pre><code class="hljs language-text">逻辑请求视图 (Engine._paged_state)                物理显存池 KVMemoryPool (Per Layer l)
+─────────────────────────────────                ──────────────────────────────────────────────────
+Req A (cache_seq_len = 67, 需 ceil(67/32)=3 页)   shape = (num_pages, page_size=32, H_kv=8, D=128)
+  page_table = [ 5, 12, 3 ]                      ┌────────────────────────────────────────────────┐
+  logical page 0 (tok  0..31) ──────────────┐    │ Page 0: SCRATCH_PAGE (Graph 填充槽，永不分配)     │
+  logical page 1 (tok 32..63) ──────────┐   │    ├────────────────────────────────────────────────┤
+  logical page 2 (tok 64..66) ──────┐   │   │    │ Page 1: [空闲]  ∈ self._free                   │
+  (下步写入 pos=67 → offset=3)      │   │   │    │ Page 2: [空闲]  ∈ self._free                   │
+                                    │   │   │    │ Page 3: [Req A 逻辑页2: tok 64..66 | 空 29 槽]  │◀─┐
+Req B (cache_seq_len = 35, 需 2 页)  │   │   └───▶│ Page 4: [空闲]  ∈ self._free                   │  │
+  page_table = [ 8, 19 ]            │   │        │ Page 5: [Req A 逻辑页0: tok  0..31 满页]        │  │
+  logical page 0 (tok  0..31) ──────┼───┼───┐    │ ...                                            │  │
+  logical page 1 (tok 32..34) ──┐   │   └───┼───▶│ Page 12:[Req A 逻辑页1: tok 32..63 满页]       │  │
+                                │   └───────┼────┼────────────────────────────────────────────────┘  │
+                                │           └───▶│ Page 8: [Req B 逻辑页0: tok  0..31 满页]          │
+                                └───────────────▶│ Page 19:[Req B 逻辑页1: tok 32..34 | 空 29 槽]  │
+                                                 └────────────────────────────────────────────────┘
+</code></pre>
+<div class="formula-card">
+<div class="box-label">核心映射 · 全局一维槽位下标（Slot Mapping）</div>
+<p>对于处于逻辑位置 $\text{pos} \in [0, \text{seq\_len})$ 的任意 Token，其逻辑页号、物理页号、页内偏移与全局展平槽位下标由整除与取模唯一确定：</p>
+<p>\[
+\text{logical\_page} = \left\lfloor \frac{\text{pos}}{P} \right\rfloor, \qquad
+\text{physical\_page} = \text{page\_table}[\text{logical\_page}], \qquad
+\text{offset} = \text{pos} \bmod P
+\]</p>
+<p>\[
+\text{slot} = \text{physical\_page} \times P + \text{offset}
+\]</p>
+<p><strong>步进验算</strong>：上图中 Req A 在 <code>cache_seq_len = 67</code> 时进入下一轮 Decode（<code>P = 32</code>）。首先检查 <code>pages_needed(67 + 1) = 3 &lt;= len([5, 12, 3])</code>，无需扩页；新 Token 的逻辑位置为 $\text{pos} = 67$（历史 Token 占 <code>0..66</code>），于是 $\lfloor 67 / 32 \rfloor = 2 \implies \text{physical\_page} = \text{page\_table}[2] = 3$，$\text{offset} = 67 \bmod 32 = 3$，$\text{slot} = 3 \times 32 + 3 = 99$。<code>model.py</code> 第 357 行直接通过 <code>k_pool.view(-1, 8, 128).index_copy_(0, slot_mapping, k_v)</code> 将新向量写入第 99 号全局槽位。当推进到 <code>cache_seq_len = 96</code> 时，<code>pages_needed(97) = 4 &gt; 3</code>，<code>paged_batched_decode()</code> 立即调用 <code>pool.allocate(1)</code> 追加第 4 页再执行前向。</p>
+</div>
+<hr>
+<h2 id="四part-b无填充打包-prefill-与双后端-pagedattention-剖析">四、Part B：无填充打包 Prefill 与双后端 PagedAttention 剖析</h2>
+<h3 id="41-无填充打包-prefillpagedbatchedprefill与-logitsindices-显存裁剪">4.1 无填充打包 Prefill（<code>paged_batched_prefill</code>）与 <code>logits_indices</code> 显存裁剪</h3>
+<p>在 Milestone 1 中，新准入的 $N$ 条 Prompt 必须逐条串行调用 <code>engine.prefill()</code>；若采用朴素批量右填充，则所有序列被迫对齐到 $L_{\max} = \max_i L_i$，产生大量无效矩阵乘法。Milestone 2 的 <code>paged_batched_prefill()</code>（<code>engine.py</code> 第 520–557 行）通过三步彻底消除浪费：</p>
+<ol>
+<li><strong>展平打包（Zero Padding）</strong>：将 $N$ 条不等长序列直接拼接为一维打包张量 <code>input_ids</code>（形状 <code>(1, T)</code>，其中 $T = \sum_{i=1}^N L_i$），各请求的 <code>position_ids</code> 各自独立从 <code>0</code> 递增到 $L_i - 1$。</li>
+<li><strong>因果边界隔离</strong>：用前缀和张量 <code>cu_seqlens = [0, L_1, L_1+L_2, ..., T]</code>（或 FlashInfer 的 <code>qo_indptr</code>）界定每条请求的起止范围，内核仅在各区间内部施加因果掩码，杜绝跨请求 Attention 串扰。</li>
+<li><strong>末位 <code>logits_indices</code> 投影裁剪</strong>（<code>model.py</code> 第 587–594 行）：Prefill 只需为每条请求的<strong>最后一个位置</strong>采样首个输出 Token，因此在进入庞大的 <code>lm_head</code>（权重形状 $151{,}936 \times 4096$）之前，先按 <code>last_idx = (cu[1:] - 1).long()</code> 对隐藏状态执行 <code>hidden[0].index_select(0, logits_indices).unsqueeze(0)</code>，将输出维度从 <code>(1, T, V)</code> 压缩为 <code>(1, N, V)</code>。</li>
+</ol>
+<div class="formula-card">
+<div class="box-label">公式推导 3 · 打包 Prefill 算力节省率与 `logits_indices` 激活显存压缩比</div>
+<p><strong>1. 相对右填充批量 Prefill 的算力节省</strong>：设批内 $N$ 条 Prompt 长度为 $L_1, \dots, L_N$，均值 $\bar{L} = T / N$，最大值 $L_{\max} = \max_i L_i$。线性层与 MLP 的计算量与输入 Token 总数成正比，因此右填充方案浪费的算力比例为：</p>
+<p>\[
+\eta_{\text{pad\_waste}} = 1 - \frac{\sum_{i=1}^{N} L_i}{N \cdot L_{\max}} = 1 - \frac{\bar{L}}{L_{\max}}
+\]</p>
+<ul>
+<li>在 <code>bench_serving --randomness 0.5</code>（长度均匀采样自 $[L/2, L]$）下，$\mathbb{E}[\bar{L}] = 0.75 L$，大批量下 $L_{\max} \to L$，打包执行直接省去约 <strong>$25\%$</strong> 的无效线性层计算；</li>
+<li>当出现长短混排（如 $L = [120, 45, 310]$，$T = 475$ vs $3 \times 310 = 930$）时，算力节省高达 $1 - 475 / 930 = \mathbf{48.9\%}$。</li>
+</ul>
+<p><strong>2. <code>logits_indices</code> 裁剪的峰值激活显存收益</strong>：对 <code>Qwen3-8B</code>（$V = 151{,}936$, BF16），若对全部 $T$ 个 Token 物化完整 <code>logits</code> 张量，瞬时显存占用为：</p>
+<p>\[
+M_{\text{logits}}^{\text{full}} = T \times V \times 2\text{ B} \xlongequal{T=4096} 4096 \times 151{,}936 \times 2\text{ B} \approx \mathbf{1.24\text{ GB}}
+\]</p>
+<p>在 L4 仅剩 $3.6\text{ GB}$ 动态激活预留的紧凑预算下，全量物化极易引发 Prefill OOM；而启用 <code>logits_indices</code> 后（设 $N = 8$ 条请求），<code>logits</code> 体积暴降至：</p>
+<p>\[
+M_{\text{logits}}^{\text{indexed}} = N \times V \times 2\text{ B} \xlongequal{N=8} 8 \times 151{,}936 \times 2\text{ B} \approx \mathbf{2.43\text{ MB}} \quad (\text{压缩 } \mathbf{512\times})
+\]</p>
+</div>
+<h3 id="42-双注意力后端对比flashattn-vs-flashinfer">4.2 双注意力后端对比：<code>flash_attn</code> vs. <code>flashinfer</code></h3>
+<p>MiniEngine 在 <code>engine.py</code> 与 <code>model.py</code> 中同时封装了 <code>flashinfer</code>（默认）与 <code>flash_attn</code> 两套分页注意力后端。两者的核心分歧在于<strong>页表数据结构（稠密二维矩阵 vs. CSR 压缩稀疏行）</strong>以及<strong>内核调度规划时机（逐层现场计算 vs. 每步一次 <code>plan()</code> 跨 36 层复用）</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">对比维度</th>
 <th style="text-align:left"><code>flash_attn</code> 后端（<code>--attention-backend flash_attn</code>）</th>
 <th style="text-align:left"><code>flashinfer</code> 后端（默认，<code>--attention-backend flashinfer</code>）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>KV 写入方式</strong></td>
-<td style="text-align:left">先算 1D <code>slot_mapping</code>，调用 <code>k_pool.view(-1, H_kv, D).index_copy_(0, slot_mapping, k_v)</code></td>
-<td style="text-align:left">传入每 token 的 <code>(batch_indices, positions)</code> 与 CSR 页表，调用 <code>append_paged_kv_cache(..., kv_layout=&quot;NHD&quot;)</code></td>
+<td style="text-align:left"><strong>页大小限制</strong></td>
+<td style="text-align:left">标准 <code>flash_attn</code> 2.x 预编译包要求 <code>page_size % 256 == 0</code></td>
+<td style="text-align:left"><strong>支持任意页大小</strong>（如 <code>16</code>、<code>32</code>、<code>64</code>），同时提供 Tensor Core 优化的 Decode 内核</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>页表表示格式</strong></td>
-<td style="text-align:left">稠密二维整型矩阵 <code>block_table</code>（形状 <code>(B, max_pages)</code>，短行填 0/scratch）</td>
-<td style="text-align:left">压缩稀疏行 <strong>CSR 格式</strong>：<code>kv_indptr (B+1,)</code>、<code>kv_indices (sum_pages,)</code>、<code>kv_last_page_len (B,)</code></td>
+<td style="text-align:left"><strong>KV 写入原语</strong></td>
+<td style="text-align:left">先构造 1D <code>slot_mapping</code>，每层调用 <code>k_pool.view(-1, H_kv, D).index_copy_(0, slot_mapping, k_v)</code></td>
+<td style="text-align:left">每层传入 <code>(batch_indices, positions)</code> 与 CSR 页表，调用融合内核 <code>append_paged_kv_cache(..., kv_layout=&quot;NHD&quot;)</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>页表数据结构</strong></td>
+<td style="text-align:left">稠密二维矩阵 <code>block_table</code>，形状 <code>(B, max_pages)</code>（短行末尾补 <code>0</code>）</td>
+<td style="text-align:left">压缩稀疏行 <strong>CSR</strong> 三元组：<code>kv_indptr (B+1,)</code>、<code>kv_indices (sum_pages,)</code>、<code>kv_last_page_len (B,)</code></td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>长度元数据</strong></td>
 <td style="text-align:left"><code>cu_seqlens_q</code>、<code>cu_seqlens_k</code>、<code>max_seqlen_q</code>、<code>max_seqlen_k</code></td>
-<td style="text-align:left">Prefill 用 <code>qo_indptr</code> + <code>causal=True</code>；Decode 仅传页表 CSR（隐含 <code>q_len=1</code>）</td>
+<td style="text-align:left">Prefill 传 <code>qo_indptr</code> + <code>causal=True</code>；Decode 仅传 CSR 页表（隐含 <code>q_len = 1</code>）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>调度规划位置</strong></td>
-<td style="text-align:left">无独立规划步骤；每层直接调用 <code>flash_attn_varlen_func(...)</code></td>
-<td style="text-align:left">在 <code>engine.py</code> 每步前向<strong>之前仅调用一次 <code>wrapper.plan(...)</code></strong>，结果打包进 <code>FlashInferContext</code> 跨 36 层复用，每层只调用 <code>fi_ctx.wrapper.run(...)</code></td>
+<td style="text-align:left">无独立规划步；36 层每层直接调用 <code>flash_attn_varlen_func(...)</code></td>
+<td style="text-align:left">在 <code>engine.py</code> 每步前向<strong>之前仅调用一次 <code>wrapper.plan(...)</code></strong>，结果打包进 <code>FlashInferContext</code> 跨 36 层共享，每层仅调用 <code>fi_ctx.wrapper.run(q_v, (k_pool, v_pool))</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>额外显存开销</strong></td>
+<td style="text-align:left">无额外常驻工作区</td>
+<td style="text-align:left">预分配一块共享工作区 <code>self._fi_workspace</code>（默认 <code>128 MB</code>，由 <code>--flashinfer-workspace-mb</code> 控制）</td>
 </tr>
 </tbody>
 </table></div>
-<div class="callout"><p><strong>源码避坑指南：<code>scheduler.py</code> 中的同批准入页数超发陷阱与 <code>SCRATCH_PAGE = 0</code></strong><br/></p>
+<blockquote>
+<p><strong>关键边界公式——<code>kv_last_page_len</code> 为什么必须写成 <code>((n - 1) % ps) + 1</code>？</strong>
+在 <code>engine.py</code> 第 619 行与第 756 行中，序列长度为 $n > 0$ 时尾页有效长度写为 <code>((n - 1) % ps) + 1</code> 而非 <code>n % ps</code>。因为当 $n$ 恰好是页大小 $P$ 的整数倍（例如 $n = 32, P = 32$）时，最后一页是<strong>满页</strong>（含 32 个有效 Token）而非 0 个 Token；若错写成 <code>n % ps = 0</code>，FlashInfer 会直接忽略整张尾页的全部 32 个 Token，导致上下文截断与精度崩溃。</p>
+</blockquote>
+<p>在下方交互图谱中切换 <strong>FlashInfer</strong> 与 <strong>FlashAttention-4</strong> 等前沿内核卡片，直观对照 FlashInfer 如何用统一的 Block-Sparse / CSR 抽象同时覆盖 Paged KV、Ragged Prefill 与负载均衡调度（详见 <a href="../lec10-efficient-attention/">Lecture 10</a>）：</p>
+<div class="interactive-widget" data-widget="cs349d-attn-matrix"></div>
+<h3 id="43-源码深度审计schedulerpy-的同批页数超发陷阱">4.3 源码深度审计：<code>scheduler.py</code> 的同批页数超发陷阱</h3>
+<p>翻开 <code>miniengine/scheduler.py</code> 第 197–207 行的 <code>_step_paged()</code> 准入循环，可以看到一段极易在压力测试下引爆的边界缺陷：</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">with</span> <span class="hljs-variable language_">self</span>._lock:
+    to_prefill: <span class="hljs-built_in">list</span>[Request] = []
+    <span class="hljs-keyword">while</span> (
+        <span class="hljs-variable language_">self</span>.waiting
+        <span class="hljs-keyword">and</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.running) + <span class="hljs-built_in">len</span>(to_prefill) &lt; <span class="hljs-variable language_">self</span>.max_running
+    ):
+        req = <span class="hljs-variable language_">self</span>.waiting[<span class="hljs-number">0</span>]
+        <span class="hljs-keyword">if</span> pool.num_free &lt; pool.pages_needed(<span class="hljs-built_in">len</span>(req.input_ids)):  <span class="hljs-comment"># 未扣除本批已预留页数！</span>
+            <span class="hljs-keyword">break</span>
+        to_prefill.append(<span class="hljs-variable language_">self</span>.waiting.popleft())
+</code></pre>
+<div class="intuition-box">
+<div class="box-label">源码避坑 · 同批超发（Over-Admission）与 Decode 扩页 OOM 的双重风险</div>
 <ol>
-<li><strong>同批超发 Bug（<code>scheduler.py</code> 第 204 行）</strong>：检查源码 <code>_step_paged()</code> 的准入 <code>while</code> 循环：<br/>
-<code>if pool.num_free &lt; pool.pages_needed(len(req.input_ids)): break</code><br/>
-这段代码在循环内<strong>没有扣除本批前面已经加入 <code>to_prefill</code> 的请求所将要消耗的页数</strong>！当空闲页足够单条请求、却不足 <code>sum(pages_needed)</code> 时，进入 <code>paged_batched_prefill</code> 后调用 <code>pool.allocate()</code> 会直接抛出 <code>RuntimeError: KV pool exhausted</code>。工程修复只需在循环外维护累加器 <code>reserved_pages += need</code>，判断条件改为 <code>pool.num_free - reserved_pages &lt; need</code>。<br/></li>
-<li><strong>为什么 <code>KVMemoryPool</code> 强制保留 <code>SCRATCH_PAGE = 0</code>？</strong>：如果 CUDA Graph 填充请求也指向真实页或共用第 0 槽，并行散射会覆写有效上下文；而将 <code>page 0</code> 永久排除在 <code>self._free</code> 之外，使任意填充写入都有安全“垃圾桶”。</li>
+<li><strong>同批准入累加器缺失</strong>：上述 <code>while</code> 循环逐条检查 <code>pool.num_free &lt; pool.pages_needed(len(req.input_ids))</code>，却没有在循环内扣减前面已经加入 <code>to_prefill</code> 的请求即将消耗的页数（真实 <code>pool.allocate()</code> 要等到循环结束进入 <code>paged_batched_prefill()</code> 后才执行）。只要剩余空闲页满足单条请求却小于 $\sum_{r \in \text{to\_prefill}} \text{pages\_needed}(r)$，紧接着就会抛出 <code>RuntimeError: KV pool exhausted</code>。工程修复只需引入累加器 <code>reserved_pages</code>：<pre><code class="hljs language-python">reserved_pages = <span class="hljs-number">0</span>
+<span class="hljs-keyword">while</span> <span class="hljs-variable language_">self</span>.waiting <span class="hljs-keyword">and</span> <span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.running) + <span class="hljs-built_in">len</span>(to_prefill) &lt; <span class="hljs-variable language_">self</span>.max_running:
+    need = pool.pages_needed(<span class="hljs-built_in">len</span>(<span class="hljs-variable language_">self</span>.waiting[<span class="hljs-number">0</span>].input_ids))
+    <span class="hljs-keyword">if</span> pool.num_free - reserved_pages &lt; need:
+        <span class="hljs-keyword">break</span>
+    reserved_pages += need
+    to_prefill.append(<span class="hljs-variable language_">self</span>.waiting.popleft())
+</code></pre>
+</li>
+<li><strong>Decode 跨页动态扩页风险</strong>：即使 Prefill 阶段按上述方式严格控流，已进入 <code>running</code> 集合的多条请求在随后的 Decode 迭代中仍会不断跨越页边界（<code>paged_batched_decode()</code> 第 661–663 行）。若池子在 Prefill 时被填得过满且未为 <code>running</code> 预留足够增长余量，后续某步 Decode 跨页调用 <code>pool.allocate(1)</code> 时依然可能池满。彻底解决这一问题正是 <a href="../milestone3-chunked-radix/">Milestone 3</a> 引入 <strong>Retraction（抢占与重排队）</strong> 的直接动因。</li>
 </ol>
 </div>
+<p><strong>Part B 性能达标线</strong>：PagedAttention + 无填充打包批量 Prefill 需在 <code>bench_serving</code> 上实现相对 Milestone 1 <code>batched</code> <strong>$\ge 2\times$ 吞吐量提升</strong>（在高并发与变长输入下收益尤为显著）。</p>
 <hr>
-<h2 id="为什么整模-torchcompile-会陷入重编译震荡">为什么整模 <code>torch.compile</code> 会陷入重编译震荡？</h2>
-<p>在第三部分 C 中，许多同学第一反应是直接写 <code>self.model = torch.compile(self.model)</code>，实测往往不仅没有 10% 加速，反而比 Eager 更慢。原因在于 <strong>TorchDynamo 的 Guard（守卫）机制与动态形状冲突</strong>：</p>
+<h2 id="五part-c击穿-cpu-发射墙选择性-torchcompile-与手动分桶-cuda-graph">五、Part C：击穿 CPU 发射墙——选择性 <code>torch.compile</code> 与手动分桶 CUDA Graph</h2>
+<p>消除动态 KV 拷贝与 Padding 浪费后，Decode 阶段的下一个瓶颈转移到了 <strong>Python 调度与小算子发射开销（Kernel Launch Overhead）</strong> 以及<strong>未融合逐元素算子的冗余 HBM 往返</strong>。</p>
+<div class="formula-card">
+<div class="box-label">第一性原理估算 · 为什么 36 层 Eager Decode 会被小算子发射与未融合访存拖慢？</div>
+<p>以 <code>Qwen/Qwen3-8B</code>（$L = 36$ 层，BF16 权重 $\approx 16.4\text{ GB}$）在 NVIDIA L4（GDDR6 带宽 $B_{\text{mem}} = 300\text{ GB/s}$）上执行单步低并发 Decode 为例：</p>
 <ol>
-<li><strong>Prefill 与 Decode 形状剧烈跳变</strong>：Prefill 输入形状为 <code>(1, T_prefill)</code>（$T$ 每批都在变），Decode 输入形状为 <code>(1, B)</code>（$B$ 随请求进出不断变化），而各请求的 KV 长度 <code>cache_seq_len</code> 每一步都在 <code>+1</code>。若把整个 <code>CausalLM</code> 交给 Dynamo，每当 <code>seq_len</code> 或 <code>B</code> 打破 Guard，编译器就会触发 <strong>Recompilation（重编译）</strong>，甚至超过 <code>recompile_limit = 8</code> 后直接静默回退到 Eager 执行。</li>
-<li><strong>隐式同步与不可追踪的 C++/CUDA 扩展</strong>：若未启用 <code>RotaryEmbedding.forward_indexed()</code>，原版 <code>forward()</code> 里的 <code>int(position_ids.max().item()) + 1</code> 会强制产生 <strong>Graph Break（图断裂）</strong>；而 <code>flash_attn_varlen_func</code> 与 <code>flashinfer</code> 内部包含自定义 CUDA 扩展和 Host 侧 <code>plan()</code> 调度，Dynamo 无法穿透它们做跨注意力边界融合，反而把整张 36 层计算图切碎成上百个碎片子图。</li>
+<li><strong>纯权重搬运硬件下界</strong>：
+\[T_{\text{weight\_io}} = \frac{16.4\text{ GB}}{300\text{ GB/s}} \approx 54.7\text{ ms}\]</li>
+<li><strong>未融合小算子数量爆炸</strong>：检查 <code>miniengine/model.py</code> 的单个 <code>TransformerBlock</code>，每层包含：
+<ul>
+<li>4 个 <code>RMSNorm</code>（<code>input_layernorm</code>、<code>post_attention_layernorm</code>、<code>self_attn.q_norm</code>、<code>self_attn.k_norm</code>），每个在 Eager 模式下拆为 <code>to(fp32) → pow(2) → mean → + eps → rsqrt → * → to(bf16) → * weight</code> 共 <strong>7–8 个微小 Kernel</strong>（合计每层 ~30 个 Kernel，<strong>36 层超 1,000 个 Kernel</strong>）；</li>
+<li>2 处 <code>apply_rotary_emb</code>（含 <code>transpose</code>、<code>chunk</code>、<code>cat</code>、两次逐元素乘与一次加法）、SwiGLU 中的 <code>F.silu(gate) * up</code>、残差加法与多次 <code>view/contiguous</code>，再加上 QKV/O/MLP 线性投影与 Attention 内核。</li>
+<li>整步前向的 CPU 侧 Python 调度 + <code>cudaLaunchKernel</code> 总数超过 <strong>$1{,}400$ 次</strong>。按每次 Dispatch（Python 栈帧 + ATen 分发 + CUDA 驱动提交）约 $8$–$15\;\mu\text{s}$ 计，单步仅 CPU 侧发射与同步间隙就吞掉 <strong>$11$–$21\text{ ms}$</strong>，外加数百次本可留在片上寄存器里的中间激活 HBM 往返——在 L4 上足以占据总步时的 <strong>$20\%$–$35\%$</strong>（在带宽更高的 H100 上甚至反超 GPU 计算本身）。</li>
+</ul>
+</li>
 </ol>
-<h3 id="正确的选择性编译策略enginepy-第-205220-行">正确的选择性编译策略（<code>engine.py</code> 第 205–220 行）</h3>
-<p>MiniEngine 选择对<strong>无分支、算子密集、且适合 Triton 逐元素融合</strong>的局部子模块施加逐层 <code>torch.compile(..., dynamic=True)</code>：</p>
+</div>
+<h3 id="51-为什么整模-torchcompile-会反向退化而选择性编译有效">5.1 为什么整模 <code>torch.compile</code> 会反向退化，而选择性编译有效？</h3>
+<p>直接对整张模型调用 <code>self.model = torch.compile(self.model)</code> 在动态服务引擎中往往适得其反，根源在于 <strong>TorchDynamo 的 Guard 机制与图断裂（Graph Break）</strong>：</p>
+<ol>
+<li><strong>动态形状触发重编译震荡</strong>：Prefill 的 <code>(1, T_prefill)</code>、Decode 的 <code>(1, B)</code> 以及每步递增的 <code>cache_seq_len</code> 会不断击穿静态形参 Guard，触发反复重编译（Recompilation），超过默认 <code>recompile_limit = 8</code> 后直接静默回退到 Eager 模式，白白付出编译期停顿。</li>
+<li><strong>隐式同步与 C++/CUDA 扩展断裂</strong>：若误走非分页路径的 <code>RotaryEmbedding.forward()</code>，其内部的 <code>int(position_ids.max().item()) + 1</code> 会强制引入 CPU↔GPU 同步并打断计算图；而 <code>flash_attn_varlen_func</code> 与 <code>flashinfer</code> 内部包含自定义 CUDA 扩展和 Host 侧 <code>plan()</code> 调度，Dynamo 无法跨注意力边界融合，反而把整张 36 层计算图切碎成上百段碎片子图。</li>
+</ol>
+<p><strong>MiniEngine 的正确切刀（<code>engine.py</code> 第 205–220 行）</strong>：仅对<strong>无 Python 控制流分支、纯逐元素/规约密集、最适合 Triton 融合</strong>的 5 类逐层子模块启用 <code>dynamic=True</code>：</p>
 <pre><code class="hljs language-python"><span class="hljs-keyword">for</span> layer <span class="hljs-keyword">in</span> <span class="hljs-variable language_">self</span>.model.model.layers:
     layer.mlp = torch.<span class="hljs-built_in">compile</span>(layer.mlp, dynamic=<span class="hljs-literal">True</span>)
     layer.input_layernorm = torch.<span class="hljs-built_in">compile</span>(layer.input_layernorm, dynamic=<span class="hljs-literal">True</span>)
@@ -318,134 +499,315 @@ Req B (len=35, 需 ceil(35/32)=2 页)  │   │   └───▶│ Page 4: [�
     layer.self_attn.q_norm = torch.<span class="hljs-built_in">compile</span>(layer.self_attn.q_norm, dynamic=<span class="hljs-literal">True</span>)
     layer.self_attn.k_norm = torch.<span class="hljs-built_in">compile</span>(layer.self_attn.k_norm, dynamic=<span class="hljs-literal">True</span>)
 </code></pre>
-<p>同时，在 FlashAttention 元数据构造函数（<code>_fa_kwargs_prefill</code> 与 <code>_fa_kwargs_decode</code>）中刻意将 <code>max_seqlen_k</code> 钉死为常量 <code>self.max_position</code>（而非 <code>max(cache_lens)</code>），防止注意力周边逻辑因最大长度变化而被重追踪。</p>
-<p><strong>这一刀切下去融合了什么？</strong></p>
+<p>同时，在 <code>_fa_kwargs_prefill</code> 与 <code>_fa_kwargs_decode</code> 中刻意将 <code>max_seqlen_k</code> 钉死为常量 <code>self.max_position</code>（而非随步增长的 <code>max(cache_lens)</code>），避免外围逻辑因标量变化触发重追踪。</p>
+<p><strong>这一选择性编译精确融合了两处热区</strong>：</p>
 <ul>
-<li><strong><code>RMSNorm</code> 融合</strong>：Eager 模式下，<code>x.to(float32) -&gt; pow(2) -&gt; mean -&gt; + eps -&gt; rsqrt -&gt; to(bf16) -&gt; * weight</code> 要发射 6–7 个微小的内存密集型 Kernel，反复读写 HBM；Inductor 将其融合为<strong>单个 Triton Kernel</strong>，中间全部留在片上寄存器/SRAM，显存读写次数从十余次降为 <strong>1 读 1 写</strong>。</li>
-<li><strong><code>SwiGLU MLP</code> 融合</strong>：把 <code>F.silu(gate) * up</code>（包含 sigmoid、乘法、再乘法）融合进单个算子，显著减少激活张量在 HBM 上的往返次数与 CPU Kernel 发射次数。</li>
+<li><strong>4 类 <code>RMSNorm</code> 融合</strong>：Inductor 将 7–8 个碎片算子编译为<strong>单个 Triton Kernel</strong>，方差计算、开方倒数与权重缩放全部在片上寄存器/SRAM 完成，全模型瞬间削减约 <strong>900+ 次 Kernel 发射</strong>，并将每处 Norm 的 HBM 读写压缩为 <strong>1 读 1 写</strong>。</li>
+<li><strong><code>SwiGLU MLP</code> 融合</strong>：把 <code>F.silu(gate) * up</code> 融合为单个逐元素 Triton 内核，省去 <code>silu(gate)</code> 完整中间激活写回 HBM 再读回的往返开销。</li>
 </ul>
-<hr>
-<h2 id="为什么手动-cuda-graph-必须固定显存地址与分桶形状">为什么手动 CUDA Graph 必须固定显存地址与分桶形状？</h2>
-<p>即使 <code>torch.compile</code> 融合了 MLP 与 RMSNorm，在低/中并发 Decode（例如 <code>B = 1..16</code>）下，CPU 仍需为 36 层逐一执行 Python 调度与发射约 300–400 次 CUDA Kernel。每次 <code>cudaLaunchKernel</code> 耗时约 <strong>5–15 μs</strong>，单步 Decode 的纯 CPU 发射开销高达 <strong>2–5 ms</strong>——而 L4 GPU 实际计算一个 Decode step 可能只需 1–2 ms，GPU 在大量时间里都在等待 CPU 喂下一条指令。</p>
-<p><strong>CUDA Graph</strong> 的本质是：<strong>首次预热时由 CUDA 驱动记录下整张 36 层前向图中所有 GPU Kernel 的启动参数、网格维度以及它们所读写的显存虚拟指针；后续运行时只需 CPU 发射 1 次 <code>cudaGraphLaunch</code>，GPU 即可在内部零停顿连续执行完所有数百个 Kernel</strong>。</p>
-<p>正因为图在录制时把<strong>设备虚拟地址（Device Pointer）</strong>与<strong>张量维度（Grid/Block Size）</strong>硬编码进了硬件命令队列，所以 <code>CudaGraphRunner</code>（<code>engine.py</code> 第 828–1129 行）必须死守三大硬件不变量：</p>
-<h3 id="1-静态固定地址缓冲区与分桶对齐">1. 静态固定地址缓冲区与分桶对齐</h3>
-<pre><code class="hljs language-text">运行时输入 (动态 Python 列表)            预分配静态缓冲区 (桶 bs = 8, 地址固定)         CUDA Graph 回放
-────────────────────────────            ───────────────────────────────────         ──────────────────
+<p><strong><code>torch.compile</code> 达标线</strong>：相对纯 <code>paged</code> 基线，在<strong>吞吐量与延迟上均实现 $\ge 10\%$ 提升</strong>。</p>
+<h3 id="52-加分项手动分桶-cuda-graphcudagraphrunner">5.2 加分项：手动分桶 CUDA Graph（<code>CudaGraphRunner</code>）</h3>
+<p>即使经过选择性 <code>torch.compile</code>，36 层前向仍剩余数百次 Kernel 发射与 Python 循环开销。<strong>CUDA Graph</strong> 在预热期将整张 36 层 Decode 前向中全部 GPU Kernel 的启动配置、网格维度与设备虚拟指针一次性录制进驱动命令队列；运行时 CPU 只需发射 <strong>1 次 <code>cudaGraphLaunch</code>（<code>graph.replay()</code>）</strong>，GPU 即可在内部零间隙连续执行完所有数百个内核。</p>
+<p>因为录制结果硬编码了<strong>设备虚拟地址（Device Pointer）</strong>与<strong>张量形状（Grid/Block Size）</strong>，<code>CudaGraphRunner</code>（<code>engine.py</code> 第 828–1129 行）必须严格维护三大硬件不变量：</p>
+<pre><code class="hljs language-text">运行时动态输入 (Python 列表)             预分配固定地址缓冲区 (桶 bs = 8)             CUDA Graph 回放
+────────────────────────────            ───────────────────────────────────          ─────────────────
 requests (B = 5 条活跃请求)              g[&quot;input_ids&quot;]     (1, 8)  [r0..r4 | 0,0,0]
   │                                     g[&quot;position_ids&quot;]  (1, 8)  [p0..p4 | 0,0,0]
-  ├─▶ 向上取整对齐桶 bs = 8               g[&quot;slot_mapping&quot;]  (8,)    [s0..s4 | 0,1,2] ──▶ graph.replay()
-  │                                       (n_pad=3 写入 SCRATCH_PAGE 偏移 0,1,2)          │
-  └─▶ 原地 .copy_() 覆写缓冲             g[&quot;logits&quot;]        (1, 8, vocab) ◀────────────────┘
-      (绝不新建张量替换引用!)                  └─▶ 切片返回 g[&quot;logits&quot;][0, :5] ──▶ 图外 sample_token()
+  ├─▶ 向上对齐至最小桶 bs = 8             g[&quot;slot_mapping&quot;]  (8,)    [s0..s4 | 0,1,2] ──▶ graph.replay()
+  │                                       (n_pad=3 写入 SCRATCH_PAGE 偏移 0,1,2)            │
+  └─▶ 原地 .copy_() / .zero_() 覆写      g[&quot;logits&quot;]        (1, 8, vocab) ◀──────────────────┘
+      (绝不重新绑定新张量引用！)               └─▶ 切片返回 g[&quot;logits&quot;][0, :5] ──▶ 图外 sample_token()
 </code></pre>
-<ul>
-<li><strong>分桶策略（Bucketing）</strong>：在 <code>--cuda-graph-batch-sizes 1,2,4,8,16,32</code> 上分别为每个桶尺寸 <code>bs</code> 录制一张图，并通过 <code>self._mempool = torch.cuda.graph_pool_handle()</code> 让所有桶的图共享同一块 CUDA Graph 私有显存池，避免 6 张图重复占用激活显存。</li>
-<li><strong>回退兜底（<code>can_handle</code>）</strong>：当 <code>B &gt; batch_sizes[-1]</code> 或 <code>max_pages &gt; cuda_graph_max_pages</code>（默认 <code>32</code> 页，即 <code>32 × 32 = 1024</code> tokens，长上下文需调大该参数）时，自动安全回退到 <code>_paged_decode_eager()</code>。</li>
-</ul>
-<h3 id="2-无竞态race-free的-scratchpage-填充偏移">2. 无竞态（Race-Free）的 <code>SCRATCH_PAGE</code> 填充偏移</h3>
-<p>当实际批大小 $B = 5$ 落入桶 $\text{bs} = 8$ 时，多余的 <code>n_pad = bs - B = 3</code> 个虚拟请求需要填入合法的页表与写入槽位（因为硬件依然会对全部 8 个位置执行 K/V 散射写入和注意力计算）。</p>
-<ul>
-<li>全部虚拟槽位都指向保留页 <code>SCRATCH_PAGE = 0</code>；</li>
-<li><strong>关键细节</strong>：这 3 个虚拟请求的槽内写入偏移必须设为<strong>互不相同的 <code>0, 1, 2</code></strong>（在 <code>_run_flash_attn</code> 中为 <code>self.scratch * self.page_size + torch.arange(n_pad)</code>；在 <code>_run_flashinfer</code> 中为 <code>positions.extend(range(n_pad))</code>）。否则，多个线程束在并行执行 <code>index_copy_</code> 或 <code>append_paged_kv_cache</code> 时会对同一显存地址产生<strong>写竞争（Write Race）</strong>（尽管写入垃圾页不影响真实请求，但保持零数据竞争可避免非法内存行为与调试工具报错）。</li>
-</ul>
-<h3 id="3-flashinfer-图模式的两阶段协作与捕获区禁忌">3. FlashInfer 图模式的两阶段协作与捕获区禁忌</h3>
-<p>使用默认 <code>flashinfer</code> 后端时，如何把动态变化的页表塞进静态 CUDA Graph？<code>engine.py</code> 采用了精妙的<strong>图外规划 + 图内执行</strong>解耦：</p>
-<ul>
-<li><strong>初始化阶段</strong>：为每个桶 <code>bs</code> 预分配固定地址的索引张量 <code>kv_indptr</code>、<code>kv_indices</code>、<code>kv_last_page_len</code>、<code>positions</code>、<code>batch_indices</code>，并构造带 <code>use_cuda_graph=True</code> 的专属 <code>BatchDecodeWithPagedKVCacheWrapper</code>。</li>
-<li><strong>运行时每步 Decode</strong>：
+<h4>三大硬件不变量与实现细节</h4>
 <ol>
-<li><strong>图外</strong>：将本步页表数据原地 <code>.copy_()</code> 进 <code>bufs</code>，然后<strong>在图外调用 <code>wrapper.plan(...)</code></strong>——<code>plan()</code> 会计算好负载均衡分割表并写入 <code>self._fi_workspace</code> 与上述固定地址缓冲区；</li>
-<li><strong>图内</strong>：调用 <code>g[&quot;graph&quot;].replay()</code>，图内的 <code>append_paged_kv_cache</code> 与 <code>wrapper.run()</code> 直接从那些被 <code>plan()</code> 更新过的固定物理地址读取最新调度信息！</li>
+<li><strong>张量身份与显存池稳定</strong>：
+<ul>
+<li>每个分桶 <code>bs</code>（默认 <code>--cuda-graph-batch-sizes 1,2,4,8,16,32</code>）各自预分配固定输入张量，运行时仅用 <code>.copy_()</code>、<code>.zero_()</code>、<code>.fill_()</code> 原地覆写内容，绝不重新赋值替换张量引用。</li>
+<li>捕获全部 6 个桶时共享同一块 <code>self._mempool = torch.cuda.graph_pool_handle()</code>（<code>engine.py</code> 第 871、910、984 行），使各桶图复用同一片中间激活显存池，避免 6 倍激活显存浪费。</li>
+<li>越界安全兜底：<code>can_handle(B, max_pages)</code> 要求 <code>B &lt;= batch_sizes[-1]</code> 且 <code>max_pages &lt;= cuda_graph_max_pages</code>，超出任一阈值即透明回退到 <code>_paged_decode_eager()</code>。</li>
+</ul>
+</li>
+<li><strong>捕获区内绝对零 CPU↔GPU 同步</strong>：
+<ul>
+<li><code>Engine.__init__()</code> 在初始化阶段调用 <code>rotary_emb.preallocate(max_position)</code>，分页前向统一走无 <code>.item()</code> 同步的 <code>forward_indexed()</code>。</li>
+<li><code>sampler.py</code> 中的 <code>sample_token()</code> 包含每请求差异化的 <code>repetition_penalty</code>、Top-k/Top-p 及触发同步的 <code>.argmax().item()</code> / <code>torch.multinomial().item()</code>，必须严格留在 <code>graph.replay()</code> 之后、图外执行。</li>
+<li>与 <code>torch.compile</code> 叠加时，<strong>先编译、再跑 3 次 Warmup 前向 + <code>torch.cuda.synchronize()</code>、最后捕获</strong>（<code>engine.py</code> 第 904–912、978–986 行），确保 Triton 编译与缓存分配在捕获前全部收敛。</li>
+</ul>
+</li>
+<li><strong>双后端如何把动态页表塞进静态图</strong>：
+<ul>
+<li><strong><code>flash_attn</code> 路径</strong>：捕获固定形状 <code>(bs, max_pages)</code> 的 <code>block_table</code> 与 <code>(bs + 1,)</code> 的 <code>cu</code>；运行时图外原地更新 <code>g[&quot;slot_mapping&quot;]</code>、<code>g[&quot;cu&quot;]</code>、<code>g[&quot;page_table&quot;]</code>，随后直接 <code>replay()</code>。</li>
+<li><strong><code>flashinfer</code> 路径（图外规划 + 图内执行两阶段解耦）</strong>：初始化时为每个桶 <code>bs</code> 创建带 <code>use_cuda_graph=True</code> 的专属 <code>BatchDecodeWithPagedKVCacheWrapper</code>，将固定地址的 <code>kv_indptr</code>、<code>kv_indices</code>、<code>kv_last_page_len</code> 绑定给该 wrapper，并在捕获期以最坏情况（每请求占满 <code>max_pages</code> 个 <code>SCRATCH_PAGE</code>）完成一次 <code>plan()</code> + 3 次预热 + 图录制。运行时每步 Decode：
+<ol>
+<li><strong>图外</strong>：将本步实时 CSR 页表 <code>.copy_()</code> 进 <code>bufs</code>，并在图外调用 <code>wrapper.plan(...)</code>——<code>plan()</code> 会把最新的分块负载均衡调度表写入固定地址的 <code>self._fi_workspace</code> 与绑定缓冲区；</li>
+<li><strong>图内</strong>：<code>g[&quot;graph&quot;].replay()</code> 中的 <code>append_paged_kv_cache</code> 与 <code>wrapper.run()</code> 直接从这些地址不变的缓冲区读取本步最新调度信息！</li>
 </ol>
 </li>
 </ul>
-<div class="callout"><p><strong>Engineering Takeaway：叠加 <code>torch.compile</code> 与 <code>CUDA Graph</code> 的四大边界铁律</strong><br/></p>
+</li>
+</ol>
+<div class="intuition-box">
+<div class="box-label">高阶源码审计 · `CudaGraphRunner` 中的两处隐蔽边界条件</div>
 <ol>
-<li><strong>先编译预热、再捕获</strong>：在 <code>_capture_flashinfer</code> / <code>_capture_flash_attn</code> 录制前必须运行至少 3 次预热前向（<code>for _ in range(3):</code>），确保 <code>torch.compile</code> 完成所有子模块的 Triton 编译并将输出缓冲稳定下来。<br/></li>
-<li><strong>RoPE 必须走 <code>forward_indexed()</code></strong>：已在 <code>Engine.<strong>init</strong></code> 阶段通过 <code>rotary_emb.preallocate(max_position)</code> 一次性铺满正余弦表；图内严禁出现任何 <code>.item()</code> 同步。<br/></li>
-<li><strong>采样留在图外</strong>：<code>sampler.py</code> 中的温度缩放、Top-k/Top-p 与 <code>torch.multinomial().item()</code> 必须在 <code>graph.replay()</code> 返回 <code>logits[0, :B]</code> 之后执行。<br/></li>
-<li><strong>固定 <code>max_seqlen_k = max_position</code></strong>：在 FlashAttention 变长元数据中钉死上限，避免随着 <code>cache_seq_len</code> 增长触发编译重追踪。</li>
+<li>
+<p><strong>无竞态填充偏移的数学前置约束（<code>n_pad &lt; page_size</code>）</strong>：
+当实际批大小 $B < \text{bs}$ 时，多出的 $n_{\text{pad}} = \text{bs} - B$ 个虚拟槽位必须写入 <code>SCRATCH_PAGE = 0</code> 上<strong>互不相同的页内偏移</strong> <code>0, 1, ..., n_pad - 1</code>（<code>engine.py</code> 第 1050 行 <code>self.scratch * self.page_size + torch.arange(n_pad)</code> 与第 1094 行 <code>positions.extend(range(n_pad))</code>），以防并行散射线程束对同一地址产生写竞争（Write Race）。但请注意其隐含约束：</p>
+<p>\[
+   \max_{\text{相邻桶 }(b_{k-1}, b_k)} (b_k - b_{k-1} - 1) \;<\; \text{page\_size}
+   \]</p>
+<p>对于默认桶 <code>[1, 2, 4, 8, 16, 32]</code>，最大填充数出现在 $B = 17, \text{bs} = 32$ 时，即 $n_{\text{pad}} = 15$，因此 <code>page_size &gt;= 16</code> 是安全底线；若人为把 <code>--page-size</code> 设小到 <code>8</code> 或拉大桶间距使 $n_{\text{pad}} \ge \text{page\_size}$，则 <code>0 * page_size + offset</code> 会<strong>溢出第 0 号保留页并覆写第 1 号真实用户页的 KV 缓存</strong>！</p>
+</li>
+<li>
+<p><strong><code>--cuda-graph-max-pages</code> 默认值为 <code>32</code> 导致长序列静默回退</strong>：
+查看 <code>miniengine/__main__.py</code> 第 137 行与 <code>engine.py</code> 第 82 行：<code>--cuda-graph-max-pages</code> 默认为 <strong><code>32</code></strong>。当使用官方推荐的 <code>--page-size 32</code> 时，CUDA Graph 支持的单请求最大上下文长度为 $32 \times 32 = 1024\text{ tokens}$。在默认 <code>bench_serving --input-len 1024 --output-len 512</code>（峰值 $1536\text{ tokens} = 48$ 页）评测中，<strong>每条请求只要生成第 1 个输出 Token 就会超出 32 页上限</strong>，触发 <code>can_handle(B, max_pages=33) == False</code>，整批 Decode 静默退化回 Eager 执行！因此评测 <code>--page-size 32 --cuda-graph</code> 时，务必显式调大 <code>--cuda-graph-max-pages 64</code>（或更大）以覆盖完整 <code>input_len + output_len</code>。</p>
+</li>
 </ol>
 </div>
+<p><strong>CUDA Graph 达标线</strong>：相对 <code>paged + torch.compile</code>，在<strong>吞吐量与延迟上均再实现 $\ge 20\%$ 提升</strong>。</p>
 <hr>
-<h2 id="深度推导与排错实战练习">深度推导与排错实战练习</h2>
-<details class="problem-details"><summary>练习 1：KV 显存池容量核算与 <code>--page-size</code> 碎片量化分析</summary><div class="details-body"><p><strong>题目</strong>：假设你在单张 <strong>NVIDIA L4 (24 GB)</strong> 上运行 <strong><code>Qwen/Qwen3-8B</code></strong>（$L=36, H_{kv}=8, d_h=128$, BF16 权重占 <code>16.4 GB</code>），设置 <code>--mem-fraction-static 0.85</code>。</p>
+<h2 id="六运行命令cli-参数清单与评测交付规范">六、运行命令、CLI 参数清单与评测交付规范</h2>
+<h3 id="61-标准启动与基准评测命令">6.1 标准启动与基准评测命令</h3>
+<pre><code class="hljs language-bash"><span class="hljs-comment"># 1. Milestone 1 基线（对照精度与吞吐基准）</span>
+python -m miniengine --model Qwen/Qwen3-8B --dtype bfloat16 --mode batched
+
+<span class="hljs-comment"># 2. Milestone 2 必选配置：Paged KV + torch.compile</span>
+python -m miniengine --model Qwen/Qwen3-8B --dtype bfloat16 \
+    --mode paged --mem-fraction-static 0.85 \
+    --page-size 32 --torch-compile
+
+<span class="hljs-comment"># 3. 叠加加分项：手动分桶 CUDA Graphs（注意为 1024+512 负载放宽 --cuda-graph-max-pages）</span>
+python -m miniengine --model Qwen/Qwen3-8B --dtype bfloat16 \
+    --mode paged --mem-fraction-static 0.85 \
+    --page-size 32 --torch-compile \
+    --cuda-graph --cuda-graph-batch-sizes 1,2,4,8,16,32 \
+    --cuda-graph-max-pages 64
+
+<span class="hljs-comment"># 4. 精度门禁基准（验证 paged 与 paged + torch.compile 相对 M1 无退化）</span>
+python -m benchmark.bench_accuracy --dataset mmlu --num-samples 200
+python -m benchmark.bench_accuracy --dataset gsm8k --num-samples 100
+
+<span class="hljs-comment"># 5. 吞吐与延迟基准（默认 1024 in / 512 out, randomness=0.5, conc=1..32）</span>
+python -m benchmark.bench_serving --concurrencies 1,2,4,8,16,32
+</code></pre>
+<h3 id="62-完整-cli-参数对照表">6.2 完整 CLI 参数对照表</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数标志</th>
+<th style="text-align:center">要求等级</th>
+<th style="text-align:center">参考代码默认值</th>
+<th style="text-align:left">工程语义与配置要点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>--mode paged</code></td>
+<td style="text-align:center">必选</td>
+<td style="text-align:center"><code>paged</code></td>
+<td style="text-align:left">启用静态分页 KV 池 + 打包 Prefill + PagedAttention Decode 路径</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--mem-fraction-static</code></td>
+<td style="text-align:center">必选</td>
+<td style="text-align:center"><code>None</code></td>
+<td style="text-align:left">静态张量（模型权重 + KV 池）占 GPU 总显存比例；L4 跑 Qwen3-8B 建议 <code>0.85</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--page-size</code></td>
+<td style="text-align:center">必选</td>
+<td style="text-align:center"><code>256</code>（评测用 <code>32</code>）</td>
+<td style="text-align:left">每页 Token 数；<code>flashinfer</code> 支持任意页大小，<code>flash_attn</code> 2.x 要求 <code>% 256 == 0</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--torch-compile</code></td>
+<td style="text-align:center">必选</td>
+<td style="text-align:center"><code>False</code></td>
+<td style="text-align:left">逐层对 <code>mlp</code>、<code>input/post_attention_layernorm</code>、<code>q_norm</code>、<code>k_norm</code> 开启 <code>dynamic=True</code> 编译</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--cuda-graph</code></td>
+<td style="text-align:center">加分项</td>
+<td style="text-align:center"><code>False</code></td>
+<td style="text-align:left">启用 <code>CudaGraphRunner</code> 分桶捕获与回放（强依赖 <code>--mode paged</code>）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--cuda-graph-batch-sizes</code></td>
+<td style="text-align:center">加分项</td>
+<td style="text-align:center"><code>1,2,4,8,16,32</code></td>
+<td style="text-align:left">逗号分隔的 CUDA Graph 分桶批大小列表</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--cuda-graph-max-pages</code></td>
+<td style="text-align:center">引擎扩展</td>
+<td style="text-align:center"><code>32</code></td>
+<td style="text-align:left">单请求捕获图页表上限；小页大小长上下文场景务必调大（如 <code>64</code> / <code>128</code>）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--attention-backend</code></td>
+<td style="text-align:center">引擎扩展</td>
+<td style="text-align:center"><code>flashinfer</code></td>
+<td style="text-align:left">选择 <code>flashinfer</code>（默认）或 <code>flash_attn</code> 分页注意力内核</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--flashinfer-workspace-mb</code></td>
+<td style="text-align:center">引擎扩展</td>
+<td style="text-align:center"><code>128</code></td>
+<td style="text-align:left">FlashInfer <code>BatchPrefill/Decode</code> 共享工作区字节数（MB）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--kv-pool-gb</code> / <code>--activation-reserve-gb</code></td>
+<td style="text-align:center">引擎扩展</td>
+<td style="text-align:center"><code>None</code> / <code>4.0</code></td>
+<td style="text-align:left">显式覆盖 KV 池大小 / 未设静态比例时的回退激活预留显存</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--max-position</code></td>
+<td style="text-align:center">引擎扩展</td>
+<td style="text-align:center"><code>16384</code></td>
+<td style="text-align:left">预分配 RoPE 正余弦表上限及 FlashAttention 钉死的 <code>max_seqlen_k</code></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="63-gradescope-pdf-报告与达标线清单">6.3 Gradescope PDF 报告与达标线清单</h3>
+<p>所有评测结果须统一在 <strong>NVIDIA L4 GPU + <code>Qwen/Qwen3-8B</code></strong> 上采集并附完整终端截图：</p>
 <ol>
-<li>若分别采用 <code>--page-size 16</code>、<code>--page-size 32</code> 与 <code>--page-size 128</code>，各可获得多少<strong>可用物理页</strong>与<strong>最大 Token 容量</strong>？</li>
-<li>若当前服务稳定运行在并发度 <code>concurrency = 16</code>，所有请求均为 <code>1024 input + 512 output</code>（即最终长度 <code>1536</code> tokens，恰好能被 16/32/128 整除），但在某一瞬间 16 条请求恰好均匀处于 <code>[1024, 1535]</code> 的随机生成进度，请估算三种页大小下的<strong>平均尾部内部碎片（tokens 与 MiB）</strong>，以及池子能否同时容纳这 16 条满长度请求？</li>
+<li><strong>精度回归门禁（Accuracy）</strong>：在 MMLU（<code>--num-samples 200</code>）和/或 GSM8K（<code>--num-samples 100</code>）上运行 <code>bench_accuracy</code>，证明 <code>paged</code> 与 <code>paged + torch.compile</code> 在统计噪声范围内与 Milestone 1 <code>batched</code> 一致。</li>
+<li><strong>四档阶梯吞吐与延迟基准（Throughput &amp; Latency）</strong>：每张 <code>bench_serving</code> 截图须完整呈现 <strong>TTFT p50/p99</strong>、<strong>TPOT p50/p99</strong> 与 <strong>Generation Throughput (tok/s)</strong>：
+<ul>
+<li>Milestone 1 <code>batched</code> 基线；</li>
+<li>Milestone 2 <code>paged</code>（达标线：<strong>$\ge 2\times$ 吞吐</strong> 相对 <code>batched</code>）；</li>
+<li><code>paged + torch.compile</code>（达标线：<strong>$\ge 10\%$ 吞吐与延迟双提升</strong> 相对 <code>paged</code>）；</li>
+<li><code>paged + torch.compile + cuda-graph</code>（加分项达标线：<strong>$\ge 20\%$ 吞吐与延迟双提升</strong> 相对 <code>paged + torch.compile</code>）。</li>
+</ul>
+</li>
+<li><strong>页大小对照实验（Page-size Comparison）</strong>：在两组不同 <code>--page-size</code>（如 <code>16</code> vs. <code>128</code>）下运行 <code>bench_serving</code> 并分析碎片、页表体积与解码速度权衡。</li>
+<li><strong>书面剖析两板块</strong>：① <strong>设计与实现</strong>（存储布局、空闲链表、页表格式、Prefill/Decode 接入、编译切分点、CUDA Graph 结构）；② <strong>性能收益来源归因</strong>（逐项把实测 TTFT / TPOT / 吞吐数字映射回所消除的物理瓶颈）。</li>
+</ol>
+<div class="takeaway">
+<p><strong>Milestone 2 核心工程结论</strong>：静态预分配 <code>KVMemoryPool</code> 并非单纯为了省去 <code>torch.cat</code> 拷贝，它同时交付了三项解锁现代推理引擎的底层原语——<strong>确定性的显存容量边界</strong>、<strong>可被 <code>flashinfer</code> / <code>flash_attn</code> 零拷贝寻址的 NHD 离散页池</strong>，以及<strong>全生命周期恒定的设备虚拟指针</strong>。只有建立在指针稳定性之上，选择性 <code>torch.compile</code> 与分桶 <code>CudaGraphRunner</code> 才能安全叠加，把自回归 Decode 推向 GPU 硬件带宽与算力的真实极限。</p>
+</div>
+<hr>
+<h2 id="七深度推导与源码排错实战练习">七、深度推导与源码排错实战练习</h2>
+<details class="problem-details"><summary>练习 1：L4 + Qwen3-8B 显存池容量核算与 <code>--page-size</code> 碎片量化</summary><div class="details-body"><p><strong>题目</strong>：在单张 <strong>NVIDIA L4 (24 GB)</strong> 上部署 <strong><code>Qwen/Qwen3-8B</code></strong>（$L=36, H_{\text{kv}}=8, d_h=128$, BF16 权重及 CUDA 上下文占 <code>16.4 GB</code>），设置 <code>--mem-fraction-static 0.85</code>。</p>
+<ol>
+<li>分别采用 <code>--page-size 16</code>、<code>32</code>、<code>128</code> 与 <code>256</code> 时，各可获得多少<strong>可用物理页</strong>与<strong>最大 Token 容量</strong>？</li>
+<li>当 <code>concurrency = 16</code> 且每条请求最终长度为 <code>1024 + 512 = 1536</code> tokens，在稳态随机生成进度下估算四种页大小的<strong>期望尾部内部碎片（tokens 与 MiB）</strong>，并判断并发升至 <code>20</code> 时是否能全量并发容纳？</li>
 </ol>
 <p><strong>解答与推导</strong>：</p>
 <ol>
 <li><strong>显存预算与可用页数</strong>：
 <ul>
-<li>可用 KV 字节预算：$\text{Bytes}_{\text{budget}} = 24 \times 10^9 \times 0.85 - 16.4 \times 10^9 = 4.0 \times 10^9\text{ B}$。</li>
-<li>单 token KV 占 $147{,}456\text{ B}$（$144\text{ KiB}$）。</li>
-<li><code>--page-size 16</code>：单页 $= 16 \times 147{,}456 = 2{,}359{,}296\text{ B}$（$2.25\text{ MiB}$）。总页数 $\lfloor 4\times 10^9 / 2{,}359{,}296 \rfloor = 1695$ 页，减去 <code>SCRATCH_PAGE=0</code> 得 <strong>1,694 可用页</strong>，容量 $= 1694 \times 16 = 27{,}104\text{ tokens}$。</li>
-<li><code>--page-size 32</code>：单页 $= 4{,}718{,}592\text{ B}$（$4.5\text{ MiB}$）。总页数 $847$ 页，减去保留页得 <strong>846 可用页</strong>，容量 $= 846 \times 32 = 27{,}072\text{ tokens}$。</li>
-<li><code>--page-size 128</code>：单页 $= 18{,}874{,}368\text{ B}$（$18\text{ MiB}$）。总页数 $211$ 页，减去保留页得 <strong>210 可用页</strong>，容量 $= 210 \times 128 = 26{,}880\text{ tokens}$。</li>
+<li>静态预算 $= 24 \times 10^9 \times 0.85 = 20.4 \times 10^9\text{ B}$，扣除 <code>16.4 GB</code> 得 $\text{Bytes}_{\text{budget}} = 4.0 \times 10^9\text{ B}$。</li>
+<li>单 Token KV $= 2 \times 36 \times 8 \times 128 \times 2 = 147{,}456\text{ B} = 144\text{ KiB}$。</li>
+<li>$P = 16$：单页 $= 2{,}359{,}296\text{ B}$ ($2.25\text{ MiB}$)，总页 $\lfloor 4\times 10^9 / 2{,}359{,}296 \rfloor = 1{,}695$，扣除 <code>SCRATCH_PAGE = 0</code> 得 <strong>$1{,}694$ 可用页</strong>，容量 $= 27{,}104\text{ tokens}$。</li>
+<li>$P = 32$：单页 $= 4{,}718{,}592\text{ B}$ ($4.50\text{ MiB}$)，总页 $847$，<strong>$846$ 可用页</strong>，容量 $= 27{,}072\text{ tokens}$。</li>
+<li>$P = 128$：单页 $= 18{,}874{,}368\text{ B}$ ($18.0\text{ MiB}$)，总页 $211$，<strong>$210$ 可用页</strong>，容量 $= 26{,}880\text{ tokens}$。</li>
+<li>$P = 256$：单页 $= 37{,}748{,}736\text{ B}$ ($36.0\text{ MiB}$)，总页 $105$，<strong>$104$ 可用页</strong>，容量 $= 26{,}624\text{ tokens}$。</li>
 </ul>
 </li>
-<li><strong>尾部内部碎片与 16 并发准入检验</strong>：
+<li><strong>期望尾部碎片与并发上限</strong>：
 <ul>
-<li>随机进度下每条请求尾页平均浪费 $\frac{P - 1}{2}$ 个槽位：
+<li>代入 $\mathbb{E}[W_{\text{total}}] = B \cdot \frac{P-1}{2}$（$B = 16$）：
 <ul>
-<li>$P = 16$：平均每条浪费 $7.5$ tokens $\implies$ 16 条共浪费 $120$ tokens（$\approx 16.9\text{ MiB}$）。</li>
-<li>$P = 32$：平均每条浪费 $15.5$ tokens $\implies$ 16 条共浪费 $248$ tokens（$\approx 34.9\text{ MiB}$）。</li>
-<li>$P = 128$：平均每条浪费 $63.5$ tokens $\implies$ 16 条共浪费 $1{,}016$ tokens（$\approx 142.9\text{ MiB}$）。</li>
+<li>$P = 16$：$16 \times 7.5 = 120\text{ tok}$（$16.9\text{ MiB}$）；</li>
+<li>$P = 32$：$16 \times 15.5 = 248\text{ tok}$（$34.9\text{ MiB}$）；</li>
+<li>$P = 128$：$16 \times 63.5 = 1{,}016\text{ tok}$（$142.9\text{ MiB}$）；</li>
+<li>$P = 256$：$16 \times 127.5 = 2{,}040\text{ tok}$（$286.9\text{ MiB}$）。</li>
 </ul>
 </li>
-<li><strong>容量验证</strong>：16 条满长请求总需求为 $16 \times 1536 = 24{,}576\text{ tokens}$。在三种页大小下，$24{,}576$ 均小于可用总容量（$26{,}880 \sim 27{,}104$），因此均可安全容纳；但若并发升至 20（需求 $30{,}720\text{ tokens}$），则必然触发准入等待（若未修 <code>scheduler.py</code> 第 204 行累加器则会直接抛 <code>KV pool exhausted</code>）。</li>
+<li><strong>并发验算</strong>：16 条满长请求共需 $16 \times 1536 = 24{,}576\text{ tokens}$，在四种页大小下均小于可用总容量（$26{,}624 \sim 27{,}104$），可安全并发；若并发增至 20（需 $30{,}720\text{ tokens}$），则必然超出 KV 池硬上限，必须通过准入控流排队（若未修复 <code>scheduler.py</code> 第 204 行的 <code>reserved_pages</code> 累加器则会直接抛出 <code>KV pool exhausted</code>）。</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>练习 2：FlashAttention <code>cu_seqlens_q</code> / <code>cu_seqlens_k</code> 与 <code>slot_mapping</code> 索引排错</summary><div class="details-body"><p><strong>题目</strong>：一名同学在自己实现 <code>flash_attn_varlen_func</code> 分页解码时写了如下四行代码，结果模型在单请求下输出看似正常，但并发大于 1 时 MMLU 准确率从 72% 暴跌至 15%。请逐行定位其中隐藏的 <strong>3 个索引 Bug</strong>：</p>
-<pre><code class="hljs language-python"><span class="hljs-comment"># 错误代码片段（Paged Decode，批大小 B，页大小 ps）</span>
+<details class="problem-details"><summary>练习 2：双后端 PagedAttention 索引排错（4 处隐蔽 Bug）</summary><div class="details-body"><p><strong>题目</strong>：下面是一段混写 <code>flash_attn</code> 与 <code>flashinfer</code> 分页解码元数据的错误代码片段。单请求短序列下看似能吐字，但在长序列或高并发下 MMLU 准确率断崖式下跌。请逐行找出全部 <strong>4 个索引 Bug</strong>：</p>
+<pre><code class="hljs language-python"><span class="hljs-comment"># 错误片段 A：flash_attn 分页解码元数据</span>
 cu_q = _cu_seqlens([<span class="hljs-number">1</span>] * B, device)
 cu_k = _cu_seqlens([s.cache_seq_len <span class="hljs-keyword">for</span> s <span class="hljs-keyword">in</span> states], device)        <span class="hljs-comment"># Bug 1</span>
 slot_mapping = _to_long(
-    [(s.page_table[-<span class="hljs-number">1</span>]) * ps + (s.cache_seq_len - <span class="hljs-number">1</span>) % ps            <span class="hljs-comment"># Bug 2</span>
+    [s.page_table[-<span class="hljs-number">1</span>] * ps + (s.cache_seq_len - <span class="hljs-number">1</span>) % ps              <span class="hljs-comment"># Bug 2</span>
      <span class="hljs-keyword">for</span> s <span class="hljs-keyword">in</span> states], device
 )
 position_ids = _to_long([s.cache_seq_len - <span class="hljs-number">1</span> <span class="hljs-keyword">for</span> s <span class="hljs-keyword">in</span> states], device).unsqueeze(<span class="hljs-number">0</span>)  <span class="hljs-comment"># Bug 3</span>
+
+<span class="hljs-comment"># 错误片段 B：flashinfer 尾页长度计算（new_lens = [s.cache_seq_len + 1 for s in states]）</span>
+kv_last_page_len = torch.tensor([n % ps <span class="hljs-keyword">for</span> n <span class="hljs-keyword">in</span> new_lens], dtype=torch.int32, device=device)  <span class="hljs-comment"># Bug 4</span>
 </code></pre>
 <p><strong>解答与排查</strong>：</p>
 <ol>
-<li><strong>Bug 1（<code>cu_seqlens_k</code> 漏算新写入的当前 token）</strong>：在进入 Attention 之前，<code>index_copy_</code> 刚刚把当前正在解码的这个新 token 的 K/V 写入到了池中第 <code>s.cache_seq_len</code> 号逻辑位置，因此注意力需要读取的总 KV 长度是 <strong><code>s.cache_seq_len + 1</code></strong>（历史缓存 <code>0 .. cache_seq_len - 1</code> 加上当前新 token）。漏掉 <code>+ 1</code> 会导致新 token 无法Attend 到自己（且因 <code>causal=True</code> 对齐最右侧，整个 <code>cu_k</code> 区间错位，把末尾有效 token 截断或错映射到下一条请求）。正确写法：<code>[s.cache_seq_len + 1 for s in states]</code>。</li>
-<li><strong>Bug 2（<code>slot_mapping</code> 使用 <code>cache_seq_len - 1</code> 覆写了上一个历史 token）</strong>：<code>s.cache_seq_len</code> 是<strong>已经完成计算并存入池中的 token 数量</strong>（下标占用了 <code>0 .. s.cache_seq_len - 1</code>）。新 token 应当写入的逻辑下标正是 <strong><code>s.cache_seq_len</code></strong>！写成 <code>s.cache_seq_len - 1</code> 会直接把上一步刚刚生成的 K/V 覆盖擦除；而且当恰好跨页时（<code>s.cache_seq_len % ps == 0</code>），<code>s.page_table[-1]</code> 已经是新分配的空白页，却用 <code>(cache_seq_len - 1) % ps = ps - 1</code> 写到了新页的最后一格！正确写法：<code>s.page_table[s.cache_seq_len // ps] * ps + s.cache_seq_len % ps</code>（与 <code>engine.py</code> 第 715 行一致）。</li>
-<li><strong>Bug 3（RoPE <code>position_ids</code> 偏移少 1）</strong>：同理，历史第 $0 \dots \text{cache\_seq\_len}-1$ 个 token 已编码位置 $0 \dots \text{cache\_seq\_len}-1$，当前新 token 的绝对位置编码必须是 <strong><code>s.cache_seq_len</code></strong>，写成 <code>cache_seq_len - 1</code> 会让连续两个 token 拥有完全相同的旋转位置编码，严重破坏序列相对位置关系导致乱码。</li>
+<li><strong>Bug 1（<code>cu_seqlens_k</code> 漏算当前新 Token）</strong>：<code>index_copy_</code> 在进入注意力内核前已将本步新 Token 写入逻辑位置 <code>s.cache_seq_len</code>，因此 Attention 需要覆盖的总 KV 长度是 <strong><code>s.cache_seq_len + 1</code></strong>（历史 <code>0 .. cache_seq_len - 1</code> 加上当前自身）。少加 1 会让新 Token 无法 Attend 到自己，且在 <code>causal=True</code> 右对齐语义下造成整个区间错位。正确：<code>[s.cache_seq_len + 1 for s in states]</code>。</li>
+<li><strong>Bug 2（<code>slot_mapping</code> 用 <code>cache_seq_len - 1</code> 覆写历史 Token 且跨页错位）</strong>：<code>s.cache_seq_len</code> 表示已存入池中的 Token 数（占用下标 <code>0 .. cache_seq_len - 1</code>），新 Token 必须写入逻辑位置 <strong><code>s.cache_seq_len</code></strong>。写成 <code>cache_seq_len - 1</code> 会覆写上一步的 K/V；更糟的是当刚跨入新页（<code>cache_seq_len % ps == 0</code>）时，<code>s.page_table[-1]</code> 已是空白新页，<code>(cache_seq_len - 1) % ps = ps - 1</code> 会把新 Token 写进空白页最后一格！正确：<code>s.page_table[s.cache_seq_len // ps] * ps + s.cache_seq_len % ps</code>。</li>
+<li><strong>Bug 3（RoPE <code>position_ids</code> 偏移少 1）</strong>：历史 Token 已编码位置 <code>0 .. cache_seq_len - 1</code>，当前新 Token 的绝对位置必须是 <strong><code>s.cache_seq_len</code></strong>；少 1 会导致相邻两个 Token 共享相同旋转相位，破坏序列位置关系。</li>
+<li><strong>Bug 4（FlashInfer <code>kv_last_page_len</code> 在满页时归零）</strong>：当 <code>new_len</code> 恰好是页大小 <code>ps</code> 的整数倍（如 $n = 32, \text{ps} = 32$）时，<code>n % ps == 0</code>，FlashInfer 会误判最后一页有效长度为 0，整整丢弃最近的 <code>ps</code> 个历史 Token。正确写法为 <strong><code>((n - 1) % ps) + 1</code></strong>（对应 <code>engine.py</code> 第 619、756 行）。</li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>练习 3：CUDA Graph 捕获与回放正确性审计</summary><div class="details-body"><p><strong>题目</strong>：检查以下简化版 <code>CudaGraphRunner</code> 实现是否存在导致<strong>捕获失败、静默精度退化或显存竞争</strong>的问题（共 4 处）：</p>
+<details class="problem-details"><summary>练习 3：<code>CudaGraphRunner</code> 捕获与回放 5 处缺陷审计</summary><div class="details-body"><p><strong>题目</strong>：审阅以下简化版 <code>CudaGraphRunner</code>，指出其中导致<strong>捕获崩溃、输出全错、数据竞争或性能静默回退</strong>的 <strong>5 处工程缺陷</strong>：</p>
 <pre><code class="hljs language-python"><span class="hljs-keyword">class</span> <span class="hljs-title class_">BrokenCudaGraphRunner</span>:
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, engine, batch_sizes=[<span class="hljs-number">1</span>, <span class="hljs-number">2</span>, <span class="hljs-number">4</span>, <span class="hljs-number">8</span>, <span class="hljs-number">16</span>, <span class="hljs-number">32</span>], max_pages=<span class="hljs-number">32</span></span>):
+        <span class="hljs-variable language_">self</span>.engine, <span class="hljs-variable language_">self</span>.batch_sizes, <span class="hljs-variable language_">self</span>.max_pages = engine, batch_sizes, max_pages
+        <span class="hljs-variable language_">self</span>.graphs = {}
+
     <span class="hljs-keyword">def</span> <span class="hljs-title function_">capture</span>(<span class="hljs-params">self, bs: <span class="hljs-built_in">int</span></span>):
         ids = torch.zeros(<span class="hljs-number">1</span>, bs, dtype=torch.long, device=<span class="hljs-string">&quot;cuda&quot;</span>)
         pos = torch.zeros(<span class="hljs-number">1</span>, bs, dtype=torch.long, device=<span class="hljs-string">&quot;cuda&quot;</span>)
-        slot = torch.zeros(bs, dtype=torch.long, device=<span class="hljs-string">&quot;cuda&quot;</span>)  <span class="hljs-comment"># 全部填 0</span>
+        slot = torch.zeros(bs, dtype=torch.long, device=<span class="hljs-string">&quot;cuda&quot;</span>)  <span class="hljs-comment"># 缺陷 C</span>
         <span class="hljs-comment"># ... 省略 cu, pt 初始化 ...</span>
-        graph = torch.cuda.CUDAGraph()
+        graph = torch.cuda.CUDAGraph()                           <span class="hljs-comment"># 缺陷 B</span>
         <span class="hljs-keyword">with</span> torch.cuda.graph(graph):
             logits, _ = <span class="hljs-variable language_">self</span>.engine.model(ids, pos, kv_pool_caches=..., slot_mapping=slot, ...)
-            next_tok = sample_token(logits[<span class="hljs-number">0</span>, <span class="hljs-number">0</span>:<span class="hljs-number">1</span>], ...)          <span class="hljs-comment"># 问题 D</span>
+            next_tok = sample_token(logits[<span class="hljs-number">0</span>, <span class="hljs-number">0</span>:<span class="hljs-number">1</span>], ...)         <span class="hljs-comment"># 缺陷 D</span>
         <span class="hljs-variable language_">self</span>.graphs[bs] = (graph, ids, pos, slot, logits, next_tok)
 
     <span class="hljs-keyword">def</span> <span class="hljs-title function_">run</span>(<span class="hljs-params">self, requests, states</span>):
         B = <span class="hljs-built_in">len</span>(requests)
         bs = <span class="hljs-built_in">next</span>(b <span class="hljs-keyword">for</span> b <span class="hljs-keyword">in</span> <span class="hljs-variable language_">self</span>.batch_sizes <span class="hljs-keyword">if</span> b &gt;= B)
         graph, ids, pos, slot, logits, _ = <span class="hljs-variable language_">self</span>.graphs[bs]
-        ids = _to_long([r.output_ids[-<span class="hljs-number">1</span>] <span class="hljs-keyword">for</span> r <span class="hljs-keyword">in</span> requests], <span class="hljs-string">&quot;cuda&quot;</span>).unsqueeze(<span class="hljs-number">0</span>)  <span class="hljs-comment"># 问题 A</span>
+        ids = _to_long([r.output_ids[-<span class="hljs-number">1</span>] <span class="hljs-keyword">for</span> r <span class="hljs-keyword">in</span> requests], <span class="hljs-string">&quot;cuda&quot;</span>).unsqueeze(<span class="hljs-number">0</span>)  <span class="hljs-comment"># 缺陷 A</span>
         <span class="hljs-comment"># ...</span>
         graph.replay()
         <span class="hljs-keyword">return</span> logits[<span class="hljs-number">0</span>, :B]
 </code></pre>
 <p><strong>解答与审计</strong>：</p>
 <ol>
-<li><strong>问题 A（重绑定局部引用而非原地拷贝，打破地址不变量）</strong>：<code>ids = _to_long(...)</code> 仅在 Python 层创建了一个全新的 GPU 张量并重新赋值给局部变量 <code>ids</code>，录制在 <code>graph</code> 里的 <code>embed_tokens</code> 内核读取的依然是捕获时那块全零旧显存地址！因此 <code>graph.replay()</code> 每次都在重复推理全零 <code>token_id = 0</code>，输出彻底错误。<strong>修复</strong>：必须使用 <code>g[&quot;input_ids&quot;][0, :B].copy_(...)</code> 原地覆写捕获时绑定的张量。</li>
-<li><strong>问题 B（缺少捕获前 Warmup 与共享 <code>graph_pool_handle</code>）</strong>：代码中直接开启 <code>with torch.cuda.graph(graph):</code>，未执行预热前向（Warmup）。若叠加了 <code>torch.compile</code>，第一次进入前向会现场触发 Triton 编译与缓存分配，在捕获流中分配显存或执行非捕获允许的驱动 API 会直接报错崩溃；此外各桶未共享 <code>torch.cuda.graph_pool_handle()</code> 会造成多份中间激活显存冗余。</li>
-<li><strong>问题 C（<code>slot = torch.zeros(bs)</code> 导致填充槽位写竞争）</strong>：当 $B < \text{bs}$ 时，所有 <code>n_pad = bs - B</code> 个虚拟请求若全部写入 <code>slot = 0</code>（<code>SCRATCH_PAGE = 0</code> 的第 0 偏移），并行散射内核中多个 thread block 会同时对物理地址 <code>slot 0</code> 发起并发写，产生数据竞争（Write Race）。<strong>修复</strong>：按 <code>engine.py</code> 第 1050–1051 行，为第 $j$ 个填充槽分配独立偏移 <code>self.scratch * page_size + j</code>（前提：当桶大小不超过 <code>page_size</code> 时互不冲突；若 <code>bs &gt; page_size</code> 应注意保护）。</li>
-<li><strong>问题 D（将 <code>sample_token()</code> 放进捕获区）</strong>：<code>sampler.py</code> 内部会调用 <code>torch.multinomial(...).item()</code> 执行 GPU→CPU 同步，CUDA Graph 捕获期<strong>严格禁止</strong>任何流同步操作，会直接触发 <code>cudaErrorStreamCaptureUnsupported</code>；同时温度、Top-k/Top-p 参数因请求而异，采样必须留在 <code>graph.replay()</code> 之后、图外执行。</li>
+<li><strong>缺陷 A（局部重绑定破坏地址不变性）</strong>：<code>ids = _to_long(...)</code> 新建了另一块 GPU 张量并重绑定了 Python 局部变量 <code>ids</code>，而录制在 <code>graph</code> 内的 <code>embed_tokens</code> 内核读取的仍是捕获期那块全零旧显存地址，导致 <code>replay()</code> 永远在重复推理全零 <code>token_id</code>。修复：必须原地写入 <code>g[&quot;input_ids&quot;][0, :B].copy_(...)</code>。</li>
+<li><strong>缺陷 B（缺少 Warmup 前向与共享 <code>graph_pool_handle</code>）</strong>：未先运行 3 次预热前向 + <code>torch.cuda.synchronize()</code> 即直接捕获；一旦叠加 <code>torch.compile</code>，捕获流内现场触发 Triton 编译与缓存分配会直接报错。同时未给所有桶传入共享 <code>pool=torch.cuda.graph_pool_handle()</code>，导致 6 个桶各自冗余持有中间激活显存。</li>
+<li><strong>缺陷 C（<code>slot = 0</code> 写竞争与 <code>n_pad &lt; page_size</code> 边界）</strong>：所有填充槽位同时写入 <code>slot = 0</code> 会引发多线程束写竞争（Write Race）；修复应为 <code>self.scratch * page_size + torch.arange(n_pad)</code>，并确保最大桶间差 $n_{\text{pad}} < \text{page\_size}$（否则溢出至第 1 号真实页）。</li>
+<li><strong>缺陷 D（将 <code>sample_token()</code> 放进捕获区）</strong>：<code>sampler.py</code> 内部调用 <code>.item()</code> 同步 GPU→CPU，违反 CUDA Graph 零同步铁律，直接抛出 <code>cudaErrorStreamCaptureUnsupported</code>，且采样参数因请求而异，必须放在 <code>replay()</code> 之后、图外执行。</li>
+<li><strong>缺陷 E（<code>max_pages = 32</code> 在 <code>--page-size 32</code> + <code>1024/512</code> 基准下静默回退）</strong>：<code>32 × 32 = 1024</code> tokens，只要单请求在 1024 输入后生成第 1 个 Token（1025 tokens = 33 页），<code>can_handle(B, max_pages)</code> 就会返回 <code>False</code>，整个 Decode 静默回退到 Eager，导致 <code>cuda-graph</code> 实测加速比接近 0%。评测时必须调大 <code>--cuda-graph-max-pages 64</code>（或以上）。</li>
 </ol>
+</div></details>
+<details class="problem-details"><summary>练习 4：Gradescope 实验报告性能归因速查框架</summary><div class="details-body"><p>撰写报告的 <strong>Source of Performance Benefit</strong> 时，建议将每一级配置跃升的实测指标与底层物理机制一一对应：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">跃升阶段</th>
+<th style="text-align:left">重点观察指标变化</th>
+<th style="text-align:left">对应的硬件与系统第一性原理归因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong><code>batched</code> → <code>paged</code></strong>（目标 $\ge 2\times$ 吞吐）</td>
+<td style="text-align:left">高并发（<code>conc=8/16/32</code>）下 TTFT 大幅下降、TPOT 下降、并发不再 OOM</td>
+<td style="text-align:left">① 消除每步 <code>F.pad</code> + <code>torch.cat</code> 带来的 $O(B \cdot L_{\max})$ 显存反复分配与拷贝；② 无填充打包 Prefill 省去 $25\%$–$50\%$ 无效 GEMM，直接拉低 TTFT；③ <code>logits_indices</code> 压缩 Prefill 激活峰值，静态池锁死容量上限防止 OOM</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong><code>paged</code> → <code>paged + torch.compile</code></strong>（目标 $\ge 10\%$ 吞吐 &amp; 延迟）</td>
+<td style="text-align:left">全并发区间 TPOT 同步下降，中小并发改善最明显</td>
+<td style="text-align:left">逐层 4 处 <code>RMSNorm</code> 与 <code>SwiGLU</code> 融合为单个 Triton 内核，全模型削减约 900+ 次微小 Kernel 发射并消除中间激活 HBM 往返读写</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong><code>+ compile</code> → <code>+ cuda-graph</code></strong>（目标 $\ge 20\%$ 吞吐 &amp; 延迟）</td>
+<td style="text-align:left">低/中并发（<code>conc=1..16</code>）TPOT 陡降，生成吞吐显著跃升</td>
+<td style="text-align:left">将 36 层残余数百次 Python 调度与 <code>cudaLaunchKernel</code> 压缩为单次 <code>cudaGraphLaunch</code>，彻底消除 CPU 发射间隙与驱动调度抖动；注意确认 <code>--cuda-graph-max-pages</code> 未触发静默回退</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong><code>page_size = 16</code> vs. <code>128</code></strong></td>
+<td style="text-align:left">原始 TPOT 差异极小，极端高并发下小页可维持更高有效并发</td>
+<td style="text-align:left">碎片按 $\frac{P-1}{2}$ 线性缩放（$16 \to 7.5$ tok vs. $128 \to 63.5$ tok）；Decode 内核本身受限于全层权重 + KV 带宽，对页表长度轻微变化不敏感</td>
+</tr>
+</tbody>
+</table></div>
 </div></details>
 </article>
       
@@ -454,7 +816,7 @@ position_ids = _to_long([s.cache_seq_len - <span class="hljs-number">1</span> <s
         <a class="pager-card next" href="../milestone3-chunked-radix/"><span class="pager-dir">下一章 (M3 · L13) →</span><span class="pager-title">M3 Chunked Prefill 与 Radix</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#学习地图milestone-2-在全栈演进中的位置">学习地图：Milestone 2 在全栈演进中的位置</a></li><li class="toc-h2"><a href="#l4-24-gb-上-qwen3-8b-的精确显存预算推导">L4 (24 GB) 上 Qwen3-8B 的精确显存预算推导</a></li><li class="toc-h3"><a href="#1-模型结构与单-token-kv-体积">1. 模型结构与单 Token KV 体积</a></li><li class="toc-h3"><a href="#2---mem-fraction-static-085-下的页数与-token-容量">2. --mem-fraction-static 0.85 下的页数与 Token 容量</a></li><li class="toc-h3"><a href="#3---page-size-的内部碎片与页表权衡">3. --page-size 的内部碎片与页表权衡</a></li><li class="toc-h2"><a href="#物理-kv-显存池页表与槽位映射图解">物理 KV 显存池、页表与槽位映射图解</a></li><li class="toc-h3"><a href="#1-page-major-nhd-物理布局与逻辑页表映射">1. Page-Major NHD 物理布局与逻辑页表映射</a></li><li class="toc-h3"><a href="#2-全局槽位映射公式slot-mapping">2. 全局槽位映射公式（Slot Mapping）</a></li><li class="toc-h2"><a href="#pagedattention-与无填充打包预填充代码全路径剖析">PagedAttention 与无填充打包预填充代码全路径剖析</a></li><li class="toc-h3"><a href="#1-无填充打包批量-prefillpagedbatchedprefill">1. 无填充打包批量 Prefill（paged_batched_prefill）</a></li><li class="toc-h3"><a href="#2-双后端元数据映射对照表">2. 双后端元数据映射对照表</a></li><li class="toc-h2"><a href="#为什么整模-torchcompile-会陷入重编译震荡">为什么整模 torch.compile 会陷入重编译震荡？</a></li><li class="toc-h3"><a href="#正确的选择性编译策略enginepy-第-205220-行">正确的选择性编译策略（engine.py 第 205–220 行）</a></li><li class="toc-h2"><a href="#为什么手动-cuda-graph-必须固定显存地址与分桶形状">为什么手动 CUDA Graph 必须固定显存地址与分桶形状？</a></li><li class="toc-h3"><a href="#1-静态固定地址缓冲区与分桶对齐">1. 静态固定地址缓冲区与分桶对齐</a></li><li class="toc-h3"><a href="#2-无竞态race-free的-scratchpage-填充偏移">2. 无竞态（Race-Free）的 SCRATCH_PAGE 填充偏移</a></li><li class="toc-h3"><a href="#3-flashinfer-图模式的两阶段协作与捕获区禁忌">3. FlashInfer 图模式的两阶段协作与捕获区禁忌</a></li><li class="toc-h2"><a href="#深度推导与排错实战练习">深度推导与排错实战练习</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一milestone-2-在-miniengine-全栈演进中的定位">一、Milestone 2 在 MiniEngine 全栈演进中的定位</a></li><li class="toc-h2"><a href="#二nvidia-l4-24-gb-上-qwen3-8b-的精确显存预算与碎片推导">二、NVIDIA L4 (24 GB) 上 Qwen3-8B 的精确显存预算与碎片推导</a></li><li class="toc-h3"><a href="#21-模型结构单-token-与单页-kv-体积">2.1 模型结构、单 Token 与单页 KV 体积</a></li><li class="toc-h3"><a href="#22-页大小---page-size-的内部碎片与页表权衡">2.2 页大小 --page-size 的内部碎片与页表权衡</a></li><li class="toc-h2"><a href="#三part-a静态分页显存池-kvmemorypool-与槽位寻址">三、Part A：静态分页显存池 KVMemoryPool 与槽位寻址</a></li><li class="toc-h3"><a href="#31-page-major-nhd-物理布局与-kvmemorypool-接口契约">3.1 Page-Major NHD 物理布局与 KVMemoryPool 接口契约</a></li><li class="toc-h3"><a href="#32-模式无关的状态隔离与全局槽位映射图解">3.2 模式无关的状态隔离与全局槽位映射图解</a></li><li class="toc-h2"><a href="#四part-b无填充打包-prefill-与双后端-pagedattention-剖析">四、Part B：无填充打包 Prefill 与双后端 PagedAttention 剖析</a></li><li class="toc-h3"><a href="#41-无填充打包-prefillpagedbatchedprefill与-logitsindices-显存裁剪">4.1 无填充打包 Prefill（paged_batched_prefill）与 logits_indices 显存裁剪</a></li><li class="toc-h3"><a href="#42-双注意力后端对比flashattn-vs-flashinfer">4.2 双注意力后端对比：flash_attn vs. flashinfer</a></li><li class="toc-h3"><a href="#43-源码深度审计schedulerpy-的同批页数超发陷阱">4.3 源码深度审计：scheduler.py 的同批页数超发陷阱</a></li><li class="toc-h2"><a href="#五part-c击穿-cpu-发射墙选择性-torchcompile-与手动分桶-cuda-graph">五、Part C：击穿 CPU 发射墙——选择性 torch.compile 与手动分桶 CUDA Graph</a></li><li class="toc-h3"><a href="#51-为什么整模-torchcompile-会反向退化而选择性编译有效">5.1 为什么整模 torch.compile 会反向退化，而选择性编译有效？</a></li><li class="toc-h3"><a href="#52-加分项手动分桶-cuda-graphcudagraphrunner">5.2 加分项：手动分桶 CUDA Graph（CudaGraphRunner）</a></li><li class="toc-h2"><a href="#六运行命令cli-参数清单与评测交付规范">六、运行命令、CLI 参数清单与评测交付规范</a></li><li class="toc-h3"><a href="#61-标准启动与基准评测命令">6.1 标准启动与基准评测命令</a></li><li class="toc-h3"><a href="#62-完整-cli-参数对照表">6.2 完整 CLI 参数对照表</a></li><li class="toc-h3"><a href="#63-gradescope-pdf-报告与达标线清单">6.3 Gradescope PDF 报告与达标线清单</a></li><li class="toc-h2"><a href="#七深度推导与源码排错实战练习">七、深度推导与源码排错实战练习</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>

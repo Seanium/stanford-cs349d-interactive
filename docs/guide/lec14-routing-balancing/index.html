@@ -76,137 +76,166 @@
           <a href="../../lec14-routing-balancing/">切换至完整精译版 →</a>
         </div>
       </header>
-      <article class="prose"><p>在 CS349D 的前 12 讲中，我们把注意力集中在<strong>单引擎 / 单模型集群的内部物理执行</strong>：如何通过 PagedAttention 消除显存碎片、用 Continuous Batching 消除填充气泡、用 PD 分离解耦 TTFT 与 TPOT、用 FlashAttention / FlashInfer 逼近 HBM 与 Tensor Core 硬件屋顶。从 <strong>Lecture 14（Load Balancing &amp; Routing）</strong>开始，课程正式进入<strong>集群控制面与多模型编排层（Cluster Control Plane &amp; Compound Orchestration）</strong>：当底层已经有 $N$ 个高性能推理引擎副本、且上层应用由多个异构模型协同完成时，请求该如何路由、负载该如何均衡？</p>
-<p>本精学版深入展开 Lecture 14 两篇必读论文——<strong>Preble</strong>（<code>arXiv:2407.00023</code>）与 <strong>LLMSELECTOR</strong>（<code>arXiv:2502.14815</code>）——背后的<strong>排队论临界推导、硬件级系统架构图解、DAG 组合优化数学模型</strong>，并给出直接对接 <strong>CS349D-MiniEngine Milestone 3</strong> 的多副本缓存感知路由器工程设计。</p>
+      <article class="prose"><p>Stanford CS349D（Spring 2026）前 12 讲聚焦单引擎与单模型池的物理执行——以 PagedAttention 消除显存碎片（<a href="../lec03-serving-engines/">Lecture 03</a>）、以 Continuous Batching 压缩迭代气泡（<a href="../lec05-batching/">Lecture 05</a>）、以 PD 分离解耦 TTFT 与 TPOT（<a href="../lec06-disaggregation/">Lecture 06</a>）、以分层上下文缓存与高效注意力逼近硬件屋顶（<a href="../lec09-context-management/">Lecture 09</a>、<a href="../lec10-efficient-attention/">Lecture 10</a>）。从 <strong>Lecture 14: Load Balancing &amp; Routing</strong>（Wed May 13，紧邻 <a href="../milestone3-chunked-radix/">Milestone 3</a> 交付节点）起，课程上移至<strong>集群控制面</strong>（Cluster Control Plane）与<strong>多模型编排层</strong>（Multi-Model Orchestration）：当底层部署 $N$ 个有状态 GPU 推理副本、上层应用由 $K$ 个异构模型节点组成 DAG 时，如何联合求解请求路由、负载平衡与模型分配？</p>
+<p>本精学版系统拆解本讲两篇必读论文——<strong><a href="https://arxiv.org/abs/2407.00023">Preble</a></strong>（UCSD, 2024）与 <strong><a href="https://arxiv.org/abs/2502.14815">LLMSELECTOR</a></strong>（Stanford / Databricks, 2025）——完整补全 M/G/1 热点队列发散、含二次注意力项的 E2 临界推导、弹性前缀复制分摊界、价值感知驱逐权重、坐标上升单调性收敛证明、DAG 关键路径 Slack 升级定理与错误相关性非单调反例，并直接映射到 <code>CS349D-MiniEngine</code> Milestone 3 的真实源码接口。</p>
+<div class="guide-hero-grid">
+  <div class="guide-card accent-blue">
+    <div class="guide-card-title">1. 无状态路由失效</div>
+    <p>共享前缀负载下，Round-Robin 令集群有效缓存容量与复用率坍缩至 $1/N$；严格粘性哈希则触发 M/G/1 热点队尾发散，其余 $N-1$ 卡算力空转。</p>
+  </div>
+  <div class="guide-card accent-amber">
+    <div class="guide-card-title">2. Preble · E2 协同调度</div>
+    <p>以全局前缀树 + 两级分层调度量化 $\Delta Q$ 与省算时间 $\Delta T_{\text{save}}(h)$，动态切换 Exploitation 与按需复制 Exploration，平均延迟降 <strong>1.5×–14.5×</strong>，p99 降 <strong>2×–10×</strong>。</p>
+  </div>
+  <div class="guide-card accent-green">
+    <div class="guide-card-title">3. LLMSELECTOR · DAG 优化</div>
+    <p>利用端到端单调性与 LLM 模块诊断器执行坐标上升，将 $O(M^K)$ 组合爆炸压缩至 $O(T K M N_{\text{val}})$，并借非关键路径 Slack 实现零延迟增量升级，准确率提升 <strong>5%–70%</strong>。</p>
+  </div>
+  <div class="guide-card accent-red">
+    <div class="guide-card-title">4. MiniEngine M3 集群扩展</div>
+    <p>复用 <code>radix_cache.py</code>、<code>GET /cache_stats</code> 与 <code>scheduler.py</code> 队列指标，构建可落地的 Preble 式多副本状态感知路由器。</p>
+  </div>
+</div>
 <hr>
-<h2 id="一全栈定位与学习地图为什么需要状态感知路由与-dag-模型分配">一、全栈定位与学习地图：为什么需要状态感知路由与 DAG 模型分配？</h2>
-<p>在传统的 Web 微服务架构中，负载均衡器（如 Nginx / Envoy）假设后端实例是<strong>无状态（Stateless）</strong>的，只需跟踪每个后端的活跃连接数或请求队列深度即可逼近最优。但在大模型推理集群中，这一假设被彻底打破：</p>
+<h2 id="一全栈定位为什么无状态负载均衡在-llm-集群中失效">一、全栈定位：为什么无状态负载均衡在 LLM 集群中失效？</h2>
+<p>传统 Web/RPC 微服务负载均衡器（如 Nginx、Envoy）隐含一项根本前提：后端副本是<strong>无状态</strong>（Stateless）的，请求派往任意副本的单次服务时间分布相同，因此仅追踪瞬时活跃连接数或队列深度即可逼近最优调度。现代 LLM 推理集群在两个正交层面上彻底打破了这一前提：</p>
 <ol>
-<li><strong>同模型多副本层（Preble 所解决的问题）</strong>：每台 GPU 副本的 HBM 中都缓存了高达数十 GB 的前缀 KV Cache。路由选择不再仅仅是“找最闲的卡”，而是在<strong>“复用已缓存前缀省下的 Prefill 算力”</strong>与<strong>“集中路由引发的排队延迟和显存驱逐”</strong>之间寻找动态平衡点。</li>
-<li><strong>多模型复合工作流层（LLMSELECTOR 所解决的问题）</strong>：现代 AI 应用不再是一条孤立 Prompt 换一次回答，而是包含规划、检索、生成、反思、辩论、校验的 <strong>DAG 工作流</strong>。单模型路由只解决“单次调用选大模型还是小模型”，而复合系统面临 <strong>$M^K$ 指数级组合爆炸</strong>以及节点间误差传播的耦合依赖。</li>
+<li><strong>同模型多副本层（Preble 解决的问题）</strong>：每台 GPU 副本的 HBM 中都驻留数十 GB 与历史 Prompt 强绑定的前缀 KV Cache（ToolBench 工具规范、VideoQA 视频帧特征、RepoQA 代码库上下文、多轮对话历史）。同一请求路由到“持有缓存的忙卡”与“无缓存的闲卡”，实际计算量可相差一个数量级。</li>
+<li><strong>异构多模型编排层（LLMSELECTOR 解决的问题）</strong>：生产级 AI 应用已从单次孤立 Prompt 演进为由 $K$ 个相互依赖的 LLM 调用构成的<strong>复合 AI 系统</strong>（Compound AI System，如 Multi-Agent Debate、Self-Refine、检索-重排-生成-校验流水线）。决策维度从“选哪张物理卡”扩展为在预算与 SLA 约束下为每个 DAG 节点挑选最优模型规格。</li>
 </ol>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">决策维度</th>
 <th style="text-align:left">传统无状态负载均衡</th>
-<th style="text-align:left">单模型 Prompt 路由器（如 RouteLLM）</th>
-<th style="text-align:left"><strong>Preble（L14 必读）</strong></th>
-<th style="text-align:left"><strong>LLMSELECTOR（L14 必读）</strong></th>
+<th style="text-align:left">单提示词路由器（RouteLLM / FrugalGPT）</th>
+<th style="text-align:left">Preble（L14 必读）</th>
+<th style="text-align:left">LLMSELECTOR（L14 必读）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:left"><strong>优化对象</strong></td>
 <td style="text-align:left">同构无状态 Worker</td>
-<td style="text-align:left">单次独立 LLM 请求</td>
+<td style="text-align:left">单次独立 LLM 调用</td>
 <td style="text-align:left">同模型 $N$ 个带 KV 状态的 GPU 副本</td>
 <td style="text-align:left">由 $K$ 个异构节点组成的复合 AI DAG</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>核心状态/约束</strong></td>
-<td style="text-align:left">瞬时队列深度</td>
-<td style="text-align:left">单次输入难度 vs. 成本</td>
-<td style="text-align:left">全局前缀树命中分布 + 副本排队倾斜 + HBM 驱逐</td>
-<td style="text-align:left">节点依赖耦合 + 总美元预算 $B$ + DAG 关键路径延迟 $L_{\max}$</td>
+<td style="text-align:left"><strong>核心状态与约束</strong></td>
+<td style="text-align:left">瞬时队列深度 / 连接数</td>
+<td style="text-align:left">单次输入难度 vs. 单次调用成本</td>
+<td style="text-align:left">全局前缀树命中分布 + 排队倾斜 $\Delta Q$ + HBM 驱逐压力</td>
+<td style="text-align:left">节点间误差传播耦合 + 美元预算 $B$ + DAG 关键路径延迟 $L_{\max}$</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>核心算法</strong></td>
+<td style="text-align:left"><strong>搜索 / 调度算法</strong></td>
 <td style="text-align:left">Round-Robin / Least-Loaded</td>
-<td style="text-align:left">二分类/阈值预测器</td>
-<td style="text-align:left"><strong>E2（Exploitation + Exploration）</strong> + 协同淘汰</td>
-<td style="text-align:left">基于单调性与 LLM 诊断的<strong>坐标迭代优化</strong></td>
+<td style="text-align:left">二分类器 / 置信度级联阈值</td>
+<td style="text-align:left"><strong>E2 算法</strong>（Exploitation + Exploration）+ 价值感知协同淘汰</td>
+<td style="text-align:left">基于单调性与 LLM 诊断器的<strong>坐标上升</strong> + 拉格朗日松弛</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>主要收益</strong></td>
-<td style="text-align:left">均匀 CPU/IO 占用</td>
+<td style="text-align:left"><strong>核心收益</strong></td>
+<td style="text-align:left">均匀 CPU/IO 吞吐</td>
 <td style="text-align:left">单次调用降本</td>
-<td style="text-align:left"><strong>1.5×–14.5× 平均延迟降低，2×–10× p99 降低</strong></td>
+<td style="text-align:left"><strong>1.5×–14.5× 平均延迟降低，2×–10× p99 尾延迟降低</strong></td>
 <td style="text-align:left"><strong>5%–70% 端到端准确率提升</strong>（线性搜索开销）</td>
 </tr>
 </tbody>
 </table></div>
-<hr>
-<h2 id="二preble-核心推导cache-affinity-与-compute-queue-skew-的数学博弈">二、Preble 核心推导：Cache-Affinity 与 Compute-Queue Skew 的数学博弈</h2>
-<h3 id="21-直观矛盾为什么全打散和全粘性都会崩溃">2.1 直观矛盾：为什么“全打散”和“全粘性”都会崩溃？</h3>
-<p>假设集群共有 $N = 8$ 台同构 GPU，系统正在处理 ToolBench 或 VideoQA 负载——所有请求都在头部携带长度为 $h = 12,000$ Tokens 的相同工具文档/视频上下文，尾部附带 $u = 500$ Tokens 的用户提问：</p>
+<h3 id="11-同模型多副本的两极失衡1n-缓存坍塌-vs-mg1-队列发散">1.1 同模型多副本的两极失衡：1/N 缓存坍塌 vs. M/G/1 队列发散</h3>
+<p>设集群有 $N$ 张同构 GPU，处理高前缀共享负载（例如 ToolBench 共享前缀 $h = 12{,}000$ tokens、用户后缀 $u = 500$ tokens）。观察两种经典无状态/静态路由策略在物理层面如何失效：</p>
+<div class="formula-card">
+<div class="box-label">第一性原理定量分析 · 两种极端路由的物理退化界</div>
+<p><strong>极端 A：无状态轮询 / 最短队列（Round-Robin / Least-Loaded）</strong></p>
+<p>假设某共享前缀 $P$ 的 KV 占用显存为 $M(P)$，在热点时间窗内连续到达 $K$ 条共享该前缀的请求，均匀打散至 $N$ 张 GPU（每卡约 $K/N$ 条）：</p>
 <ul>
-<li><strong>极端 A：轮询 / 最短队列（Round-Robin / Least-Loaded）</strong>：8 台 GPU 各自都要完整计算一遍 12,000 Tokens 的前缀。原本只需计算 1 次并常驻 1 份 KV Cache 的前缀，被硬生生算了 8 次、在 HBM 中存了 8 份，集群有效前缀算力与显存缓存效率同时退化至 $1/N$。</li>
-<li><strong>极端 B：严格一致性哈希 / 严格前缀粘性（Sticky Prefix Affinity）</strong>：所有命中该热门前缀的请求全被送往副本 $R_1$。当该前缀的到达率 $\lambda_p$ 略微超过单卡吞吐上限时，$R_1$ 的队列按 M/G/1 排队模型以 $\frac{\rho_1}{1 - \rho_1}$ 发散，p99 尾延迟暴涨；而旁边的 $R_2, \dots, R_8$ 算力完全闲置。</li>
+<li><strong>冗余 Prefill 膨胀</strong>：每张 GPU 都必须独立执行至少 $1$ 次完整的冷前缀 Prefill，全集群重复计算前缀的次数从最优的 $1$ 次膨胀至 $\min(K, N)$ 次；当 $K \approx N$ 时，缓存命中率跌至 $0$，单卡命中机会缩水至 $1/N$。</li>
+<li><strong>有效 HBM 容量缩水</strong>：同一份热门前缀 $P$ 在全集群 HBM 中被冗余保存 $N$ 份，集群不重复前缀总容量从 $N \cdot C_{\text{HBM}}$ 坍塌至 $C_{\text{HBM}}$（缩水至 $1/N$），迫使冷门前缀提前被驱逐。</li>
 </ul>
-<h3 id="22-临界条件推导何时排长队等缓存优于去闲卡重算冷前缀">2.2 临界条件推导：何时“排长队等缓存”优于“去闲卡重算冷前缀”？</h3>
-<p>下面我们在精确的系统参数下推导 <strong>Cache-Affinity vs. Compute-Queue Skew</strong> 的数学临界点。</p>
-<p>设新到达请求 $r$ 的总输入长度为 $L_r$。当前有两个代表性候选 GPU 副本：</p>
+<p><strong>极端 B：严格一致性哈希 / 严格前缀粘性（Consistent Hashing / Sticky Prefix Affinity）</strong></p>
+<p>将所有命中前缀 $P$ 的请求强制固定路由到单一持有副本 $R_1$。设前缀 $P$ 的请求到达率为 $\lambda_p$，副本 $R_1$ 在缓存命中模式下的服务时间随机变量为 $S_{\text{hit}}$（均值 $\mathbb{E}[S_{\text{hit}}] = 1/\mu_1$，二阶矩 $\mathbb{E}[S_{\text{hit}}^2]$），利用率 $\rho_1 = \lambda_p / \mu_1$。由 <strong>Pollaczek–Khinchine 公式</strong>（M/G/1 排队模型），副本 $R_1$ 的期望排队等待时间为：</p>
+<p>\[W_q(R_1) = \frac{\lambda_p \, \mathbb{E}[S_{\text{hit}}^2]}{2(1 - \rho_1)} = \frac{\rho_1}{1 - \rho_1} \cdot \frac{1 + C_S^2}{2 \mu_1}\]</p>
+<p>其中 $C_S^2 = \text{Var}(S_{\text{hit}}) / \mathbb{E}[S_{\text{hit}}]^2$ 为服务时间变异系数平方。当突发热点流量令 $\rho_1 \to 1^-$ 时：</p>
 <ul>
-<li><strong>忙副本 $R_1$（Cache Hit）</strong>：本地 HBM 中已缓存 $r$ 的最长匹配前缀，命中长度为 $h = \text{HitTokens} \in [0, L_r]$，未命中后缀长度为 $u = L_r - h$；当前排队等待耗时为 $W(R_1)$。</li>
-<li><strong>闲副本 $R_2$（Cold Miss）</strong>：本地未缓存该前缀（命中长度为 $0$），需重算全部 $L_r = h + u$ 个 Token；当前排队等待耗时为 $W(R_2) \le W(R_1)$。</li>
-</ul>
-<p>定义两台副本之间的<strong>排队等待时间差（Queueing Wait Differential）</strong>：</p>
-<p>\[
-\Delta Q \triangleq W(R_1) - W(R_2)
-\]</p>
-<h4>（1）一阶线性 Prefill 速率模型（工程速算边界）</h4>
-<p>在以矩阵乘（GEMM）投影和 FFN 计算为主导的中短上下文区间，GPU 的有效 Prefill 吞吐速率近似为常数 $T_{\text{prefill\_rate}}$（单位：Tokens/s）。则：</p>
-<ul>
-<li>路由至 $R_1$ 的 TTFT 估计为：$W(R_1) + \frac{L_r - h}{T_{\text{prefill\_rate}}}$</li>
-<li>路由至 $R_2$ 的 TTFT 估计为：$W(R_2) + \frac{L_r}{T_{\text{prefill\_rate}}}$</li>
-</ul>
-<p>令将请求派往<strong>忙副本 $R_1$（利用前缀缓存）</strong>严格优于派往<strong>闲副本 $R_2$（冷启动重算）</strong>：</p>
-<p>\[
-W(R_1) + \frac{L_r - h}{T_{\text{prefill\_rate}}} < W(R_2) + \frac{L_r}{T_{\text{prefill\_rate}}}
-\]</p>
-<p>移项化简，得到核心工程判据：</p>
-<p>\[
-\Delta Q = W(R_1) - W(R_2) < \frac{\text{HitTokens}}{T_{\text{prefill\_rate}}}
-\]</p>
-<p>这一不等式具有极其清晰的物理意义：$\frac{\text{HitTokens}}{T_{\text{prefill\_rate}}}$ 正是前缀命中帮 GPU <strong>节省下来的绝对计算时间</strong>。只要忙副本 $R_1$ 的额外排队等待时间 $\Delta Q$ 小于这笔省下的计算时间，<strong>Cache-Affinity 获胜（Exploitation）</strong>；一旦排队倾斜 $\Delta Q$ 突破该阈值，去闲副本 $R_2$ 硬算一遍冷前缀反而更快，此时应触发 <strong>Exploration（分流与前缀复制）</strong>。</p>
-<h4>（2）计入 Attention 二次项的精确模型与局部代价惩罚</h4>
-<p>当上下文极长（如 $h > 16\text{K}$）时，Prefill 阶段的自注意力计算不再呈纯线性，而是受后缀与历史前缀交叉项支配。设未命中后缀长度为 $u = L_r - h$、已命中前缀长度为 $h$，单次 Prefill 耗时可建模为：</p>
-<p>\[
-T_{\text{prefill}}(u, h) = \alpha \cdot u + \beta \cdot u \left(h + \frac{u}{2}\right)
-\]</p>
-<p>其中 $\alpha$ 反映线性投影与 MLP 的每 Token 成本，$\beta$ 反映 Attention $QK^T V$ 计算的二次项系数。对比 $R_1$（输入 $(u, h)$）与 $R_2$（输入 $(h + u, 0)$），命中前缀省下的真实计算时间为：</p>
-<p>\[
-\Delta T_{\text{save}}(h, u) = T_{\text{prefill}}(h+u, 0) - T_{\text{prefill}}(u, h) = \alpha h + \beta \left[\frac{(h+u)^2}{2} - u\left(h + \frac{u}{2}\right)\right] = \alpha h + \frac{1}{2}\beta h^2
-\]</p>
-<p>若进一步计入在 $R_2$ 上冷启动新增 $h$ 个前缀 Token 的 KV Cache 对其它低频前缀造成的<strong>预期驱逐惩罚</strong> $\gamma \cdot C_{\text{evict}}(R_2, h)$，Preble 的 E2 综合路由代价函数为：</p>
-<p>\[
-J(r, g) = W(g) + T_{\text{prefill}}(L_r - h_{r,g},\, h_{r,g}) + \gamma \cdot C_{\text{evict}}(g, L_r - h_{r,g})
-\]</p>
-<h4>（3）从单请求决策到“按需前缀复制（Migration/Replication）”的分摊准则</h4>
-<p>如果仅仅把一次请求分流到 $R_2$，$R_2$ 在这次请求上虽然多花了 $\Delta T_{\text{save}}(h, u)$ 的冷启动 Prefill，但它随后就把这份热门前缀的 KV Cache 留在了自己的 HBM 中！假设未来时间窗内还将持续到达 $k$ 个共享同一前缀的请求，只要分摊至这批请求的累积排队收益满足：</p>
-<p>\[
-\sum_{i=1}^{k} \Big(W_{R_1}(t_i) - W_{R_2}(t_i)\Big) > \Delta T_{\text{save}}(h, u) + \gamma \cdot C_{\text{evict}}(R_2, h)
-\]</p>
-<p>在 $R_2$ 上执行一次“昂贵的 Exploration 冷启动”就能将后续请求全部转化为“零排队 + 高命中”的跨卡并发服务。这就是 Preble <strong>自动扩展热门前缀副本数（Elastic Prefix Replication）</strong>的数学根基。</p>
-<div class="callout"><p><strong>核心工程直觉：从“算力均衡”升级为“计算+状态联合均衡”</strong></p>
-<ul>
-<li>当流量温和且前缀极长时，$\frac{\text{HitTokens}}{T_{\text{prefill\_rate}}}$ 很大，Preble 几乎纯走 <strong>Exploitation</strong>，将相似请求高密度聚拢在持有缓存的少数副本上，释放出其余副本去服务冷门或短前缀请求。</li>
-<li>当单个热门前缀引发瞬时突发流量，使 $\Delta Q$ 突破 $\frac{\text{HitTokens}}{T_{\text{prefill\_rate}}}$ 时，Preble 自动激活 <strong>Exploration</strong>，把请求溢出到空闲副本并顺势完成“热点前缀复制”，在几十毫秒内动态扩容该前缀的服务算力。</li>
+<li>分母 $1 - \rho_1 \to 0^+$，副本 $R_1$ 的排队延迟与 p99 尾延迟呈双曲线发散至无穷大；</li>
+<li>与此同时，其余 $N - 1$ 张 GPU 若无其他流量，利用率保持 $\rho_2 = \dots = \rho_N \approx 0$，集群出现严重算力搁浅。</li>
 </ul>
 </div>
+<h3 id="12-cs349d-课程路由谱系横向对照">1.2 CS349D 课程路由谱系横向对照</h3>
+<p>本讲的 Preble 并非孤立设计，而是整个 CS349D 集群控制面演进的关键节点，与前后章节中的生产级路由器形成清晰的技术继承关系：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">集群路由器 / 系统</th>
+<th style="text-align:left">所属课程</th>
+<th style="text-align:left">核心状态视图</th>
+<th style="text-align:left">解决的主要矛盾</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Preble</strong></td>
+<td style="text-align:left">本讲（L14）</td>
+<td style="text-align:left">全局前缀树（Radix Index）+ 每卡排队估时与驱逐价值</td>
+<td style="text-align:left">同模型多副本下的 <strong>Cache-Affinity vs. Compute-Queue Skew</strong>，引入 E2 动态分流与按需复制</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>SGLang Cache-Aware Router</strong></td>
+<td style="text-align:left"><a href="../lec08-sglang-guest/">Lecture 08</a></td>
+<td style="text-align:left">近似前缀树（Approximate Radix Tree）+ 负载阈值切换</td>
+<td style="text-align:left">工程极简化：低负载走前缀匹配、负载失衡超阈值时切回最短队列，亚毫秒控制面开销</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>NVIDIA Dynamo KV-Aware Router</strong></td>
+<td style="text-align:left"><a href="../lec06-disaggregation/">Lecture 06</a></td>
+<td style="text-align:left">块哈希重叠计数（Block Overlap Hash）+ PD 分离池负载</td>
+<td style="text-align:left">面向分离式集群（Prefill 池与 Decode 池），联合评估本地 KV 重叠、排队与 NIXL 传输代价</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Mooncake Conductor</strong></td>
+<td style="text-align:left"><a href="../lec09-context-management/">Lecture 09</a></td>
+<td style="text-align:left">全局分布式 DRAM/SSD KVCache 池 + Prefill 队列预测</td>
+<td style="text-align:left">当热点前缀过载时，不再在闲卡从头重算，而是通过 <strong>RDMA Direct</strong> 拉取远端 KV 实现迁移</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Autellix / Parrot</strong></td>
+<td style="text-align:left"><a href="../lec15-agentic-workflows/">Lecture 15</a></td>
+<td style="text-align:left">跨请求的完整 Agent 程序进度（MLFQ）+ 语义变量 DAG</td>
+<td style="text-align:left">将调度单元从单条请求提升为多步 Agent 程序，消除程序级队头阻塞（Program-Level HoL）</td>
+</tr>
+</tbody>
+</table></div>
 <hr>
-<h2 id="三preble-系统架构图解global-radix-index-e2-router">三、Preble 系统架构图解：Global Radix Index + E2 Router</h2>
-<p>下面的硬件与控制面拓扑图展示了 Preble 如何在全局请求级路由器与各 GPU 本地迭代调度器之间闭环协同：</p>
+<h2 id="二必读论文一preble分布式前缀感知调度">二、必读论文一：Preble（分布式前缀感知调度）</h2>
+<p><strong>文献出处</strong>：Vikranth Srivatsa, Zijian He, Reyna Abhyankar, Dongming Li, Yiying Zhang（UCSD），<em>Preble: Efficient Distributed Prompt Scheduling for LLM Serving</em>，2024 年 5 月，<a href="https://arxiv.org/abs/2407.00023"><code>arXiv:2407.00023</code></a>。</p>
+<h3 id="21-问题背景与两级分层调度架构">2.1 问题背景与两级分层调度架构</h3>
+<p>单机引擎的 RadixAttention（SGLang）与 Automatic Prefix Caching（vLLM）将前缀 KV Cache 组织为基数树或哈希块表，解决了单卡内的重复 Prefill 问题。但扩展至 $N$ 节点分布式集群时，控制面面临时间尺度冲突：<strong>跨卡路由需要全局前缀分布与负载视图</strong>，而<strong>卡内连续批处理需要在毫秒级迭代周期内动态组批与分页分配</strong>。若把两层揉进单一中心调度器，网络往返（RTT）与全局锁会彻底拖垮单卡迭代速率。</p>
+<p>Preble 因此提出<strong>两级分层协同调度架构</strong>（Hierarchical Scheduling Mechanism）：</p>
+<ol>
+<li><strong>全局请求级调度器（Global Request-Level Scheduler）</strong>：位于集群入口，维护一棵轻量级<strong>全局前缀树</strong>（Global Prefix Tree / Global Radix Index）。树节点仅存储 Token 序列拓扑、持有该前缀的 GPU 副本集合、前缀长度、访问频次、近期时间戳与重算价值，<strong>不存储任何实际 KV 张量</strong>。它在请求到达时以微秒级开销完成最长前缀匹配（Longest Prefix Match）与 E2 决策。</li>
+<li><strong>本地迭代级调度器（Per-GPU Iteration-Level Scheduler）</strong>：运行在每台 GPU 引擎内部，独立执行 Continuous Batching、PagedAttention 与本地 RadixCache 分配/驱逐，并异步将关键状态增量（新写入前缀、淘汰事件、当前等待队列 Token 积压、可用/可驱逐页水位）回传给全局调度器。</li>
+</ol>
 <pre><code class="hljs language-text">                     Incoming Requests (ToolBench / VideoQA / Multi-Turn)
                                               │
                                               ▼
   ┌───────────────────────────────────────────────────────────────────────────────────────┐
   │                       Global Request-Level Scheduler (Preble Router)                  │
   │                                                                                       │
-  │  1. Global Prefix Tree (Radix Index)            2. Replica Load &amp; Health Table        │
+  │  1. Global Prefix Tree (Radix Index)            2. Replica Load &amp; Memory Telemetry    │
   │     [root]                                         ┌─────────┬──────────┬──────────┐  │
   │       ├── &quot;sys_tool_schema (8K)&quot; ──► {R1}          │ Replica │ Queue W  │ Free KV  │  │
-  │       │      └── &quot;user_ctx_A (4K)&quot; ─► {R1, R2}     │   R1    │  420 ms  │   8%     │  │
-  │       └── &quot;video_frame_X (16K)&quot; ───► {R3}          │   R2    │   15 ms  │  64%     │  │
-  │     (+ access freq, token len, eviction value)     │   R3    │   90 ms  │  40%     │  │
+  │       │      └── &quot;user_ctx_A (4K)&quot; ─► {R1, R2}     │   R1    │  420 ms  │    8%    │  │
+  │       └── &quot;video_frame_X (16K)&quot; ───► {R3}          │   R2    │   15 ms  │   64%    │  │
+  │     (+ access freq, token len, compute value)      │   R3    │   90 ms  │   40%    │  │
   │                                                    └─────────┴──────────┴──────────┘  │
   │  3. E2 Decision Gate:                                                                 │
-  │     • Exploitation: ΔQ &lt; HitTokens / T_prefill_rate  ──► Route to cached R_hit        │
-  │     • Exploration : ΔQ ≥ Threshold OR high uncached  ──► Route to idle R_idle         │
-  │                                                          (On-Demand Prefix Replicate) │
+  │     • Exploitation: ΔQ &lt; ΔT_save(h) - γ·ΔC_evict   ──► Route to cached replica R_hit  │
+  │     • Exploration : ΔQ ≥ Threshold OR short hit    ──► Route to idle replica R_idle   │
+  │                                                        (Triggers On-Demand Replicate) │
   └───────────────┬─────────────────────────────┬─────────────────────────────┬───────────┘
-                  │ Route (Hit / Replicate)     │ Route (Explore)             │
+                  │ Route (Hit / Exploit)       │ Route (Cold / Explore)      │
                   ▼                             ▼                             ▼
   ┌───────────────────────────┐ ┌───────────────────────────┐ ┌───────────────────────────┐
   │ GPU Replica R1            │ │ GPU Replica R2            │ │ GPU Replica R3            │
@@ -223,248 +252,589 @@ J(r, g) = W(g) + T_{\text{prefill}}(L_r - h_{r,g},\, h_{r,g}) + \gamma \cdot C_{
                 └─────────────────────────────┼─────────────────────────────┘
                    Async Telemetry &amp; Eviction Sync (/cache_stats, queue depth)
 </code></pre>
-<h3 id="为什么需要eviction-aware淘汰感知协同">为什么需要“Eviction-Aware（淘汰感知）”协同？</h3>
-<p>观察图中最下方的异步反馈回路：若本地 GPU 只按朴素 LRU 驱逐页，一个刚刚流过的一次性长请求（Low-Reuse Long Suffix）可能会把高复用价值的 <code>sys_tool_schema (8K)</code> 挤出显存；此时全局树若未及时获知该淘汰事件，就会继续把请求发给 $R_1$，导致“预期命中 $\to$ 实则冷启动 $\to$ 排队更加雪上加霜”的<strong>缓存颠簸（Cache Thrashing）</strong>。因此，Preble 在本地驱逐策略中结合了前缀访问频次与重算长度（计算价值），并通过异步增量同步修正全局树上的副本集合。</p>
 <hr>
-<h2 id="四llmselector-核心推导compound-ai-dag-路由优化数学">四、LLMSELECTOR 核心推导：Compound AI DAG 路由优化数学</h2>
-<p>当视角从“同一模型的 $N$ 张 GPU 副本”上升到“由 $K$ 个不同能力节点构成的复合 AI 工作流”时，路由问题从<strong>缓存-负载均衡</strong>转变为<strong>离散组合优化</strong>。</p>
-<h3 id="41-单提示词路由-vs-复合-ai-dag-节点路由">4.1 单提示词路由 vs. 复合 AI DAG 节点路由</h3>
+<h3 id="22-核心推导cache-affinity-与-compute-queue-skew-的临界方程">2.2 核心推导：Cache-Affinity 与 Compute-Queue Skew 的临界方程</h3>
+<p>Preble 的核心调度算法为 <strong>E2</strong>（Exploitation + Exploration）。其物理本质是把“前缀命中长度”折算为<strong>绝对节省的 GPU 计算时间</strong>，再与“排队等待时间差”和“显存驱逐惩罚”放在同一时间量纲（秒）下直接做减法决策。</p>
+<div class="formula-card">
+<div class="box-label">公式推导 1 · 一阶线性边界、因果二次注意力消除与完整 E2 代价函数</div>
+<p>设新到达请求 $r$ 的输入总长度为 $L_r$。比较两台代表性同构 GPU 副本：</p>
+<ul>
+<li><strong>忙副本 $R_1$（Cache Hit）</strong>：本地 HBM 命中前缀长度 $h = \text{HitTokens} \in [0, L_r]$，未命中后缀 $u = L_r - h$，当前排队等待估时为 $W(R_1)$；</li>
+<li><strong>闲副本 $R_2$（Cold Miss）</strong>：命中长度为 $0$，需重算全部 $L_r = h + u$ 个 token，当前排队等待估时为 $W(R_2) \le W(R_1)$。</li>
+</ul>
+<p>定义两台副本之间的<strong>排队等待时间差</strong>（Queueing Wait Differential）：</p>
+<p>\[\Delta Q \triangleq W(R_1) - W(R_2)\]</p>
+<p><strong>Step 1：一阶线性 Prefill 模型（中短上下文工程速算边界）</strong></p>
+<p>在 GEMM 投影（QKV/O 投影与 MLP）主导的中短上下文区间，单卡有效 Prefill 吞吐近似为常数 $T_{\text{prefill\_rate}}$（tokens/s）。路由至 $R_1$ 与 $R_2$ 的预估 TTFT 分别为：</p>
+<p>\[\text{TTFT}(R_1) = W(R_1) + \frac{L_r - h}{T_{\text{prefill\_rate}}}, \qquad \text{TTFT}(R_2) = W(R_2) + \frac{L_r}{T_{\text{prefill\_rate}}}\]</p>
+<p>令利用缓存（$R_1$）严格优于冷启动重算（$R_2$），即 $\text{TTFT}(R_1) < \text{TTFT}(R_2)$：</p>
+<p>\[W(R_1) + \frac{L_r - h}{T_{\text{prefill\_rate}}} < W(R_2) + \frac{L_r}{T_{\text{prefill\_rate}}}\]</p>
+<p>左右消去 $\frac{L_r}{T_{\text{prefill\_rate}}}$ 并移项，得到一阶核心临界判据：</p>
+<p>\[\Delta Q = W(R_1) - W(R_2) < \frac{h}{T_{\text{prefill\_rate}}} = \frac{\text{HitTokens}}{T_{\text{prefill\_rate}}}\]</p>
+<ul>
+<li>当 $\Delta Q < h / T_{\text{prefill\_rate}}$：缓存省算收益超过额外排队损耗，<strong>Exploitation 胜出</strong>（发往 $R_1$）；</li>
+<li>当 $\Delta Q \ge h / T_{\text{prefill\_rate}}$：排队倾斜吞噬了全部缓存收益，<strong>Exploration 胜出</strong>（发往 $R_2$ 冷算并顺势复制前缀）。</li>
+</ul>
+<p><strong>Step 2：计入因果自注意力二次项的精确模型（长上下文区间）</strong></p>
+<p>当 $h$ 达到数万 token 时，自注意力 $QK^T V$ 的 $O(L^2)$ 项不可忽略。在因果掩码（Causal Mask）下，计算第 $h+1$ 至 $h+u$ 个未命中后缀 token 时，第 $h+j$ 个 token（$j = 1, \dots, u$）需与前 $h + j$ 个历史 token 计算注意力点积。因此后缀阶段的总注意力交互对数为精确梯形求和：</p>
+<p>\[N_{\text{attn}}(u, h) = \sum_{j=1}^{u} (h + j) = u h + \frac{u(u + 1)}{2} \approx u \left(h + \frac{u}{2}\right)\]</p>
+<p>结合每 token 线性投影与 MLP 计算耗时系数 $\alpha$（$\text{s/token}$），以及每对注意力点积的计算耗时系数 $\beta$（$\text{s/token}^2$），从已缓存前缀 $h$ 出发计算 $u$ 个后缀 token 的精确 Prefill 耗时为：</p>
+<p>\[T_{\text{prefill}}(u, h) = \alpha \cdot u + \beta \cdot u \left(h + \frac{u}{2}\right)\]</p>
+<p><strong>Step 3：省算时间 $\Delta T_{\text{save}}(h, u)$ 的代数化简（交叉项精确抵消）</strong></p>
+<p>在冷启动副本 $R_2$ 上，$h = 0$ 且需重算全部 $h + u$ 个 token，耗时为：</p>
+<p>\[T_{\text{prefill}}(h + u, 0) = \alpha(h + u) + \frac{1}{2}\beta (h + u)^2 = \alpha h + \alpha u + \frac{1}{2}\beta h^2 + \beta u h + \frac{1}{2}\beta u^2\]</p>
+<p>在命中副本 $R_1$ 上，耗时为：</p>
+<p>\[T_{\text{prefill}}(u, h) = \alpha u + \beta u h + \frac{1}{2}\beta u^2\]</p>
+<p>两式相减，注意后缀内部项 $\alpha u + \frac{1}{2}\beta u^2$ <strong>以及后缀-前缀交叉注意力项 $\beta u h$ 全部精确抵消</strong>：</p>
+<p>\[\Delta T_{\text{save}}(h, u) = T_{\text{prefill}}(h + u, 0) - T_{\text{prefill}}(u, h) = \alpha h + \frac{1}{2}\beta h^2\]</p>
+<p>这一简洁结果揭示了一个反直觉的系统规律：<strong>缓存前缀 $h$ 所节省的绝对 Prefill 时间仅取决于前缀长度 $h$ 自身（线性项 + 二次项），而与当前请求附带的未命中后缀长度 $u$ 完全无关</strong>（因为后缀 $u$ 无论在 $R_1$ 还是 $R_2$ 上都必须与前 $h$ 个前缀 token 执行完全相同的交叉注意力 $\beta u h$）。随着 $h$ 增大，二次项 $\frac{1}{2}\beta h^2$ 使缓存亲和力的时间护城河呈超线性加宽。</p>
+<p><strong>Step 4：纳入显存驱逐惩罚的完整 E2 路由代价函数</strong></p>
+<p>在冷启动副本 $R_2$ 上新增未命中后缀（或完整前缀）的 KV Cache，可能挤出 $R_2$ HBM 中其他低频但仍有复用价值的前缀。设该预期驱逐代价为 $C_{\text{evict}}(g, u_{r,g})$（权重 $\gamma \ge 0$），则 Preble 对所有候选副本 $g \in \{1, \dots, N\}$ 最小化综合代价：</p>
+<p>\[g^* = \arg\min_{g \in \{1, \dots, N\}} J(r, g), \qquad J(r, g) = W(g) + T_{\text{prefill}}(L_r - h_{r,g},\, h_{r,g}) + \gamma \cdot C_{\text{evict}}(g, L_r - h_{r,g})\]</p>
+</div>
+<hr>
+<h3 id="23-弹性热点复制elastic-prefix-replication与分摊盈亏推导">2.3 弹性热点复制（Elastic Prefix Replication）与分摊盈亏推导</h3>
+<p>单请求贪心视角会低估 Exploration 的长期收益：当一个探索请求被派往空闲副本 $R_2$ 并完成冷启动 Prefill 后，热门前缀 $P$ 的 KV 状态便已<strong>按需复制</strong>（On-Demand Replication）并常驻在 $R_2$ 的本地 HBM 中，后续所有共享 $P$ 的请求立即获得双卡并发命中能力。</p>
+<div class="formula-card">
+<div class="box-label">公式推导 2 · 多请求分摊盈亏条件与稳态热点副本数 $r^*(P)$</div>
+<p><strong>1. 有限时间窗分摊准则</strong></p>
+<p>假设未来窗口内还将有 $k$ 条共享前缀 $P$ 的请求在时刻 $t_1, \dots, t_k$ 到达。若第 $1$ 条请求选择在 $R_2$ 触发 Exploration，需一次性支付冷启动与驱逐成本 $\Delta T_{\text{save}}(h) + \gamma C_{\text{evict}}(R_2, h)$；但此后到达的请求将均摊到 $\{R_1, R_2\}$ 两卡上，令每次请求的排队等待从 $W_{R_1}(t_i)$ 降至 $W_{R_2}(t_i)$。因此只要累积排队节省超越一次性复制成本，即可提前触发复制：</p>
+<p>\[\sum_{i=1}^{k} \Big(W_{R_1}(t_i) - W_{R_2}(t_i)\Big) \;>\; \Delta T_{\text{save}}(h) + \gamma \cdot C_{\text{evict}}(R_2, h)\]</p>
+<p>对比单请求临界条件（$k = 1$）：持续突发流量（$k \gg 1$）将冷启动成本摊薄为原来的 $1/k$，因此当全局调度器监测到前缀 $P$ 的到达率 $\lambda_p$ 持续攀升时，应在 $\Delta Q$ 远未达到单请求阈值前就主动触发 Exploration 扩容副本。</p>
+<p><strong>2. 稳态弹性副本数下界</strong></p>
+<p>设单张 GPU 在前缀 $P$ 命中状态下的服务速率为 $\mu_{\text{hit}}(P)$（req/s），生产 SLO 要求单卡最高安全利用率不超过 $\rho_{\max} < 1$（例如 $\rho_{\max} = 0.8$ 以避免 M/G/1 尾延迟发散）。则维持热点前缀 $P$ 稳定服务所需的最小持有副本数为：</p>
+<p>\[r^*(P) = \min\!\left(N,\; \left\lceil \frac{\lambda_p}{\rho_{\max} \cdot \mu_{\text{hit}}(P)} \right\rceil\right)\]</p>
+<ul>
+<li>当 $\lambda_p$ 较低时，$r^*(P) = 1$：Preble 将该前缀高密度收拢在 $1$ 张卡上，避免在其余 $N-1$ 张卡中浪费 HBM；</li>
+<li>当 $\lambda_p$ 突增时，E2 自动将 $P$ 弹性复制到 $r^*(P)$ 张卡，使每卡利用率回落至 $\rho_g = \frac{\lambda_p}{r^*(P) \mu_{\text{hit}}(P)} \le \rho_{\max}$，随后停止继续扩散，精准兼顾缓存容量与集群尾延迟。</li>
+</ul>
+</div>
+<hr>
+<h3 id="24-交互实验冷重算代价-vs-跨节点-kv-迁移的物理边界">2.4 交互实验：冷重算代价 vs. 跨节点 KV 迁移的物理边界</h3>
+<p>Preble 的 Exploration 分支通过<strong>在空闲副本上从头重算</strong>（Compute-based Exploration）完成前缀复制，避免占用跨节点网络带宽；而 <a href="../lec09-context-management/">Lecture 09</a> 的 Mooncake 与 <a href="../lec06-disaggregation/">Lecture 06</a> 的 Dynamo NIXL 则倾向于通过高速 RDMA/PCIe 直接<strong>拉取已有 KV Cache</strong>（Transfer-based Exploration）。两者孰优孰劣，完全取决于前缀长度 $h$ 下的二次重算代价 $\Delta T_{\text{save}}(h) = \alpha h + \frac{1}{2}\beta h^2$ 与互联传输耗时 $T_{\text{xfer}}(h) = \frac{h \cdot m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}}$ 的大小关系。</p>
+<div class="interactive-widget" data-widget="cs349d-hicache-tier"></div>
+<div class="intuition-box">
+<div class="box-label">交互实验指导 · 扫描前缀长度 $L$ 与压缩率，定量定位 Preble Exploration 的物理边界</div>
+<p>在上方交互面板中依次执行以下两组参数扫描（以 8B GQA 模型、$128\text{ KiB/token}$ KV 与 H100 约 $450\text{ TFLOPS}$ 有效算力为基准）：</p>
+<ol>
+<li><strong>观察二次项主导的相变（固定压缩 <code>1×</code>，将 $L$ 从 <code>4 K</code> → <code>32 K</code> → <code>128 K</code> 拖动）</strong>：
+<ul>
+<li><strong><code>L = 4 K</code></strong>：H100 重算仅需 <strong><code>155 ms</code></strong>，PCIe5 DRAM 拉取 <code>10 ms</code>，200Gb RDMA 拉取 <code>20 ms</code>。在千兆/万兆低速以太网集群下，Preble 的“闲卡冷重算 Exploration”延迟极低且不消耗网络带宽，非常高效。</li>
+<li><strong><code>L = 32 K</code></strong>：H100 重算飙升至 <strong><code>1791 ms</code></strong>（增长 $11.6\times$），而 RDMA 仅线性增长 $8\times$ 至 <code>160 ms</code>。此时 Preble 的 $\Delta Q$ 容忍阈值被拉宽到约 $1.8$ 秒——只要热点副本排队低于 $1.8$ 秒，Preble 会死守 Exploitation。</li>
+<li><strong><code>L = 128 K</code></strong>：由于 $O(L^2)$ 注意力项彻底支配，H100 重算暴增至 <strong><code>14668 ms</code></strong>（接近 15 秒！），而 200Gb RDMA 传输仅需 <code>640 ms</code>（快 $22.9\times$）。<strong>核心工程结论</strong>：当共享前缀进入超长上下文区（$h \ge 32\text{K}$）且集群具备高速 RDMA 时，单纯靠 Preble 的“冷重算复制”会支付无法接受的尾延迟尖峰，现代集群必须将 Preble 路由与 Mooncake/NIXL 的<strong>跨机 RDMA KV 复制</strong>结合。</li>
+</ul>
+</li>
+<li><strong>观察压缩杠杆（固定 <code>L = 128 K</code>，将压缩倍率从 <code>1×</code> 滑至 <code>4×</code>）</strong>：
+<ul>
+<li>KV 传输体积从 <code>16.00 GB</code> 缩至 <code>4.00 GB</code>，RDMA 拉取压低至 <code>160 ms</code>、NVMe SSD 降至 <code>571 ms</code>，大幅降低了跨副本迁移与弹性扩容的物理门槛。</li>
+</ul>
+</li>
+</ol>
+</div>
+<hr>
+<h3 id="25-协同淘汰与反颠簸机制为什么朴素-lru-会摧毁分布式路由">2.5 协同淘汰与反颠簸机制：为什么朴素 LRU 会摧毁分布式路由？</h3>
+<p>分布式前缀路由中最隐蔽的系统退化来自<strong>全局路由视图与本地驱逐决策脱节</strong>。假设本地 GPU 副本仅执行朴素 LRU（Least Recently Used）淘汰：</p>
+<ol>
+<li><strong>缓存污染（Cache Pollution）</strong>：一批一次性超长独立请求（无后续复用）涌入副本 $R_1$，占据大量 KV 页并将刚刚静默了几秒的高价值共享前缀 <code>sys_tool_schema (8K)</code> 驱逐出 HBM。</li>
+<li><strong>陈旧窗口引发的缓存颠簸（Stale-Route Thrashing）</strong>：全局路由器依赖异步心跳或统计轮询同步副本缓存状态。设状态同步延迟为 $\tau$，集群总到达率为 $\lambda$，热点前缀占比为 $p_{\text{hot}}$，则在驱逐已发生但全局树尚未更新的陈旧窗口内，期望会有：</li>
+</ol>
+<p>\[N_{\text{stale}} = \lambda \cdot p_{\text{hot}} \cdot \tau\]</p>
+<p>条请求被全局路由器误判为“命中 $R_1$”而继续派往 $R_1$。这些请求在 $R_1$ 上全部遭遇意外 Cache Miss，被迫触发全量重算，导致 $R_1$ 排队延迟骤增并紧急抢占更多 KV 页，进而驱逐其他活跃前缀，形成级联雪崩。</p>
+<div class="formula-card">
+<div class="box-label">公式推导 3 · 价值感知淘汰（Value-Aware Eviction）的单位显存省算密度</div>
+<p>淘汰决策的本质是<strong>单位 HBM 容量所能挽回的未来总 Prefill 计算时间最大化</strong>（经典的加权背包性价比准则）。对一个长度为 $h_p$、近期访问频率估计为 $f_p$（次/秒）的前缀节点 $p$：</p>
+<ul>
+<li>其在本地 HBM 中占用的物理显存为 $M_{\text{KV}}(h_p) = m_{\text{KV}} \cdot h_p$（$m_{\text{KV}}$ 为单 token KV 字节数）；</li>
+<li>保留该前缀在单位时间内节省的期望 GPU 计算时间为 $f_p \cdot \Delta T_{\text{save}}(h_p) = f_p \left(\alpha h_p + \frac{1}{2}\beta h_p^2\right)$。</li>
+</ul>
+<p>两者相除，得到前缀节点 $p$ 的<strong>单位显存计算保护价值密度</strong>：</p>
+<p>\[V_{\text{density}}(p) = \frac{f_p \cdot \Delta T_{\text{save}}(h_p)}{M_{\text{KV}}(h_p)} = \frac{f_p}{m_{\text{KV}}} \left(\alpha + \frac{1}{2}\beta h_p\right)\]</p>
+<p>该公式直接解释了 Preble 淘汰策略的设计依据：</p>
+<ul>
+<li>即使访问频次 $f_p$ 相同，<strong>更长的共享前缀 $h_p$ 在单位显存上具有严格更高的省算价值</strong>（因线性项被 $h_p$ 约去后，二次注意力项仍保留了随 $h_p$ 线性增长的 $\frac{1}{2}\beta h_p$ 溢价）；</li>
+<li>一次性长后缀由于 $f_p \to 0$，其保护价值 $V_{\text{density}} \to 0$，应被最先回收，绝不允许驱逐高频共享前缀；</li>
+<li>当高价值共享前缀确因容量耗尽必须被淘汰时，本地副本需主动向全局路由器发送高优先级注销事件（或提前摘除该副本的路由权重），将陈旧窗口 $\tau$ 压缩至最低。</li>
+</ul>
+</div>
+<h3 id="26-preble-评测汇总与基线对照">2.6 Preble 评测汇总与基线对照</h3>
+<p>论文在 <strong>ToolBench</strong>（高频共享工具文档前缀）、<strong>VideoQA</strong>（超长多模态共享上下文）、多轮对话及混合偏斜到达模式（Skewed Arrival Patterns）下，于 Mistral-7B 与 Llama-2-70B 等开源大模型分布式集群上完成了端到端评测：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">对比基线</th>
+<th style="text-align:left">核心瓶颈</th>
+<th style="text-align:left">Preble 实测优势</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Round-Robin / Least-Loaded</strong>（vLLM 无状态路由）</td>
+<td style="text-align:left">打散前缀导致 $>80\%$ 冗余 Prefill 与 $1/N$ HBM 容量缩水</td>
+<td style="text-align:left">高共享率负载下消除绝大部分冗余计算，避免算力提前饱和</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Consistent Hashing / 严格粘性路由</strong></td>
+<td style="text-align:left">偏斜热点导致单卡 M/G/1 排队发散，其余 GPU 空转</td>
+<td style="text-align:left">通过 E2 Exploration 按需复制热点前缀，动态打平队列倾斜</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>SGLang 早期朴素多副本路由</strong></td>
+<td style="text-align:left">缺乏定量时间折算与淘汰协同，易发生过载与缓存颠簸</td>
+<td style="text-align:left">综合对比 SOTA 基线实现 <strong>1.5×–14.5× 平均延迟降低</strong> 与 <strong>2×–10× p99 尾延迟降低</strong></td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h2 id="三必读论文二llmselector复合-ai-系统节点级路由">三、必读论文二：LLMSELECTOR（复合 AI 系统节点级路由）</h2>
+<p><strong>文献出处</strong>：Lingjiao Chen, Jared Quincy Davis, Boris Hanin, Peter Bailis, Matei Zaharia（Stanford / Databricks），<em>Optimizing Model Selection for Compound AI Systems</em>，2025 年 2 月，<a href="https://arxiv.org/abs/2502.14815"><code>arXiv:2502.14815</code></a>。</p>
+<h3 id="31-从单提示词路由到复合-ai-dag-组合爆炸">3.1 从单提示词路由到复合 AI DAG 组合爆炸</h3>
+<p>单模型路由（Monolithic Prompt Routing，如 FrugalGPT、RouteLLM）只处理孤立请求：面对一条输入，在大小模型池中执行一维分类或级联决策，搜索空间大小为 $M$。但前沿生产应用普遍采用<strong>复合 AI 系统</strong>（Compound AI Systems），将 $K$ 个异构 LLM 模块组织为有向无环图（DAG）：</p>
 <pre><code class="hljs language-text">  [模式 A: 单提示词路由 (Monolithic Prompt Routing)]
-  User Prompt ──► [ Router ] ──► 选 1 个模型 m ∈ {Small, Large} ──► Output
-  搜索空间大小: M （仅一维选择，忽略多步误差耦合）
+  User Prompt ──► [ Router ] ──► 选 1 个模型 m ∈ {Small, ..., Frontier} ──► Output
+  搜索空间大小: M （一维独立决策，无跨步误差耦合）
 
-  [模式 B: 复合 AI 系统 DAG 路由 (LLMSELECTOR)]
+  [模式 B: 复合 AI 系统 DAG 节点级路由 (LLMSELECTOR)]
                                 ┌──► [Node 2a: 正方推理 m_2a] ──┐
   Input ──► [Node 1: 拆解 m_1] ─┤                               ├──► [Node 3: 裁判 m_3] ──► Output
                                 └──► [Node 2b: 反方质疑 m_2b] ──┘
-  搜索空间大小: M^K （例如 M=5, K=8 时高达 390,625 种配置！）
+  搜索空间大小: M^K （例如 M = 5, K = 8 时高达 5^8 = 390,625 种配置！）
 </code></pre>
-<p>在模式 B 中，每个节点 $v_k$ 可从候选池 $\mathcal{M} = \{m^{(1)}, \dots, m^{(M)}\}$ 中独立选型，其代价向量不仅包含<strong>单次调用美元成本 $c_k(m_k)$</strong>，还包含<strong>节点执行延迟 $\ell_k(m_k)$</strong>。</p>
-<h3 id="42-复杂度坍缩单调性定理与坐标迭代">4.2 复杂度坍缩：单调性定理与坐标迭代</h3>
-<p>LLMSELECTOR 证明了在满足以下两项条件时，无需枚举指数级的 $M^K$ 组合：</p>
+<p>复合系统的模型选择面临两重根本障碍：</p>
 <ol>
-<li><strong>端到端单调性（End-to-End Monotonicity）</strong>：记端到端系统质量为 $Q(\mathbf{m}) = F\big(q_1(m_1), \dots, q_K(m_K)\big)$，其中 $q_k(m_k)$ 为节点 $k$ 在上游输入分布下的局部性能，且对任意 $k$ 满足 $\frac{\partial F}{\partial q_k} \ge 0$。</li>
-<li><strong>LLM 模块级诊断器（Diagnostic LLM）</strong>：给定验证子集 $\mathcal{D}_{\text{val}}$（大小 $N_{\text{val}}$）上固定其余节点 $\mathbf{m}_{-k}$ 产生的输入切片，诊断器能直接输出节点 $k$ 候选模型的局部估计分数 $\hat{q}_k(m \mid \mathbf{m}_{-k})$，而无需重跑后续节点。</li>
+<li><strong>能力异构性打破“全用最强模型”直觉</strong>：不同模型在子任务上专长迥异（代码生成、长文信息抽取、严格逻辑审校、结构化格式遵循）。将所有节点统一绑定到单一旗舰模型不仅成本高昂，实证中端到端准确率往往远低于“专才组合”的异构配置。</li>
+<li><strong>上游分布漂移与 $M^K$ 组合爆炸</strong>：节点 $v_i$ 的模型选择会改变其输出分布与错误模式，从而改变下游节点 $v_j$ 的输入难度（例如生成器的幻觉类型直接决定审校器能否检出）。因此不能将各节点完全独立评测，而穷举全部 $\mathbf{m} = (m_1, \dots, m_K) \in \mathcal{M}^K$ 在验证集 $\mathcal{D}_{\text{val}}$（大小 $N_{\text{val}}$）上运行端到端评测的总前向调用量高达 $N_{\text{val}} \cdot K \cdot M^K$，在资金与时间上完全不可行。</li>
 </ol>
-<p>在此条件下，将优化过程转化为 $T$ 轮坐标上升（Coordinate Ascent）：</p>
+<hr>
+<h3 id="32-核心推导单调性定理坐标上升收敛与复杂度坍缩">3.2 核心推导：单调性定理、坐标上升收敛与复杂度坍缩</h3>
+<p>给定工作流 DAG $G = (V, E)$（$|V| = K$）、候选模型池 $\mathcal{M} = \{m^{(1)}, \dots, m^{(M)}\}$、验证集 $\mathcal{D}_{\text{val}}$（样本量 $N_{\text{val}}$）、每节点平均美元成本 $c_k(m_k)$ 与平均执行延迟 $\ell_k(m_k)$，<strong>复合系统模型选择问题</strong>（Model Selection Problem, MSP）形式化为：</p>
+<p>\[\max_{\mathbf{m} = (m_1, \dots, m_K) \in \mathcal{M}^K} \; Q(m_1, \dots, m_K)\]</p>
+<p>\[\text{s.t.} \quad \sum_{k=1}^{K} c_k(m_k) \le B, \qquad \max_{P \in \text{Paths}(G)} \sum_{k \in P} \ell_k(m_k) \le L_{\max}\]</p>
+<p>其中 $\text{Paths}(G)$ 为 DAG 从源节点到汇节点的全部有向路径集合。LLMSELECTOR 依托两项实证与理论洞察击穿 $O(M^K)$ 壁垒：</p>
+<ol>
+<li><strong>端到端单调性（End-to-End Monotonicity）</strong>：固定其余节点的模型配置 $\mathbf{m}_{-k}$ 时，系统端到端质量 $Q(m_k, \mathbf{m}_{-k})$ 通常是模块 $k$ 在当前上游输入分布下的局部性能 $q_k(m_k \mid \mathbf{m}_{-k})$ 的单调非减函数。</li>
+<li><strong>基于 LLM 的模块级诊断器（Diagnostic LLM）</strong>：无需把模块 $k$ 的每个候选输出送入全部下游节点重跑整条 DAG，直接利用诊断 LLM（Judge）对模块 $k$ 的局部输入-输出切片打分，以极低开销获得高保真局部估计 $\hat{q}_k(m \mid \mathbf{m}_{-k})$。</li>
+</ol>
+<div class="formula-card">
+<div class="box-label">公式推导 4 · 坐标上升单调收敛证明与 $O(M^K) \to O(T K M)$ 复杂度压缩比</div>
+<p><strong>Step 1：坐标上升更新规则与单调收敛保证</strong></p>
+<p>设系统端到端质量可表示为 $Q(\mathbf{m}) = F\big(q_1(m_1 \mid \mathbf{m}_{-1}), \dots, q_K(m_K \mid \mathbf{m}_{-K})\big)$，满足模块级单调性：对任意 $k \in \{1, \dots, K\}$，</p>
+<p>\[q_k(m_k' \mid \mathbf{m}_{-k}) \ge q_k(m_k \mid \mathbf{m}_{-k}) \implies Q(m_k', \mathbf{m}_{-k}) \ge Q(m_k, \mathbf{m}_{-k})\]</p>
+<p>LLMSELECTOR 从初始配置 $\mathbf{m}^{(0)}$ 出发，在第 $t$ 轮迭代中依次扫描节点 $k = 1, \dots, K$。记更新节点 $k$ 前的当前配置为 $\mathbf{m}_{\text{cur}}$，固定其余 $K-1$ 个节点 $\mathbf{m}_{-k}$，在本地切片上评测所有 $M$ 个候选模型并更新：</p>
+<p>\[m_k^{\text{new}} = \arg\max_{m \in \mathcal{M}} \; \hat{q}_k(m \mid \mathbf{m}_{-k})\]</p>
+<p>若局部诊断器保持序一致性（即 $\hat{q}_k(m_k^{\text{new}}) \ge \hat{q}_k(m_k^{\text{cur}}) \iff q_k(m_k^{\text{new}}) \ge q_k(m_k^{\text{cur}})$），则每一步坐标更新严格满足：</p>
+<p>\[Q(\mathbf{m}^{(t, k)}) = Q(m_k^{\text{new}}, \mathbf{m}_{-k}) \ge Q(m_k^{\text{cur}}, \mathbf{m}_{-k}) = Q(\mathbf{m}^{(t, k-1)})\]</p>
+<p>由于离散配置空间 $\mathcal{M}^K$ 有限且有上界 $Q_{\max} \le 1$，单调非减序列 $\{Q(\mathbf{m}^{(t, k)})\}$ 必然在有限步内收敛至坐标级驻点（局部 Nash 最优）；若进一步满足跨节点性能解耦（$q_k$ 仅依赖 $m_k$），则 $T = 1$ 轮即可精确抵达全局最优 $\mathbf{m}^*$。在真实耦合工作流中，实证表明 $T = 1 \sim 2$ 轮即可充分收敛。</p>
+<p><strong>Step 2：模块前向调用复杂度精确压缩比</strong></p>
 <ul>
-<li><strong>穷举搜索总调用量</strong>：$O(N_{\text{val}} \cdot K \cdot M^K)$</li>
-<li><strong>LLMSELECTOR 总调用量</strong>：每轮对 $K$ 个节点依次评估 $M$ 个候选模型，总量为：</li>
+<li>
+<p><strong>穷举搜索</strong>：遍历全部 $M^K$ 种配置，每种配置需执行 $K$ 个模块处理 $N_{\text{val}}$ 条验证样本：</p>
+<p>\[\mathcal{C}_{\text{exhaust}} = N_{\text{val}} \cdot K \cdot M^K\]</p>
+</li>
+<li>
+<p><strong>LLMSELECTOR 坐标上升</strong>：每轮对 $K$ 个模块各仅测试 $M$ 个候选模型在 $N_{\text{val}}$ 条缓存输入切片上的输出，迭代 $T$ 轮：</p>
+<p>\[\mathcal{C}_{\text{LLMSELECTOR}} = T \cdot K \cdot M \cdot N_{\text{val}}\]</p>
+</li>
+<li>
+<p><strong>理论加速 / 压缩倍数</strong>：</p>
+<p>\[\text{Compression}(M, K, T) = \frac{\mathcal{C}_{\text{exhaust}}}{\mathcal{C}_{\text{LLMSELECTOR}}} = \frac{M^{K-1}}{T}\]</p>
+</li>
 </ul>
-<p>\[
-\mathcal{C}_{\text{LLMSELECTOR}} = O(T \cdot K \cdot M \cdot N_{\text{val}})
-\]</p>
-<p>实证中通常 $T = 1 \sim 2$ 轮即收敛，搜索复杂度从 $M$ 的指数级直接坍缩为线性级。</p>
-<h3 id="43-严格美元预算与-dag-关键路径延迟的双重约束优化">4.3 严格美元预算与 DAG 关键路径延迟的双重约束优化</h3>
-<p>在真实生产部署中，复合 AI 系统同时受限于<strong>总美元预算 $B$</strong>与<strong>端到端 SLA 延迟上限 $L_{\max}$</strong>。设 DAG $G = (V, E)$ 的所有从源到汇的路径为 $\text{Paths}(G)$，完整约束优化为：</p>
-<p>\[
-\max_{\mathbf{m} \in \mathcal{M}^K} \; Q(\mathbf{m}) \quad \text{s.t.} \quad \sum_{k=1}^{K} c_k(m_k) \le B, \qquad \max_{P \in \text{Paths}(G)} \sum_{k \in P} \ell_k(m_k) \le L_{\max}
-\]</p>
-<p>借助<strong>双层优化 / 拉格朗日松弛（Lagrangian Relaxation）</strong>，引入成本乘子 $\lambda \ge 0$ 与延迟乘子 $\mu \ge 0$，将全局问题分解为节点级局部效用最大化：</p>
-<p>\[
-\mathcal{L}(\mathbf{m}; \lambda, \mu) = Q(\mathbf{m}) - \lambda \sum_{k=1}^{K} c_k(m_k) - \mu \cdot \max_{P \in \text{Paths}(G)} \sum_{k \in P} \ell_k(m_k)
-\]</p>
-<p>在单步更新节点 $k$（固定 $\mathbf{m}_{-k}$）时，记移除节点 $k$ 前后 DAG 关键路径延迟的边际变化为 $\Delta L_{\text{crit}}(k, m_k)$：</p>
-<ul>
-<li><strong>若节点 $k$ 位于当前关键路径上</strong>（如上图中较慢的 <code>Node 2b</code>）：任何延迟增加都会直接推高整条 DAG 的完成时间（$\Delta L_{\text{crit}} = \ell_k(m_k) - \ell_k(m_k^{\text{cur}})$），此时局部决策 $\hat{q}_k(m_k) - \lambda c_k(m_k) - \mu \Delta L_{\text{crit}}$ 会强烈惩罚高延迟大模型；</li>
-<li><strong>若节点 $k$ 位于存在富裕时间余量（Slack）的非关键并行分支上</strong>（如快速分支 <code>Node 2a</code>）：只要 $\ell_{2a}(m_{2a}) \le \ell_{2b}(m_{2b})$，则 $\Delta L_{\text{crit}} = 0$！此时路由优化器可以<strong>“免费”利用并行分支的 Slack</strong>，给 <code>Node 2a</code> 分配准确率更高但推理略慢的模型（如强推理模型），完全不拖累端到端 SLA。</li>
-</ul>
-<p>通过对候选模型绘制<strong>质量-成本上凸包（Upper Convex Hull）</strong>并采用贝叶斯/代理模型辅助调节 $(\lambda, \mu)$，系统能以极低搜索成本精确追踪复合 AI 系统的 Pareto 最优前沿。</p>
-<div class="callout"><p><strong>工程陷阱提示：DAG 关键路径上的“均匀分配错觉”</strong>
-很多人直觉上认为并行多分支（如 Multi-Agent Debate 的两个并行辩手）应该分配相同规格的模型。事实上，受异构延迟与不同模型擅长领域影响，让一个快模型和一个慢模型并行时，快模型分支的延迟余量（Slack）本质上是被白白浪费的；在预算允许下，把慢但高精度的强模型或长思维链模型放在有 Slack 的非关键分支上，往往能在不增加任何端到端延迟的前提下大幅推高整体准确率。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">工作流规模 $(M, K, T)$</th>
+<th style="text-align:left">穷举配置数 $M^K$</th>
+<th style="text-align:left">穷举模块调用（$N_{\text{val}} = 200$）</th>
+<th style="text-align:left">LLMSELECTOR 调用量</th>
+<th style="text-align:left">复杂度压缩倍数 $M^{K-1}/T$</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">$M=4, K=3, T=2$</td>
+<td style="text-align:left">$64$</td>
+<td style="text-align:left">$38{,}400$</td>
+<td style="text-align:left">$4{,}800$</td>
+<td style="text-align:left"><strong>$8\times$</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">$M=4, K=5, T=2$</td>
+<td style="text-align:left">$1{,}024$</td>
+<td style="text-align:left">$1{,}024{,}000$</td>
+<td style="text-align:left">$8{,}000$</td>
+<td style="text-align:left"><strong>$128\times$</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">$M=5, K=8, T=2$</td>
+<td style="text-align:left">$390{,}625$</td>
+<td style="text-align:left">$625{,}000{,}000$</td>
+<td style="text-align:left">$16{,}000$</td>
+<td style="text-align:left"><strong>$39{,}062.5\times$</strong></td>
+</tr>
+</tbody>
+</table></div>
 </div>
 <hr>
-<h2 id="五实战衔接将-miniengine-milestone-3-扩展为-preble-分布式路由集群">五、实战衔接：将 MiniEngine Milestone 3 扩展为 Preble 分布式路由集群</h2>
-<p>在 <code>upstream-miniengine/miniengine/</code> 中，Milestone 3 已经为单机 GPU 引擎铺设好了全部核心观测与缓存基础设施：</p>
+<h3 id="33-核心推导拉格朗日松弛与-dag-关键路径-slack-免费升级定理">3.3 核心推导：拉格朗日松弛与 DAG 关键路径 Slack 免费升级定理</h3>
+<p>在真实线上部署中，必须同时满足总美元预算 $\sum_k c_k(m_k) \le B$ 与端到端关键路径延迟 $\max_{P \in \text{Paths}(G)} \sum_{k \in P} \ell_k(m_k) \le L_{\max}$。通过引入非负对偶乘子 $\lambda \ge 0$（成本影子价格）与 $\mu \ge 0$（延迟影子价格），构造拉格朗日松弛目标：</p>
+<p>\[\mathcal{L}(\mathbf{m}; \lambda, \mu) = Q(\mathbf{m}) - \lambda \sum_{k=1}^{K} c_k(m_k) - \mu \cdot L_{\text{crit}}(\mathbf{m})\]</p>
+<p>其中 $L_{\text{crit}}(\mathbf{m}) = \max_{P \in \text{Paths}(G)} \sum_{k \in P} \ell_k(m_k)$。在坐标上升更新单个节点 $v_k$（固定其余节点 $\mathbf{m}_{-k}$）时，关键路径延迟并非线性随 $\ell_k(m_k)$ 变化，而是呈现显著的<strong>分段线性相变</strong>（Piecewise-Linear Regime Change）。</p>
+<div class="formula-card">
+<div class="box-label">公式推导 5 · DAG 节点松弛余量（Slack）与零延迟增量升级边界</div>
+<p>给定当前配置 $\mathbf{m}^{\text{cur}}$，对 DAG 执行一次 $O(|V| + |E|)$ 正向与反向拓扑动态规划，计算每个节点 $v_k$ 的四个关键时间量：</p>
+<ul>
+<li><strong>最早开始时间</strong>（Earliest Start Time）：$\text{EST}(v_k) = \max_{u \in \text{Pred}(v_k)} \text{EFT}(u)$（入口节点为 $0$）；</li>
+<li><strong>最早完成时间</strong>（Earliest Finish Time）：$\text{EFT}(v_k) = \text{EST}(v_k) + \ell_k(m_k^{\text{cur}})$；全图关键路径时长 $L_{\text{crit}}^{\text{cur}} = \max_{v \in V} \text{EFT}(v)$；</li>
+<li><strong>最晚完成时间</strong>（Latest Finish Time）：$\text{LFT}(v_k) = \min_{w \in \text{Succ}(v_k)} \text{LST}(w)$（出口节点为 $L_{\text{crit}}^{\text{cur}}$），且 $\text{LST}(v_k) = \text{LFT}(v_k) - \ell_k(m_k^{\text{cur}})$；</li>
+<li><strong>节点延迟松弛余量（Total Slack）</strong>：</li>
+</ul>
+<p>\[\text{Slack}(v_k) = \text{LFT}(v_k) - \text{EFT}(v_k) \ge 0\]</p>
+<p>现将节点 $v_k$ 的模型从 $m_k^{\text{cur}}$ 替换为候选模型 $m_k$，记其单节点延迟增量为 $\Delta \ell_k = \ell_k(m_k) - \ell_k(m_k^{\text{cur}})$。整个 DAG 关键路径的边际延迟变化为：</p>
+<p>\[\Delta L_{\text{crit}}(k, m_k) = \max\!\Big(0,\; \Delta \ell_k - \text{Slack}(v_k)\Big)\]</p>
+<p>代入节点 $v_k$ 的局部拉格朗日最大化目标：</p>
+<p>\[m_k^{\text{new}} = \arg\max_{m \in \mathcal{M}} \Big[\hat{q}_k(m \mid \mathbf{m}_{-k}) - \lambda \cdot c_k(m) - \mu \cdot \max\!\big(0,\; \ell_k(m) - \ell_k(m_k^{\text{cur}}) - \text{Slack}(v_k)\big)\Big]\]</p>
+<p>由此立即得到两个截然不同的工程区间：</p>
+<ol>
+<li><strong>关键路径节点（$\text{Slack}(v_k) = 0$）</strong>：任意正向延迟增量 $\Delta \ell_k > 0$ 都会直接等额推高整条 DAG 的端到端延迟（$\Delta L_{\text{crit}} = \Delta \ell_k$），受 $-\mu \Delta \ell_k$ 强惩罚，优化器偏好高吞吐、低 TTFT 的轻量或中等规格模型。</li>
+<li><strong>非关键并行分支节点（$\text{Slack}(v_k) > 0$）</strong>：只要替换后的新模型延迟满足 $\ell_k(m_k) \le \ell_k(m_k^{\text{cur}}) + \text{Slack}(v_k)$，则 $\Delta L_{\text{crit}} = 0$，<strong>延迟惩罚项完全为零</strong>！优化器可以在不增加任何端到端 SLA 延迟的前提下，把更慢但高精度的强推理模型“免费”塞入该分支，最大化全局质量。</li>
+</ol>
+<p>在离线搜索阶段，还可先对每个节点的候选模型构造<strong>质量-成本上凸包</strong>（Upper Convex Hull），直接剪除严格被支配的劣质候选，再结合贝叶斯/代理模型（Surrogate Model）调整对偶乘子 $(\lambda, \mu)$，以极低查询预算追踪完整 Pareto 前沿。</p>
+</div>
+<hr>
+<h3 id="34-实证结论错误相关性非单调反例与工程边界">3.4 实证结论、错误相关性非单调反例与工程边界</h3>
+<p>在 <strong>Multi-Agent Debate</strong>、<strong>Self-Refine</strong> 等代表性复合 AI 系统上（模型池涵盖 GPT-4o、Claude 3.5 Sonnet、Gemini 1.5 及开源模型），LLMSELECTOR 验证了以下核心结论：</p>
+<ul>
+<li><strong>大幅超越同构最优单一模型</strong>：相比“所有节点均使用表现最好的单一旗舰 LLM”，LLMSELECTOR 带来 <strong>5% 至 70% 的端到端准确率提升</strong>；在严格美元预算约束下，异构组合以更低成本击败同构旗舰配置。</li>
+<li><strong>自动发现反直觉的异构专长分工</strong>：节点级诊断器常自动收敛到“廉价快速生成器 + 强逻辑反思/审校器”或“代码专长模型生成 + 强推理模型裁判”的非均匀配置，精准契合子任务瓶颈。</li>
+</ul>
+<p>同时，在生产落地时必须清晰识别 LLMSELECTOR 的三大边界条件：</p>
+<div class="intuition-box">
+<div class="box-label">理论边界 · 并行集成中的非单调性反例（错误相关性证明）与三项工程局限</div>
+<p><strong>1. 非单调性失效（Non-Monotonicity via Correlated Errors）</strong></p>
+<p>假设某并行分支包含两个独立生成器 $v_a, v_b$，随后由一个理想校验器（只要至少一个生成器答对即可选出正确答案）汇聚。设候选模型 $m_1$ 单体错误率 $e_1 = 0.15$（准确率 $85\%$），候选模型 $m_2$ 单体错误率 $e_2 = 0.18$（准确率 $82\%$）。记两个并行节点同时犯错的指示变量为 $I_a, I_b \in \{0, 1\}$，皮尔逊相关系数为 $\rho_{a,b}$。由协方差定义 $\text{Cov}(I_a, I_b) = \mathbb{E}[I_a I_b] - e_a e_b = \rho_{a,b} \sqrt{e_a(1-e_a)e_b(1-e_b)}$，两者<strong>同时犯错</strong>（导致系统失败）的概率为：</p>
+<p>\[P_{\text{fail}}(v_a, v_b) = e_a e_b + \rho_{a,b} \sqrt{e_a(1 - e_a)\, e_b(1 - e_b)}\]</p>
+<ul>
+<li><strong>同质配置 $(m_1, m_1)$</strong>：若两个同源旗舰模型在难题上的错误高度正相关（$\rho = 0.90$），则 $P_{\text{fail}}(m_1, m_1) = 0.15^2 + 0.90 \times 0.15 \times 0.85 = 0.0225 + 0.11475 = \mathbf{13.73\%}$（端到端准确率 $86.27\%$）；</li>
+<li><strong>异构配置 $(m_1, m_2)$</strong>：若不同家族模型的错误接近正交（$\rho = 0.10$），则 $P_{\text{fail}}(m_1, m_2) = 0.15 \times 0.18 + 0.10 \sqrt{0.1275 \times 0.1476} = 0.0270 + 0.0137 = \mathbf{4.07\%}$（端到端准确率 <strong>$95.93\%$</strong>！）。</li>
+</ul>
+<p>此时若执行逐节点贪心坐标上升，节点 $v_b$ 在局部打分下会把 $m_2$（$82\%$）替换为 $m_1$（$85\%$），结果反而令端到端准确率暴跌近 $10$ 个百分点！<strong>工程修复</strong>：在建图阶段将强互补的并行辩论/采样组打包为<strong>耦合超模块</strong>（Super-Module）联合评估，或在诊断器打分中显式加入与对偶分支输出的错误差异度惩罚。</p>
+<p><strong>2. 诊断 LLM 偏差（Judge Bias）</strong></p>
+<p>局部诊断器若存在长度偏爱（Verbosity Bias）、位置偏爱或自亲和偏差（Self-Preference，偏爱与自身同源的模型输出），会系统性扭曲 $\hat{q}_k(m)$ 的排序，破坏坐标上升的序一致性前提。工程上常采用轻量级验证器、单元测试/规则校验或跨家族多裁判集成来抑制偏差。</p>
+<p><strong>3. 离线静态配置 vs. 在线难度自适应</strong></p>
+<p>LLMSELECTOR 离线产出全局静态节点映射 $\mathbf{m}^*$，对简单样本与极端困难样本执行同一套模型组合。将其与在线请求难度感知路由（动态降级/早退）结合，可进一步释放尾部成本空间。</p>
+</div>
+<hr>
+<h2 id="四双层正交协同与向-lecture-15-的演进边界">四、双层正交协同与向 Lecture 15 的演进边界</h2>
+<p>将 <strong>LLMSELECTOR</strong> 与 <strong>Preble</strong> 叠放在完整推理控制面栈中，二者构成清晰的<strong>自顶向下正交分工</strong>：</p>
+<pre><code class="hljs language-text">  [应用编排层 · LLMSELECTOR]
+  输入复合 DAG ──► 为每个节点 v_k 选择目标模型规格 m_k* ∈ M（满足预算 B 与关键路径 L_max）
+                                          │
+                                          ▼ (发出针对目标模型 m_k* 的具体推理请求 r)
+  [集群控制面 · Preble E2 Router]
+  查询模型 m_k* 集群的 Global Radix Index ──► 在 N 个同构副本中选出最优 GPU 副本 g*
+                                          │
+                                          ▼ (Exploitation 复用 KV / Exploration 按需复制)
+  [单机执行层 · MiniEngine / vLLM / SGLang]
+  Iteration Scheduler (Continuous Batching + Chunked Prefill) + Local RadixCache + PagedAttention
+</code></pre>
+<h3 id="为什么还需要-lecture-15agentic-workflows">为什么还需要 Lecture 15（Agentic Workflows）？</h3>
+<p>即便同时部署了 LLMSELECTOR 与 Preble，集群控制面仍停留在<strong>单请求粒度</strong>（Request-Level）：每当一个多步 Agent 程序发起一次工具调用（例如代码执行、数据库检索），推理引擎就会认为该请求已经结束；工具返回后发起的下一次 LLM 调用会被视为一条全新孤立请求，重新排在 FCFS 队列末尾。</p>
+<p>这导致严重的<strong>程序级队头阻塞</strong>（Program-Level Head-of-Line Blocking）：一个只需 2 步就能结束的短 Agent 程序，在每次工具返回后都要排在长达 12 步的重型 Agent 后面苦等，拉爆全集群的平均程序完成时间（Average Program Completion Time, Avg PCT）。</p>
+<div class="interactive-widget" data-widget="cs349d-agent-sched"></div>
+<div class="intuition-box">
+<div class="box-label">交互实验指导 · 从 L14 请求级路由迈向 L15 程序级调度（Autellix）</div>
+<p>点击上方组件顶部的两个切换按钮，对比请求级 FCFS 与程序级调度在混合 Agent 负载下的端到端相变：</p>
+<ol>
+<li>在 <code>传统 FCFS (vLLM)</code> 模式下，短 Agent（2 步）被长 Agent（12 步）反复穿插阻塞，端到端耗时高达 <strong><code>26.0 s</code></strong>，几乎与 12 步长 Agent（<code>28.0 s</code>）无异，平均完成时间（Avg PCT）劣化至 <code>27.0 s</code>。</li>
+<li>切至 <code>Autellix 程序级调度</code> 后，调度器将整个多步 Agent 提升为一等公民并追踪累计服务时间（类似 OS 的 MLFQ / LAS），短 Agent 耗时骤降至 <strong><code>4.2 s</code></strong>（加速 $6.2\times$），长 Agent 几乎无损（<code>28.5 s</code>），整体 Avg PCT 直降 <strong><code>40%</code></strong>——这正是 <a href="../lec15-agentic-workflows/">Lecture 15: Agentic Workflows</a> 中 <strong>Autellix</strong> 与 <strong>Parrot</strong> 的核心出发点。</li>
+</ol>
+</div>
+<hr>
+<h2 id="五实战衔接基于-cs349d-miniengine-milestone-3-构建-preble-路由器">五、实战衔接：基于 CS349D-MiniEngine Milestone 3 构建 Preble 路由器</h2>
+<p>在 <code>CS349D-MiniEngine</code> 源码中（详见 <a href="../milestone3-chunked-radix/">Milestone 3</a>），单副本引擎已经暴露了向 Preble 分布式路由集群演进所需的全部底层原语与观测指标：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">MiniEngine 真实源码文件与符号</th>
 <th style="text-align:left">Milestone 3 单机职责</th>
-<th style="text-align:left">向 Preble 分布式集群演进的接口复用</th>
+<th style="text-align:left">向 Preble 分布式集群扩展的接口映射</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><code>radix_cache.py</code> (<code>RadixCache</code>, <code>RadixNode</code>, <code>MatchResult</code>, <code>CacheMetrics</code>, <code>match_prefix</code>)</td>
-<td style="text-align:left">页对齐前缀树查找、锁定在途页（<code>inc_lock_ref</code> / <code>dec_lock_ref</code>）与 LRU 淘汰（<code>evict</code>）</td>
-<td style="text-align:left">作为每个 Worker 节点的本地缓存后端；全局路由器需同步其写入与淘汰事件以维护 Global Radix Index</td>
+<td style="text-align:left"><code>miniengine/radix_cache.py</code>：<code>RadixCache</code>、<code>RadixNode</code>（<code>key</code> / <code>pages</code> / <code>ref_count</code> / <code>last_access</code>）、<code>MatchResult</code>、<code>CacheMetrics</code>、<code>match_prefix</code>、<code>inc_lock_ref</code>、<code>dec_lock_ref</code>、<code>insert_and_return</code>、<code>evict</code></td>
+<td style="text-align:left">页对齐基数树查找、保护在途请求的引用计数锁以及 LRU 淘汰</td>
+<td style="text-align:left">作为每台 Worker 副本的本地 KV 缓存后端；若升级为 Preble 价值感知淘汰，只需将 <code>evict()</code> 的叶节点排序键从纯 <code>last_access</code> 替换为 $V_{\text{density}}(p)$，并在淘汰时推送注销事件</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>server.py</code> (<code>GET /cache_stats</code>, <code>POST /v1/chat/completions</code>)</td>
-<td style="text-align:left">暴露 <code>hit_rate</code>、<code>num_cached_pages</code>、<code>pool_num_free</code>、<code>pool_num_evictable</code> 等实时指标</td>
-<td style="text-align:left">全局路由器通过定期轮询或心跳订阅各 Worker 的 <code>/cache_stats</code> 获取显存水位与驱逐压力</td>
+<td style="text-align:left"><code>miniengine/server.py</code>：<code>GET /cache_stats</code>、<code>POST /v1/chat/completions</code>（含 <code>usage.cache_hit_tokens</code>）</td>
+<td style="text-align:left">实时返回 <code>hit_rate</code>、<code>total_lookups</code>、<code>total_hit_tokens</code>、<code>total_evicted_pages</code>、<code>num_cached_pages</code>、<code>pool_num_free</code>、<code>pool_num_evictable</code></td>
+<td style="text-align:left">全局路由器通过异步心跳轮询各副本 <code>/cache_stats</code>，感知空闲页与可驱逐页水位，并校验预期命中与实测 <code>cache_hit_tokens</code> 偏差以检测陈旧视图</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>scheduler.py</code> (<code>Scheduler</code>, <code>self.waiting</code>, <code>self.running</code>, <code>add_request</code>, <code>step</code>)</td>
-<td style="text-align:left">维护单卡等待队列与正在运行批，执行连续批处理与 chunked prefill</td>
-<td style="text-align:left">扩展 <code>/queue_stats</code> 暴露 <code>waiting_tokens</code> 与当前预估排队延迟 $W(g)$，供全局 E2 代价函数评估 $\Delta Q$</td>
+<td style="text-align:left"><code>miniengine/scheduler.py</code>：<code>Scheduler</code>（<code>self.waiting</code>、<code>self.running</code>、<code>max_running</code>、<code>add_request</code>、<code>_step_paged</code>）</td>
+<td style="text-align:left">维护等待队列与运行批，执行分页准入与连续批处理</td>
+<td style="text-align:left">扩展只读端点 <code>GET /queue_stats</code>，暴露 <code>waiting_tokens</code>、在途 <code>running_count</code> 与预估队列排队延迟 $W(g)$，供全局 E2 代价函数实时评估 $\Delta Q$</td>
 </tr>
 </tbody>
 </table></div>
-<p>下面展示一个基于 Milestone 3 接口设计的精简版 <strong>Preble-Style E2 集群路由器</strong>核心控制流原型（仅作架构演示）：</p>
-<pre><code class="hljs language-python"><span class="hljs-keyword">import</span> time
-<span class="hljs-keyword">from</span> dataclasses <span class="hljs-keyword">import</span> dataclass
+<p>下面给出一个直接对接 Milestone 3 接口的 <strong>Preble-Style E2 集群路由器</strong>核心控制流原型。注意代码中引入了<strong>链式页哈希索引</strong>（避免直接用 <code>tuple(tokens[:end])</code> 作为字典键引发 $O(L^2)$ 内存爆炸），并同时支持一阶线性与二阶因果注意力 Prefill 代价模型：</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">from</span> dataclasses <span class="hljs-keyword">import</span> dataclass
+
 
 <span class="hljs-meta">@dataclass</span>
 <span class="hljs-keyword">class</span> <span class="hljs-title class_">ReplicaTelemetry</span>:
+    <span class="hljs-string">&quot;&quot;&quot;聚合自单个 MiniEngine 实例的 /cache_stats 与 /queue_stats&quot;&quot;&quot;</span>
+
     url: <span class="hljs-built_in">str</span>
-    waiting_tokens: <span class="hljs-built_in">int</span>        <span class="hljs-comment"># 来自 scheduler.waiting 的未处理 Prefill/Decode 积压</span>
-    pool_num_free: <span class="hljs-built_in">int</span>         <span class="hljs-comment"># 来自 GET /cache_stats</span>
-    pool_num_evictable: <span class="hljs-built_in">int</span>    <span class="hljs-comment"># 来自 GET /cache_stats</span>
-    prefill_rate_tok_s: <span class="hljs-built_in">float</span>  <span class="hljs-comment"># 标定后的单卡 Prefill 速率 T_prefill_rate</span>
-    dec_overhead_s: <span class="hljs-built_in">float</span>      <span class="hljs-comment"># 当前运行批带来的排队估时 W(g)</span>
+    waiting_tokens: <span class="hljs-built_in">int</span>        <span class="hljs-comment"># 来自 scheduler.waiting 尚未 Prefill 的积压 token 数</span>
+    running_decode_reqs: <span class="hljs-built_in">int</span>   <span class="hljs-comment"># 来自 len(scheduler.running)</span>
+    pool_num_free: <span class="hljs-built_in">int</span>         <span class="hljs-comment"># 来自 GET /cache_stats[&quot;pool_num_free&quot;]</span>
+    pool_num_evictable: <span class="hljs-built_in">int</span>    <span class="hljs-comment"># 来自 GET /cache_stats[&quot;pool_num_evictable&quot;]</span>
+    alpha_s_per_tok: <span class="hljs-built_in">float</span>     <span class="hljs-comment"># 标定的线性 Prefill 耗时系数 α (如 2e-5 s/tok 对应 50K tok/s)</span>
+    beta_s_per_tok2: <span class="hljs-built_in">float</span>     <span class="hljs-comment"># 标定的二次注意力耗时系数 β (如 5.8e-10 s/tok^2)</span>
+    decode_step_s: <span class="hljs-built_in">float</span>       <span class="hljs-comment"># 当前运行批单步 Decode 抢占带来的排队基线 W_base</span>
+
 
 <span class="hljs-keyword">class</span> <span class="hljs-title class_">PrebleStyleE2Router</span>:
-    <span class="hljs-string">&quot;&quot;&quot;位于多个 CS349D-MiniEngine 实例前端的状态感知路由器&quot;&quot;&quot;</span>
+    <span class="hljs-string">&quot;&quot;&quot;位于 N 个 CS349D-MiniEngine 实例前端的状态感知 E2 路由器&quot;&quot;&quot;</span>
 
-    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, replicas: <span class="hljs-built_in">list</span>[ReplicaTelemetry], evict_penalty: <span class="hljs-built_in">float</span> = <span class="hljs-number">0.05</span></span>):
-        <span class="hljs-variable language_">self</span>.replicas = {r.url: r <span class="hljs-keyword">for</span> r <span class="hljs-keyword">in</span> replicas}
-        <span class="hljs-comment"># 全局简版前缀索引: prefix_chunk_hash -&gt; set[replica_url]</span>
-        <span class="hljs-variable language_">self</span>.global_prefix_index: <span class="hljs-built_in">dict</span>[<span class="hljs-built_in">tuple</span>[<span class="hljs-built_in">int</span>, ...], <span class="hljs-built_in">set</span>[<span class="hljs-built_in">str</span>]] = {}
-        <span class="hljs-variable language_">self</span>.evict_penalty = evict_penalty
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">
+        self,
+        replicas: <span class="hljs-built_in">list</span>[ReplicaTelemetry],
+        page_size: <span class="hljs-built_in">int</span> = <span class="hljs-number">16</span>,
+        evict_penalty_s: <span class="hljs-built_in">float</span> = <span class="hljs-number">0.05</span>,
+        retraction_penalty_s: <span class="hljs-built_in">float</span> = <span class="hljs-number">10.0</span>,
+    </span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-variable language_">self</span>.replicas: <span class="hljs-built_in">dict</span>[<span class="hljs-built_in">str</span>, ReplicaTelemetry] = {r.url: r <span class="hljs-keyword">for</span> r <span class="hljs-keyword">in</span> replicas}
+        <span class="hljs-variable language_">self</span>.page_size = page_size
+        <span class="hljs-variable language_">self</span>.evict_penalty_s = evict_penalty_s
+        <span class="hljs-variable language_">self</span>.retraction_penalty_s = retraction_penalty_s
+        <span class="hljs-comment"># 链式块哈希索引: (parent_hash, page_tokens_tuple) -&gt; (block_hash, set[replica_url])</span>
+        <span class="hljs-comment"># 空间复杂度与总页数线性 O(TotalPages)，消除 O(L^2) 前缀拷贝内存开销</span>
+        <span class="hljs-variable language_">self</span>.global_prefix_index: <span class="hljs-built_in">dict</span>[<span class="hljs-built_in">int</span>, <span class="hljs-built_in">set</span>[<span class="hljs-built_in">str</span>]] = {}
 
-    <span class="hljs-keyword">def</span> <span class="hljs-title function_">estimate_queue_wait</span>(<span class="hljs-params">self, r: ReplicaTelemetry</span>) -&gt; <span class="hljs-built_in">float</span>:
-        <span class="hljs-comment"># 近似当前排队等待延迟 W(g)</span>
-        <span class="hljs-keyword">return</span> r.dec_overhead_s + (r.waiting_tokens / <span class="hljs-built_in">max</span>(r.prefill_rate_tok_s, <span class="hljs-number">1.0</span>))
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">_page_hashes</span>(<span class="hljs-params">self, tokens: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>) -&gt; <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]:
+        <span class="hljs-string">&quot;&quot;&quot;按 MiniEngine radix_cache.py 的 page_size 粒度生成链式前缀块哈希&quot;&quot;&quot;</span>
+        hashes: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = []
+        h = <span class="hljs-number">0</span>
+        ps = <span class="hljs-variable language_">self</span>.page_size
+        aligned_len = (<span class="hljs-built_in">len</span>(tokens) // ps) * ps
+        <span class="hljs-keyword">for</span> start <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(<span class="hljs-number">0</span>, aligned_len, ps):
+            page_chunk = <span class="hljs-built_in">tuple</span>(tokens[start : start + ps])
+            h = <span class="hljs-built_in">hash</span>((h, page_chunk))
+            hashes.append(h)
+        <span class="hljs-keyword">return</span> hashes
 
-    <span class="hljs-keyword">def</span> <span class="hljs-title function_">match_longest_prefix_tokens</span>(<span class="hljs-params">self, tokens: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>], url: <span class="hljs-built_in">str</span>, page_size: <span class="hljs-built_in">int</span> = <span class="hljs-number">16</span></span>) -&gt; <span class="hljs-built_in">int</span>:
-        <span class="hljs-comment"># 沿用 MiniEngine radix_cache.py 的页对齐粒度查询全局前缀索引</span>
-        matched = <span class="hljs-number">0</span>
-        <span class="hljs-keyword">for</span> end <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(page_size, <span class="hljs-built_in">len</span>(tokens) + <span class="hljs-number">1</span>, page_size):
-            key = <span class="hljs-built_in">tuple</span>(tokens[:end])
-            <span class="hljs-keyword">if</span> url <span class="hljs-keyword">in</span> <span class="hljs-variable language_">self</span>.global_prefix_index.get(key, ()):
-                matched = end
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">estimate_queue_wait</span>(<span class="hljs-params">self, rep: ReplicaTelemetry</span>) -&gt; <span class="hljs-built_in">float</span>:
+        <span class="hljs-string">&quot;&quot;&quot;估计副本当前排队等待时间 W(g)&quot;&quot;&quot;</span>
+        waiting_prefill = rep.waiting_tokens * rep.alpha_s_per_tok
+        <span class="hljs-keyword">return</span> rep.decode_step_s * rep.running_decode_reqs + waiting_prefill
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">estimate_prefill_time</span>(<span class="hljs-params">self, rep: ReplicaTelemetry, uncached_u: <span class="hljs-built_in">int</span>, hit_h: <span class="hljs-built_in">int</span></span>) -&gt; <span class="hljs-built_in">float</span>:
+        <span class="hljs-string">&quot;&quot;&quot;精确 Prefill 耗时模型: T_prefill(u, h) = α·u + β·u·(h + u/2)&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">return</span> rep.alpha_s_per_tok * uncached_u + rep.beta_s_per_tok2 * uncached_u * (
+            hit_h + <span class="hljs-number">0.5</span> * uncached_u
+        )
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">match_longest_prefix_tokens</span>(<span class="hljs-params">self, page_hashes: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>], url: <span class="hljs-built_in">str</span></span>) -&gt; <span class="hljs-built_in">int</span>:
+        <span class="hljs-string">&quot;&quot;&quot;在全局前缀索引中执行页对齐最长前缀匹配，返回命中 token 数&quot;&quot;&quot;</span>
+        matched_pages = <span class="hljs-number">0</span>
+        <span class="hljs-keyword">for</span> bh <span class="hljs-keyword">in</span> page_hashes:
+            <span class="hljs-keyword">if</span> url <span class="hljs-keyword">in</span> <span class="hljs-variable language_">self</span>.global_prefix_index.get(bh, ()):
+                matched_pages += <span class="hljs-number">1</span>
             <span class="hljs-keyword">else</span>:
                 <span class="hljs-keyword">break</span>
-        <span class="hljs-keyword">return</span> matched
+        <span class="hljs-keyword">return</span> matched_pages * <span class="hljs-variable language_">self</span>.page_size
 
-    <span class="hljs-keyword">def</span> <span class="hljs-title function_">route_request</span>(<span class="hljs-params">self, prompt_tokens: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>], page_size: <span class="hljs-built_in">int</span> = <span class="hljs-number">16</span></span>) -&gt; <span class="hljs-built_in">str</span>:
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">route_request</span>(<span class="hljs-params">self, prompt_tokens: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>) -&gt; <span class="hljs-built_in">tuple</span>[<span class="hljs-built_in">str</span>, <span class="hljs-built_in">int</span>]:
+        <span class="hljs-string">&quot;&quot;&quot;执行 E2 综合代价最小化: J(r, g) = W(g) + T_prefill(L - h, h) + γ·C_evict(g)&quot;&quot;&quot;</span>
         L = <span class="hljs-built_in">len</span>(prompt_tokens)
-        best_url = <span class="hljs-literal">None</span>
+        page_hashes = <span class="hljs-variable language_">self</span>._page_hashes(prompt_tokens)
+        best_url: <span class="hljs-built_in">str</span> | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>
+        best_hit = <span class="hljs-number">0</span>
         best_cost = <span class="hljs-built_in">float</span>(<span class="hljs-string">&quot;inf&quot;</span>)
 
         <span class="hljs-keyword">for</span> url, rep <span class="hljs-keyword">in</span> <span class="hljs-variable language_">self</span>.replicas.items():
-            hit_tokens = <span class="hljs-variable language_">self</span>.match_longest_prefix_tokens(prompt_tokens, url, page_size)
-            uncached_tokens = L - hit_tokens
+            hit_h = <span class="hljs-variable language_">self</span>.match_longest_prefix_tokens(page_hashes, url)
+            uncached_u = L - hit_h
 
-            <span class="hljs-comment"># 1. 排队等待时间 W(g)</span>
             w_g = <span class="hljs-variable language_">self</span>.estimate_queue_wait(rep)
-            <span class="hljs-comment"># 2. 剩余 Prefill 计算耗时 T_prefill(L - h)</span>
-            t_prefill = uncached_tokens / rep.prefill_rate_tok_s
-            <span class="hljs-comment"># 3. 显存压力与驱逐惩罚 C_evict(g, uncached_tokens)</span>
-            needed_pages = (uncached_tokens + page_size - <span class="hljs-number">1</span>) // page_size
+            t_prefill = <span class="hljs-variable language_">self</span>.estimate_prefill_time(rep, uncached_u, hit_h)
+
+            <span class="hljs-comment"># 显存压力与驱逐/重算惩罚项 γ·C_evict</span>
+            needed_pages = (uncached_u + <span class="hljs-variable language_">self</span>.page_size - <span class="hljs-number">1</span>) // <span class="hljs-variable language_">self</span>.page_size
             avail_pages = rep.pool_num_free + rep.pool_num_evictable
-            evict_cost = <span class="hljs-variable language_">self</span>.evict_penalty <span class="hljs-keyword">if</span> needed_pages &gt; rep.pool_num_free <span class="hljs-keyword">else</span> <span class="hljs-number">0.0</span>
+            evict_cost = <span class="hljs-number">0.0</span>
+            <span class="hljs-keyword">if</span> needed_pages &gt; rep.pool_num_free:
+                <span class="hljs-comment"># 触发本地 LRU 驱逐时的边际压力惩罚</span>
+                pressure = (needed_pages - rep.pool_num_free) / <span class="hljs-built_in">max</span>(rep.pool_num_evictable, <span class="hljs-number">1</span>)
+                evict_cost += <span class="hljs-variable language_">self</span>.evict_penalty_s * <span class="hljs-built_in">min</span>(pressure, <span class="hljs-number">2.0</span>)
             <span class="hljs-keyword">if</span> needed_pages &gt; avail_pages:
-                evict_cost += <span class="hljs-number">10.0</span>  <span class="hljs-comment"># 严厉惩罚可能触发 Retraction / OOM 的副本</span>
+                <span class="hljs-comment"># 严厉规避即将触发 Decode Retraction / OOM 的过载副本</span>
+                evict_cost += <span class="hljs-variable language_">self</span>.retraction_penalty_s
 
             total_cost = w_g + t_prefill + evict_cost
             <span class="hljs-keyword">if</span> total_cost &lt; best_cost:
                 best_cost = total_cost
                 best_url = url
+                best_hit = hit_h
 
-        <span class="hljs-comment"># 路由确认后，将新前缀映射注册至选中副本（若为 Exploration，则完成按需复制）</span>
         <span class="hljs-keyword">assert</span> best_url <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>
-        <span class="hljs-keyword">for</span> end <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(page_size, L + <span class="hljs-number">1</span>, page_size):
-            <span class="hljs-variable language_">self</span>.global_prefix_index.setdefault(<span class="hljs-built_in">tuple</span>(prompt_tokens[:end]), <span class="hljs-built_in">set</span>()).add(best_url)
-        <span class="hljs-keyword">return</span> best_url
+        <span class="hljs-comment"># 注册选中副本的前缀映射：若 best_hit == 0 则完成一次 Exploration 按需热点复制</span>
+        <span class="hljs-keyword">for</span> bh <span class="hljs-keyword">in</span> page_hashes:
+            <span class="hljs-variable language_">self</span>.global_prefix_index.setdefault(bh, <span class="hljs-built_in">set</span>()).add(best_url)
+        <span class="hljs-comment"># 乐观更新在途积压，防止高并发下连续请求瞬间打爆同一副本</span>
+        <span class="hljs-variable language_">self</span>.replicas[best_url].waiting_tokens += L - best_hit
+        <span class="hljs-keyword">return</span> best_url, best_hit
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">on_eviction_event</span>(<span class="hljs-params">self, url: <span class="hljs-built_in">str</span>, evicted_block_hashes: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>) -&gt; <span class="hljs-literal">None</span>:
+        <span class="hljs-string">&quot;&quot;&quot;接收副本异步淘汰通知，即时清理全局前缀索引以切断陈旧路由窗口&quot;&quot;&quot;</span>
+        <span class="hljs-keyword">for</span> bh <span class="hljs-keyword">in</span> evicted_block_hashes:
+            holders = <span class="hljs-variable language_">self</span>.global_prefix_index.get(bh)
+            <span class="hljs-keyword">if</span> holders <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> <span class="hljs-literal">None</span>:
+                holders.discard(url)
+                <span class="hljs-keyword">if</span> <span class="hljs-keyword">not</span> holders:
+                    <span class="hljs-keyword">del</span> <span class="hljs-variable language_">self</span>.global_prefix_index[bh]
 </code></pre>
-<p>仔细对照上述代码中的 <code>total_cost = w_g + t_prefill + evict_cost</code>：如果比较忙副本 $R_1$（<code>hit_tokens = h</code>）和闲副本 $R_2$（<code>hit_tokens = 0</code>），忽略驱逐惩罚时，$R_1$ 胜出的条件恰恰就是 $W(R_1) + \frac{L-h}{T_{\text{prefill\_rate}}} < W(R_2) + \frac{L}{T_{\text{prefill\_rate}}}$，即 $\Delta Q < \frac{\text{HitTokens}}{T_{\text{prefill\_rate}}}$！</p>
-<hr>
-<h2 id="六深度推导与自测思考题">六、深度推导与自测思考题</h2>
-<details class="problem-details"><summary>思考题 1：Cache-Affinity vs. Compute-Queue Skew 临界点与热点复制量化计算</summary><div class="details-body"><p><strong>题目</strong>：某分布式推理集群由 2 个同构 GPU 副本 $R_1, R_2$ 组成，单卡实测线性 Prefill 吞吐速率为 $T_{\text{prefill\_rate}} = 50,000\text{ tokens/s}$。当前某个 ToolBench 请求携带长度为 $h = 10,000\text{ tokens}$ 的共享工具文档前缀，以及 $u = 1,000\text{ tokens}$ 的用户问题后缀（总长度 $L = 11,000\text{ tokens}$）。当前该前缀仅缓存在 $R_1$ 上，$R_2$ 完全空闲（$W(R_2) = 0$）。</p>
+<p>观察代码中的两个关键工程细节：</p>
 <ol>
-<li>利用一阶临界不等式 $\Delta Q < \text{HitTokens} / T_{\text{prefill\_rate}}$，计算排队时间差 $\Delta Q = W(R_1) - W(R_2)$ 处于什么范围时应继续走 Exploitation 将请求发给 $R_1$？</li>
-<li>若在 $R_1$ 上每个已命中同前缀请求需耗费 $0.02\text{ s}$ Prefill 加上串行等效排队增量 $0.10\text{ s}$（即每积压 1 个同类请求增加 $0.12\text{ s}$ 等待），$R_1$ 排队深度达到几个请求时，单请求贪心决策会切换到 Exploration（派往 $R_2$）？</li>
-<li>假设此时出现持续突发流量（接下来还将连续到达 $k = 20$ 个共享同一前缀的请求），考虑 $R_2$ 冷启动后形成双卡热点复制，解释为什么 E2 算法应该在比第 2 问更小的排队阈值下就提前触发 Exploration？</li>
+<li><strong>乐观负载记账（Optimistic In-Flight Accounting）</strong>：路由决策返回前立即执行 <code>waiting_tokens += L - best_hit</code>，防止异步遥测周期 $\tau$ 内连续到达的并发请求在心跳更新前全部撞向同一张“看似空闲”的副本（消除群聚效应 / Thundering Herd）。</li>
+<li><strong>闭环陈旧校准</strong>：当客户端收到 MiniEngine <code>/v1/chat/completions</code> 返回的 <code>usage.cache_hit_tokens</code> 远低于路由器预期的 <code>best_hit</code> 时，即使尚未收到异步 <code>on_eviction_event</code>，路由器也可立即检测到该副本上的前缀已被驱逐并触发局部索引失效。</li>
+</ol>
+<hr>
+<h2 id="六深度推导与工程自测演练">六、深度推导与工程自测演练</h2>
+<details class="problem-details"><summary>演练 1：Cache-Affinity vs. Compute-Queue Skew 临界点、排队深度阈值与热点复制分摊计算</summary><div class="details-body"><p><strong>题目</strong>：某分布式推理集群包含 $2$ 个同构 GPU 副本 $R_1, R_2$，单卡实测线性 Prefill 速率为 $T_{\text{prefill\_rate}} = 50{,}000\text{ tokens/s}$。当前 ToolBench 请求携带长度 $h = 10{,}000\text{ tokens}$ 的共享工具文档前缀与 $u = 1{,}000\text{ tokens}$ 的用户后缀（总长 $L = 11{,}000\text{ tokens}$）。目前该前缀仅缓存在 $R_1$ 上，$R_2$ 完全空闲（$W(R_2) = 0$）。</p>
+<ol>
+<li>利用一阶临界不等式 $\Delta Q < \text{HitTokens} / T_{\text{prefill\_rate}}$，计算排队时间差 $\Delta Q = W(R_1) - W(R_2)$ 处于什么区间时应继续走 Exploitation 发往 $R_1$？</li>
+<li>若在 $R_1$ 上每个命中同前缀请求需耗费 $0.02\text{ s}$ 后缀 Prefill 加上 $0.10\text{ s}$ 串行等效排队增量（即每积压 $1$ 个同类请求增加 $0.12\text{ s}$ 等待），$R_1$ 积压到几个请求时，单请求贪心决策会切换到 Exploration（发往 $R_2$）？</li>
+<li>假设此时出现持续突发流量（接下来将连续到达 $k = 20$ 个共享同一前缀的请求），定量解释为何 E2 算法应在比第 2 问更低的排队深度下提前触发 Exploration 完成双卡热点复制？</li>
 </ol>
 <p><strong>完整解答</strong>：</p>
 <ol>
-<li><strong>一阶临界等待差计算</strong>：
-直接代入公式：
-\[
-   \Delta Q_{\text{thresh}} = \frac{\text{HitTokens}}{T_{\text{prefill\_rate}}} = \frac{10,000}{50,000\text{ tokens/s}} = 0.20\text{ s}\; (200\text{ ms})
-   \]
-因此，只要忙副本 $R_1$ 相对空闲副本 $R_2$ 的额外排队等待时间 $\Delta Q < 200\text{ ms}$，路由到 $R_1$ 复用 KV 缓存总 TTFT 更低（Exploitation 胜出）；一旦 $\Delta Q \ge 200\text{ ms}$，在 $R_2$ 重算冷前缀反而更快。</li>
-<li><strong>单请求排队深度临界值</strong>：
-设 $R_1$ 当前积压 $q$ 个同类请求，$W(R_1) = 0.12\,q\text{ s}$，$W(R_2) = 0$。令 $\Delta Q = 0.12\,q \ge 0.20\text{ s}$：
-\[
-   q \ge \frac{0.20}{0.12} \approx 1.67 \implies q \ge 2\text{ 个请求}
-   \]
-即单请求贪心视角下，当 $R_1$ 已有至少 2 个积压请求时，新请求发往 $R_2$ 做冷启动能获得更低单次延迟。</li>
-<li><strong>持续突发流量的提前复制分摊效应</strong>：
-对于单个请求，发往 $R_2$ 需要自付全部 $0.20\text{ s}$ 的冷启动前缀 Prefill 成本。但如果未来还有 $k = 20$ 个同前缀请求到达，一旦第一个探索请求在 $R_2$ 上完成了该 10K 前缀的计算，该前缀就已<strong>按需复制到 $R_2$</strong>。随后约一半（10 个）请求可以直接在 $R_2$ 上以 $0.02\text{ s}$ 命中执行，将双卡总服务能力翻倍。$0.20\text{ s}$ 的一次性冷启动惩罚被摊薄到 11 个在 $R_2$ 执行的请求上，每个请求仅分摊 $\approx 0.018\text{ s}$。只要确认持续到达率存在且 $R_2$ 显存驱逐惩罚 $\gamma C_{\text{evict}}$ 较低，Preble 在观测到 $R_1$ 利用率持续攀升（甚至 $q=1$）时即可尽早执行 Exploration 完成复制，防止后续队列呈指数发散。</li>
+<li>
+<p><strong>一阶临界等待差</strong>：
+\[\Delta Q_{\text{thresh}} = \frac{h}{T_{\text{prefill\_rate}}} = \frac{10{,}000}{50{,}000\text{ tokens/s}} = 0.20\text{ s}\; (200\text{ ms})\]
+当 $\Delta Q < 200\text{ ms}$ 时，路由至 $R_1$ 复用 KV Cache 总 TTFT 更低（Exploitation 胜出）；一旦 $\Delta Q \ge 200\text{ ms}$，去 $R_2$ 重算冷前缀反而更快。</p>
+</li>
+<li>
+<p><strong>单请求贪心排队深度阈值</strong>：
+设 $R_1$ 当前积压 $q$ 个同类请求，$W(R_1) = 0.12\, q\text{ s}$，$W(R_2) = 0$。令 $\Delta Q = 0.12\, q \ge 0.20\text{ s}$：
+\[q \ge \frac{0.20}{0.12} \approx 1.67 \implies q \ge 2\text{ 个请求}\]
+即从单请求贪心视角看，当 $R_1$ 积压至少 $2$ 个同类请求时，新请求发往 $R_2$ 冷启动的 TTFT 更优。</p>
+</li>
+<li>
+<p><strong>突发流量下的分摊复制效应</strong>：
+单个请求发往 $R_2$ 时，需独自承担全部 $0.20\text{ s}$ 的冷前缀重算成本。但在后续连续到达 $k = 20$ 条共享前缀请求的突发窗口内，第 $1$ 条发往 $R_2$ 的探索请求完成后，该 10K 前缀已常驻 $R_2$ HBM；随后约一半（$10$ 条）请求直接在 $R_2$ 上以 $0.02\text{ s}$ 命中执行，集群针对该前缀的服务吞吐直接翻倍。一次性 $0.20\text{ s}$ 复制成本摊薄至 $R_2$ 承接的 $11$ 条请求上，单条仅分摊：
+\[\frac{0.20\text{ s}}{11} \approx 0.0182\text{ s}\; (18.2\text{ ms})\]
+远低于单条积压在 $R_1$ 上产生的 $120\text{ ms}$ 排队增量。因此只要监测到持续到达率 $\lambda_p$ 逼近单卡上限且 $R_2$ 驱逐惩罚 $\gamma C_{\text{evict}}$ 较低，在 $q = 1$ 时提前触发 Exploration 即可防止队列进入 M/G/1 发散区。</p>
+</li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>思考题 2：全局前缀树状态陈旧窗口（Staleness）与缓存颠簸（Cache Thrashing）分析</summary><div class="details-body"><p><strong>题目</strong>：在 Preble 的两级分层调度架构中，全局路由器依赖各 GPU 副本异步上报缓存变更事件（如通过类似 MiniEngine 的 <code>/cache_stats</code> 或异步消息总线）。设一次异步状态同步的平均延迟为 $\tau = 50\text{ ms}$，集群请求到达率为 $\lambda = 200\text{ req/s}$。</p>
+<details class="problem-details"><summary>演练 2：全局前缀树状态陈旧窗口（Staleness）与缓存颠簸（Cache Thrashing）定量分析</summary><div class="details-body"><p><strong>题目</strong>：在 Preble 两级分层调度架构中，全局路由器依赖各 GPU 副本异步上报缓存变更事件（如轮询 <code>/cache_stats</code> 或异步消息队列）。设异步状态同步平均延迟为 $\tau = 50\text{ ms}$，集群请求到达率为 $\lambda = 200\text{ req/s}$。</p>
 <ol>
-<li>当副本 $R_1$ 因本地 HBM 耗尽突然按 LRU 驱逐了一个 16K Token 的热门前缀 $P$ 时，在同步完成前的 $\tau = 50\text{ ms}$ 窗口内，平均会有多少个被全局路由器“误判为仍命中 $P$”的请求继续被发往 $R_1$？</li>
-<li>这种“预期命中实则 Miss”的误判为何比单纯一次未命中更危险？请从<strong>本地队列雪崩</strong>与<strong>二次驱逐连锁反应</strong>两个角度分析，并说明 Preble 的价值感知淘汰如何缓解这一问题。</li>
+<li>当副本 $R_1$ 因本地 HBM 耗尽突然按朴素 LRU 驱逐了一个 16K Token 的热门前缀 $P$（占总流量比例为 $p_{\text{hot}}$）时，在同步完成前的 $\tau = 50\text{ ms}$ 窗口内，期望有多少个被全局路由器误判为“仍命中 $P$”的请求继续被发往 $R_1$？</li>
+<li>从<strong>本地算力雪崩</strong>与<strong>二次驱逐连锁反应</strong>两个维度说明为何此类误判比一次普通冷启动危险得多，并结合价值密度公式 $V_{\text{density}}(p)$ 说明 Preble 的工程缓解路径。</li>
 </ol>
 <p><strong>完整解答</strong>：</p>
 <ol>
-<li><strong>陈旧窗口内的误判请求数</strong>：
-在同步延迟窗口 $\tau = 0.05\text{ s}$ 内，以全部或部分流量（假设热门前缀占总流量比 $p_{\text{hot}}$，若全部命中 $P$ 则 $p_{\text{hot}}=1$）估算，被错误路由至 $R_1$ 的请求数量期望为：
-\[
-   N_{\text{stale}} = \lambda \cdot p_{\text{hot}} \cdot \tau = 200 \times p_{\text{hot}} \times 0.05 = 10 \cdot p_{\text{hot}}\text{ 个请求}
-   \]
-在全热点突发场景下，多达约 10 个请求会在全球树刷新前连续撞向已失去缓存的 $R_1$。</li>
-<li><strong>雪崩与连锁颠簸机理及缓解</strong>：
+<li>
+<p><strong>陈旧窗口内的误判请求期望</strong>：
+\[N_{\text{stale}} = \lambda \cdot p_{\text{hot}} \cdot \tau = 200 \times p_{\text{hot}} \times 0.05 = 10 \cdot p_{\text{hot}}\text{ 个请求}\]
+若处于全热点突发场景（$p_{\text{hot}} = 1$），全局前缀树刷新前平均会有高达 <strong>$10$ 个连续请求</strong> 撞向已经失去缓存的 $R_1$。</p>
+</li>
+<li>
+<p><strong>级联颠簸机理与 Preble 缓解方案</strong>：</p>
 <ul>
-<li><strong>本地队列瞬间过载</strong>：全局路由器按“仅需算极短后缀”给 $R_1$ 分配配额，但 $R_1$ 实际不得不重算完整 16K 前缀，导致 $R_1$ 实际 Prefill 算力耗时瞬间暴涨数倍至十数倍，队列延迟 $W(R_1)$ 急剧突破临界值；</li>
-<li><strong>二次驱逐连锁反应（Cache Thrashing）</strong>：这批误判请求为了重算 16K 前缀，需要紧急申请大量 KV Pages，迫使 $R_1$ 进一步驱逐本地其它正在被利用的前缀，从而把同步陈旧故障扩散成大面积的 Cache Miss 风暴。</li>
-<li><strong>Preble 的缓解措施</strong>：（a）在本地采用<strong>价值与频次感知淘汰</strong>（优先保留高计算节省量、高访问密度的长共享前缀，拒绝让一次性长后缀把它挤出显存）；（b）将重要前缀的淘汰事件设为高优先级同步（甚至在“即将驱逐前”预先通知全局调度器摘除路由权重），从源头切断陈旧路由窗口。</li>
+<li><strong>本地算力队列雪崩</strong>：全局路由器按“命中 16K、仅需算短后缀”的极低耗时给 $R_1$ 分配配额，但 $R_1$ 实际必须为这批请求重算完整 16K 前缀，单请求实际 Prefill 耗时暴涨数倍至十余倍，直接把 $R_1$ 推入排队发散区。</li>
+<li><strong>二次驱逐连锁反应</strong>：这批误判请求同时重算 16K 前缀需要紧急申请大量 KV 页，迫使已处高水位的 $R_1$ 进一步驱逐其他活跃前缀，将局部陈旧故障放大为全卡 Cache Thrashing。</li>
+<li><strong>缓解路径</strong>：（a）采用价值感知驱逐 $V_{\text{density}}(p) = \frac{f_p}{m_{\text{KV}}}(\alpha + \frac{1}{2}\beta h_p)$，高频且长前缀获得超线性保护权重，禁止被一次性长后缀挤出；（b）对高价值前缀引入<strong>预驱逐通告</strong>（先从全局路由器摘除 $R_1$ 路由权重，待在途请求排空后再释放物理页），从根源上将陈旧误判窗口清零。</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>思考题 3：LLMSELECTOR 复杂度坍缩、DAG 关键路径优化与非单调性反例</summary><div class="details-body"><p><strong>题目</strong>：某企业级文档分析复合 AI 系统由 $K = 5$ 个节点构成如下 DAG：</p>
+<details class="problem-details"><summary>演练 3：LLMSELECTOR 复杂度坍缩、DAG 关键路径 Slack 分配与错误相关性非单调反例</summary><div class="details-body"><p><strong>题目</strong>：某企业级文档分析复合 AI 系统由 $K = 5$ 个节点构成如下 DAG：</p>
 <ul>
 <li>入口节点 $v_1$（文档切分与意图识别）；</li>
-<li>随后并行扇出两个分支：分支 A 为 $v_2$（技术细节抽取）串行连接 $v_3$（代码片段验证）；分支 B 为单节点 $v_4$（合规风险独立审查）；</li>
-<li>最终汇总节点 $v_5$（综合报告生成）依赖 $v_3$ 和 $v_4$ 两者均完成后触发。</li>
+<li>并行扇出两条分支：分支 A 为 $v_2$（技术细节抽取）串行连接 $v_3$（代码片段验证）；分支 B 为单节点 $v_4$（合规风险独立审查）；</li>
+<li>汇聚节点 $v_5$（综合报告生成）等待 $v_3$ 与 $v_4$ 全部完成后触发。</li>
 </ul>
-<p>候选模型池包含 $M = 4$ 个模型 $\{m_S, m_M, m_L, m_F\}$（延迟与单次成本递增）。验证集大小 $N_{\text{val}} = 200$。</p>
+<p>候选模型池有 $M = 4$ 个模型 $\{m_S, m_M, m_L, m_F\}$，验证集规模 $N_{\text{val}} = 200$。</p>
 <ol>
-<li>计算穷举搜索与执行 $T = 2$ 轮坐标迭代的 LLMSELECTOR 在模块前向调用次数上的压缩倍数。</li>
-<li>若当前分支 A 的耗时 $\ell(v_2) + \ell(v_3) = 1.2\text{ s} + 0.8\text{ s} = 2.0\text{ s}$，而分支 B 的耗时 $\ell(v_4) = 0.7\text{ s}$。在不增加整个 DAG 端到端关键路径延迟（固定 $L_{\max}$ 不变）且美元预算充裕的约束下，哪个节点存在最大的延迟松弛余量（Slack）可以用来升级为更慢但更精准的推理模型？最大可用 Slack 是多少？</li>
-<li>解释如果节点 $v_2, v_4$ 构成一个对称的双代理互相校验结构（依赖错误正交性），LLMSELECTOR 的单调性假设会如何失效，以及应当如何改造工作流分组来修复？</li>
+<li>计算穷举搜索与执行 $T = 2$ 轮坐标上升的 LLMSELECTOR 在模块前向调用总量上的压缩倍数；</li>
+<li>设当前分支 A 耗时 $\ell(v_2) + \ell(v_3) = 1.2\text{ s} + 0.8\text{ s} = 2.0\text{ s}$，分支 B 耗时 $\ell(v_4) = 0.7\text{ s}$。在严格固定端到端关键路径延迟 $L_{\max}$ 不变且预算充裕的前提下，哪个节点拥有最大延迟松弛余量（Slack）？最大可承受的新模型执行耗时是多少？</li>
+<li>若将 $v_2$ 与 $v_4$ 改造为对称双代理互补校验结构，证明为何单节点准确率更高的同质配置可能劣于异构配置，并给出图改造方案。</li>
 </ol>
 <p><strong>完整解答</strong>：</p>
 <ol>
-<li><strong>搜索复杂度压缩倍数</strong>：
+<li>
+<p><strong>搜索复杂度压缩倍数</strong>：</p>
 <ul>
-<li>穷举搜索共有 $M^K = 4^5 = 1,024$ 种完整配置，每次配置需运行 $K = 5$ 个模块遍历 $N_{\text{val}} = 200$ 条样本，共需：
-\[
-     1,024 \times 5 \times 200 = 1,024,000\text{ 次模块调用}
-     \]</li>
-<li>LLMSELECTOR 执行 $T = 2$ 轮坐标更新，总模块调用量为：
-\[
-     T \cdot K \cdot M \cdot N_{\text{val}} = 2 \times 5 \times 4 \times 200 = 8,000\text{ 次模块调用}
-     \]</li>
-<li>压缩倍数为 $\frac{1,024,000}{8,000} = \mathbf{128\times}$（若 $K$ 增至 8，该压缩比将扩大到 $39,000\times$ 以上）。</li>
+<li>穷举搜索配置总数为 $M^K = 4^5 = 1{,}024$，总模块前向调用量：
+\[\mathcal{C}_{\text{exhaust}} = 1{,}024 \times 5 \times 200 = 1{,}024{,}000\text{ 次}\]</li>
+<li>LLMSELECTOR 执行 $T = 2$ 轮坐标更新的总模块调用量：
+\[\mathcal{C}_{\text{LLMSELECTOR}} = T \cdot K \cdot M \cdot N_{\text{val}} = 2 \times 5 \times 4 \times 200 = 8{,}000\text{ 次}\]</li>
+<li>压缩倍数：
+\[\frac{1{,}024{,}000}{8{,}000} = \frac{4^{5-1}}{2} = \mathbf{128\times}\]</li>
 </ul>
 </li>
-<li><strong>DAG 关键路径与 Slack 分配</strong>：
+<li>
+<p><strong>关键路径与最大 Slack 节点</strong>：</p>
 <ul>
-<li>从入口到汇聚点共有两条并行路径：$P_A: v_1 \to v_2 \to v_3 \to v_5$ 与 $P_B: v_1 \to v_4 \to v_5$。</li>
-<li>排除共享首尾 $v_1, v_5$，分支 A 耗时 $2.0\text{ s}$ 为当前瓶颈关键路径，分支 B 耗时仅 $0.7\text{ s}$。</li>
-<li>因此，非关键路径节点 <strong>$v_4$</strong> 拥有高达：
-\[
-     \text{Slack}(v_4) = 2.0\text{ s} - 0.7\text{ s} = \mathbf{1.3\text{ s}}
-     \]
-的延迟松弛余量！只要将 $v_4$ 升级为延迟不超过 $0.7 + 1.3 = 2.0\text{ s}$ 的更强模型（如强逻辑推理大模型），端到端关键路径总延迟完全不会增加（$\Delta L_{\text{crit}} = 0$），却能白白换取合规审查准确率提升。</li>
+<li>全图有两条端到端路径：$P_A: v_1 \to v_2 \to v_3 \to v_5$ 与 $P_B: v_1 \to v_4 \to v_5$。</li>
+<li>剔除共享节点 $v_1, v_5$ 后，分支 A 耗时 $2.0\text{ s}$ 构成当前关键路径（$\text{Slack}(v_2) = \text{Slack}(v_3) = 0$）；分支 B 耗时 $0.7\text{ s}$。</li>
+<li>因此非关键路径节点 <strong>$v_4$</strong> 拥有最大松弛余量：
+\[\text{Slack}(v_4) = 2.0\text{ s} - 0.7\text{ s} = \mathbf{1.3\text{ s}}\]</li>
+<li>只要将 $v_4$ 升级为单次执行延迟不超过 $0.7 + 1.3 = \mathbf{2.0\text{ s}}$ 的高精度强推理模型，$\Delta L_{\text{crit}} = \max(0, \Delta \ell_4 - 1.3) = 0$，端到端 SLA 延迟零增加却能显著拉高合规审查准确率。</li>
 </ul>
 </li>
-<li><strong>非单调性反例与修复策略</strong>：
+<li>
+<p><strong>非单调性反例与修复</strong>：</p>
 <ul>
-<li><strong>失效机理</strong>：若两个独立并行节点通过互检/投票互补，端到端准确率不仅取决于个体准确率 $q_2, q_4$，还取决于两者的错误相关性 $\rho_{2,4}$。假设模型 $m_F$ 单体准确率 85%，模型 $m_L$ 为 82%，但两个 $m_F$ 实例的错误高度同源（$\rho \approx 0.9$），而 $(m_F, m_L)$ 错误接近正交（$\rho \approx 0.1$），导致组合 $(m_F, m_L)$ 在汇聚裁判后的准确率高于 $(m_F, m_F)$。此时逐节点单调贪心会把 $(m_F, m_L)$ 误替换为 $(m_F, m_F)$，造成全局质量倒退。</li>
-<li><strong>工程修复</strong>：在建图阶段将高度耦合的并行集成/辩论组（如 $\{v_2, v_4\}$）合并为一个<strong>耦合超模块（Super-Module）</strong>共同评估其联合输出质量，或在诊断器打分中显式加入“与对偶分支输出差异度/互补覆盖率”的联合评估指标。</li>
+<li>并行互补结构的联合失败率满足 $P_{\text{fail}} = e_a e_b + \rho_{a,b}\sqrt{e_a(1-e_a)e_b(1-e_b)}$。若最强模型 $m_F$ 单体准确率 $85\%$（$e = 0.15$）、次强模型 $m_L$ 为 $82\%$（$e = 0.18$），但双 $m_F$ 同源错误相关系数 $\rho = 0.90$，而 $(m_F, m_L)$ 错误接近正交（$\rho = 0.10$），则 $(m_F, m_F)$ 联合失败率高达 $13.73\%$，反而不如 $(m_F, m_L)$ 的 $4.07\%$。逐节点贪心坐标上升会把 $(m_F, m_L)$ 误替换为 $(m_F, m_F)$ 导致质量倒退。</li>
+<li><strong>修复策略</strong>：将强依赖互补多样性的并行子图 $\{v_2, v_4\}$ 折叠为单个<strong>耦合超模块</strong>（Super-Module）联合搜索其模型对，或在诊断打分中纳入跨分支输出分歧覆盖率。</li>
 </ul>
 </li>
 </ol>
 </div></details>
+<details class="problem-details"><summary>演练 4：长上下文二次项下的 E2 临界漂移与“冷重算 vs. RDMA 迁移”抉择</summary><div class="details-body"><p><strong>题目</strong>：沿用 8B GQA 模型在 H100（$450\text{ TFLOPS}$ 有效算力）上的物理标定参数：线性系数 $\alpha = 35.56\,\mu\text{s/token}$，二次注意力系数 $\beta = 1.165 \times 10^{-3}\,\mu\text{s/token}^2$（即 $\frac{1}{2}\beta = 5.825 \times 10^{-4}\,\mu\text{s/token}^2$），单 token KV 体积 $m_{\text{KV}} = 128\text{ KiB}$（$131{,}072\text{ B}$）。集群配备 $200\text{ Gb}$ RDMA（有效单向传输带宽 $B_{\text{RDMA}} = 25\text{ GB/s}$）。</p>
+<ol>
+<li>分别计算共享前缀长度为 $h_1 = 4{,}096$（$4\text{K}$）与 $h_2 = 65{,}536$（$64\text{K}$）时，Preble 忽略驱逐惩罚的精确排队临界阈值 $\Delta Q_{\text{thresh}}(h) = \alpha h + \frac{1}{2}\beta h^2$；</li>
+<li>对比这两个长度下“在闲卡 $R_2$ 从头冷重算”与“通过 RDMA 直接将前缀 KV 从 $R_1$ 迁移至 $R_2$”的时间开销，给出混合集群的工程路由切换准则。</li>
+</ol>
+<p><strong>完整解答</strong>：</p>
+<ol>
+<li>
+<p><strong>精确排队临界阈值 $\Delta Q_{\text{thresh}}(h)$</strong>：</p>
+<ul>
+<li>当 $h_1 = 4{,}096$ 时：
+\[\Delta T_{\text{save}}(4\text{K}) = 35.56 \times 10^{-6} \times 4{,}096 + 5.825 \times 10^{-10} \times 4{,}096^2 \approx 0.1457 + 0.0098 = \mathbf{155.5\text{ ms}}\]
+此时线性投影项占 $93.7\%$，一阶近似误差极小。</li>
+<li>当 $h_2 = 65{,}536$（$16\times$ 长度）时：
+\[\Delta T_{\text{save}}(64\text{K}) = 35.56 \times 10^{-6} \times 65{,}536 + 5.825 \times 10^{-10} \times 65{,}536^2 \approx 2.330 + 2.502 = \mathbf{4{,}832\text{ ms}\; (4.83\text{ s})}\]
+前缀长度放大 $16\times$，但省算护城河因二次项超越线性项而放大 <strong>$31.1\times$</strong>。</li>
+</ul>
+</li>
+<li>
+<p><strong>冷重算 vs. RDMA 迁移对比与工程切换准则</strong>：</p>
+<ul>
+<li>$h_1 = 4\text{K}$ 的 KV 体积为 $4{,}096 \times 128\text{ KiB} = 512\text{ MiB} \approx 0.537\text{ GB}$，RDMA 传输耗时 $\frac{0.537}{25} \approx \mathbf{21.5\text{ ms}}$（比冷重算快 $7.2\times$）。</li>
+<li>$h_2 = 64\text{K}$ 的 KV 体积为 $8\text{ GiB} \approx 8.59\text{ GB}$，RDMA 传输耗时 $\frac{8.59}{25} \approx \mathbf{343.6\text{ ms}}$（比冷重算快 <strong>$14.1\times$</strong>，直接将跨卡复制开销从 $4.83\text{ s}$ 压回亚秒级）。</li>
+<li><strong>工程切换准则</strong>：若部署于无高速 RDMA 的通用以太网环境，仅能执行 Preble 的冷重算 Exploration，需接受长前缀下较宽的 $\Delta Q$ 容忍窗口；若集群具备 200Gb/400Gb IB/RoCE RDMA（如 Mooncake / NVIDIA Dynamo），则将 E2 目标中的探索分支替换为 $\min\big(T_{\text{prefill}}(L_r, 0),\; T_{\text{RDMA}}(h) + T_{\text{prefill}}(u, h)\big)$，当 $\Delta Q$ 仅超过 $T_{\text{RDMA}}(h) \approx 344\text{ ms}$ 时即可零重算完成跨卡热点迁移。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<hr>
+<div class="takeaway">
+<p><strong>本讲核心工程法则（Key Takeaways）</strong></p>
+<ol>
+<li><strong>有状态集群的路由第一定律</strong>：当每张 GPU 持有数十 GB 前缀 KV Cache 时，无状态轮询将缓存效率压至 $1/N$，严格粘性哈希将热点队列推入 M/G/1 发散。Preble 通过 $\Delta Q < \alpha h + \frac{1}{2}\beta h^2$ 将缓存亲和与队列倾斜统一到单一时间标尺下，并以多请求分摊驱动弹性热点复制（$r^*(P) = \lceil \lambda_p / (\rho_{\max}\mu_{\text{hit}}) \rceil$）。</li>
+<li><strong>保护长共享前缀必须采用价值密度淘汰</strong>：由 $V_{\text{density}}(p) = \frac{f_p}{m_{\text{KV}}}(\alpha + \frac{1}{2}\beta h_p)$ 可知，长且高频的共享前缀在单位 HBM 上的省算价值呈超线性增长；必须用价值感知驱逐与预驱逐异步同步消灭陈旧路由引发的缓存颠簸。</li>
+<li><strong>复合 AI 优化的核心杠杆是单调性坍缩与非关键路径 Slack</strong>：LLMSELECTOR 依靠端到端单调性与 LLM 模块诊断器将 $O(M^K)$ 搜索压缩至 $O(T K M N_{\text{val}})$，并利用 DAG 非关键分支的延迟余量 $\text{Slack}(v_k)$ 免费插入高精度慢模型；但遇到依赖错误正交性的并行集成结构时，必须折叠为耦合超模块以防贪心退化。</li>
+<li><strong>双层正交控制面闭环</strong>：LLMSELECTOR 负责应用编排层的<strong>模型规格分配</strong>（Which Model），Preble 负责同模型集群控制面的<strong>物理副本路由</strong>（Which Replica），两者共同向下对接单机 <code>RadixCache</code> 与连续批处理引擎，并向上自然过渡到 Lecture 15 的程序级 Agent 工作流调度。</li>
+</ol>
+</div>
 </article>
       
       <nav class="chapter-pager" aria-label="章节导航">
@@ -472,7 +842,7 @@ J(r, g) = W(g) + T_{\text{prefill}}(L_r - h_{r,g},\, h_{r,g}) + \gamma \cdot C_{
         <a class="pager-card next" href="../lec15-agentic-workflows/"><span class="pager-dir">下一章 (Lec 15) →</span><span class="pager-title">L15 Agentic 工作流调度</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一全栈定位与学习地图为什么需要状态感知路由与-dag-模型分配">一、全栈定位与学习地图：为什么需要状态感知路由与 DAG 模型分配？</a></li><li class="toc-h2"><a href="#二preble-核心推导cache-affinity-与-compute-queue-skew-的数学博弈">二、Preble 核心推导：Cache-Affinity 与 Compute-Queue Skew 的数学博弈</a></li><li class="toc-h3"><a href="#21-直观矛盾为什么全打散和全粘性都会崩溃">2.1 直观矛盾：为什么“全打散”和“全粘性”都会崩溃？</a></li><li class="toc-h3"><a href="#22-临界条件推导何时排长队等缓存优于去闲卡重算冷前缀">2.2 临界条件推导：何时“排长队等缓存”优于“去闲卡重算冷前缀”？</a></li><li class="toc-h2"><a href="#三preble-系统架构图解global-radix-index-e2-router">三、Preble 系统架构图解：Global Radix Index + E2 Router</a></li><li class="toc-h3"><a href="#为什么需要eviction-aware淘汰感知协同">为什么需要“Eviction-Aware（淘汰感知）”协同？</a></li><li class="toc-h2"><a href="#四llmselector-核心推导compound-ai-dag-路由优化数学">四、LLMSELECTOR 核心推导：Compound AI DAG 路由优化数学</a></li><li class="toc-h3"><a href="#41-单提示词路由-vs-复合-ai-dag-节点路由">4.1 单提示词路由 vs. 复合 AI DAG 节点路由</a></li><li class="toc-h3"><a href="#42-复杂度坍缩单调性定理与坐标迭代">4.2 复杂度坍缩：单调性定理与坐标迭代</a></li><li class="toc-h3"><a href="#43-严格美元预算与-dag-关键路径延迟的双重约束优化">4.3 严格美元预算与 DAG 关键路径延迟的双重约束优化</a></li><li class="toc-h2"><a href="#五实战衔接将-miniengine-milestone-3-扩展为-preble-分布式路由集群">五、实战衔接：将 MiniEngine Milestone 3 扩展为 Preble 分布式路由集群</a></li><li class="toc-h2"><a href="#六深度推导与自测思考题">六、深度推导与自测思考题</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一全栈定位为什么无状态负载均衡在-llm-集群中失效">一、全栈定位：为什么无状态负载均衡在 LLM 集群中失效？</a></li><li class="toc-h3"><a href="#11-同模型多副本的两极失衡1n-缓存坍塌-vs-mg1-队列发散">1.1 同模型多副本的两极失衡：1/N 缓存坍塌 vs. M/G/1 队列发散</a></li><li class="toc-h3"><a href="#12-cs349d-课程路由谱系横向对照">1.2 CS349D 课程路由谱系横向对照</a></li><li class="toc-h2"><a href="#二必读论文一preble分布式前缀感知调度">二、必读论文一：Preble（分布式前缀感知调度）</a></li><li class="toc-h3"><a href="#21-问题背景与两级分层调度架构">2.1 问题背景与两级分层调度架构</a></li><li class="toc-h3"><a href="#22-核心推导cache-affinity-与-compute-queue-skew-的临界方程">2.2 核心推导：Cache-Affinity 与 Compute-Queue Skew 的临界方程</a></li><li class="toc-h3"><a href="#23-弹性热点复制elastic-prefix-replication与分摊盈亏推导">2.3 弹性热点复制（Elastic Prefix Replication）与分摊盈亏推导</a></li><li class="toc-h3"><a href="#24-交互实验冷重算代价-vs-跨节点-kv-迁移的物理边界">2.4 交互实验：冷重算代价 vs. 跨节点 KV 迁移的物理边界</a></li><li class="toc-h3"><a href="#25-协同淘汰与反颠簸机制为什么朴素-lru-会摧毁分布式路由">2.5 协同淘汰与反颠簸机制：为什么朴素 LRU 会摧毁分布式路由？</a></li><li class="toc-h3"><a href="#26-preble-评测汇总与基线对照">2.6 Preble 评测汇总与基线对照</a></li><li class="toc-h2"><a href="#三必读论文二llmselector复合-ai-系统节点级路由">三、必读论文二：LLMSELECTOR（复合 AI 系统节点级路由）</a></li><li class="toc-h3"><a href="#31-从单提示词路由到复合-ai-dag-组合爆炸">3.1 从单提示词路由到复合 AI DAG 组合爆炸</a></li><li class="toc-h3"><a href="#32-核心推导单调性定理坐标上升收敛与复杂度坍缩">3.2 核心推导：单调性定理、坐标上升收敛与复杂度坍缩</a></li><li class="toc-h3"><a href="#33-核心推导拉格朗日松弛与-dag-关键路径-slack-免费升级定理">3.3 核心推导：拉格朗日松弛与 DAG 关键路径 Slack 免费升级定理</a></li><li class="toc-h3"><a href="#34-实证结论错误相关性非单调反例与工程边界">3.4 实证结论、错误相关性非单调反例与工程边界</a></li><li class="toc-h2"><a href="#四双层正交协同与向-lecture-15-的演进边界">四、双层正交协同与向 Lecture 15 的演进边界</a></li><li class="toc-h3"><a href="#为什么还需要-lecture-15agentic-workflows">为什么还需要 Lecture 15（Agentic Workflows）？</a></li><li class="toc-h2"><a href="#五实战衔接基于-cs349d-miniengine-milestone-3-构建-preble-路由器">五、实战衔接：基于 CS349D-MiniEngine Milestone 3 构建 Preble 路由器</a></li><li class="toc-h2"><a href="#六深度推导与工程自测演练">六、深度推导与工程自测演练</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>

@@ -76,263 +76,567 @@
           <a href="../guide/lec03-serving-engines/">切换至交互精学版 →</a>
         </div>
       </header>
-      <article class="prose"><p>在大规模语言模型（LLM）推理基础设施中，<strong>服务引擎（Serving Engines）</strong>位于分布式并行策略（Lecture 2）与集群多租户调度之间，直接决定了单节点（或单个张量并行组）在给定显存预算下能够承载的并发批大小、前缀计算复用率以及结构化输出吞吐。对应 Stanford CS349D Spring 2026 第 3 讲（Mon Apr 6: <em>Serving Engines</em>），本章完整梳理并精译两篇奠定现代开源推理引擎架构基石的必读论文：<strong>PagedAttention / vLLM</strong>（SOSP 2023，<code>arXiv:2309.06180</code>）与 <strong>SGLang</strong>（NeurIPS 2024，<code>arXiv:2312.07104</code>），系统呈现从“操作系统级 KV Cache 显存虚拟化”到“语言模型程序前端与基数树/压缩有限状态机后端协同设计”的完整技术体系。</p>
+      <article class="prose"><p>在 Stanford CS349D（Spring 2026，<em>AI Inference Infrastructure</em>）的课程体系中，第 3 讲（Mon Apr 6：<strong>Serving Engines</strong>）承接 <a href="../lec02-parallelism/">Lecture 02：分布式推理并行</a> 的跨设备切分与屋顶线分析，将工程视角聚焦于单实例（或单个张量并行组）内部的<strong>推理服务引擎</strong>设计。服务引擎直接决定给定 GPU 显存预算下系统能够承载的最大并发批大小、跨请求前缀复用率以及受限结构化生成的有效吞吐。</p>
+<p>本讲精读两篇确立现代开源大模型推理引擎架构基石的必读论文：<strong>PagedAttention / vLLM</strong>（SOSP 2023，<a href="https://arxiv.org/abs/2309.06180"><code>arXiv:2309.06180</code></a>）与 <strong>SGLang</strong>（NeurIPS 2024，<a href="https://arxiv.org/abs/2312.07104"><code>arXiv:2312.07104</code></a>），并直接对应课程实战项目 CS349D-MiniEngine 中的 <a href="../milestone2-paged-kv/">Milestone 2：Paged KV 与编译加速</a> 与 <a href="../milestone3-chunked-radix/">Milestone 3：分块预填充与 Radix 缓存</a>。下文完整展开两篇论文的问题诊断、数学建模、核心数据结构、调度与内核优化、实证评估结果，以及 MiniEngine 源码级的工程落地规范。</p>
 <hr>
-<h2 id="一pagedattention-与-vllm面向-llm-服务的高效显存管理">一、PagedAttention 与 vLLM：面向 LLM 服务的高效显存管理</h2>
-<p><strong>文献出处</strong>：Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, Ion Stoica (UC Berkeley), <em>Efficient Memory Management for Large Language Model Serving with PagedAttention</em>, Proceedings of the 29th Symposium on Operating Systems Principles (SOSP 2023), <code>arXiv:2309.06180</code>.</p>
-<h3 id="11-研究动机自回归推理的显存墙与批处理瓶颈">1.1 研究动机：自回归推理的显存墙与批处理瓶颈</h3>
-<p>现代大语言模型推理以自回归（Autoregressive）方式逐 Token 生成输出：给定输入提示词（Prompt）$(x_1, \dots, x_n)$，引擎首先执行一次并行度极高的 <strong>Prefill（提示词阶段）</strong>，随后循环执行 <strong>Decode（解码阶段）</strong>，每步基于历史所有上下文生成下一个 Token $x_{n+t}$，直至遇到 <code>&lt;EOS&gt;</code> 或达到最大长度限制。</p>
-<p>为避免在每次 Decode 步重新计算所有历史 Token 的 Key 和 Value 投影矩阵，推理系统将已计算的注意力中间张量缓存于 GPU 显存中，即 <strong>KV Cache</strong>。在服务吞吐受限于单步权重读取开销的 Decode 阶段（memory-bandwidth bound），<strong>尽可能增大并发批大小（Batch Size）是提升 GPU 利用率与吞吐的核心手段</strong>。然而，KV Cache 的存储体量与动态特征构成了严重的系统瓶颈：</p>
+<h2 id="1-pagedattention-与-vllm面向-llm-服务的高效显存管理required-1">1. PagedAttention 与 vLLM：面向 LLM 服务的高效显存管理（Required 1）</h2>
+<p><strong>核心文献</strong>：Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, Ion Stoica（UC Berkeley），<em>Efficient Memory Management for Large Language Model Serving with PagedAttention</em>，Proceedings of the 29th Symposium on Operating Systems Principles（SOSP 2023），<a href="https://arxiv.org/abs/2309.06180"><code>arXiv:2309.06180</code></a>。</p>
+<h3 id="11-研究动机自回归推理的显存墙与批处理吞吐瓶颈">1.1 研究动机：自回归推理的显存墙与批处理吞吐瓶颈</h3>
+<p>现代大语言模型（Large Language Model, LLM）以<strong>自回归</strong>（Autoregressive）方式逐 Token 生成文本：给定输入提示词序列 $(x_1, x_2, \dots, x_n)$，推理引擎依次经历两个计算与访存特征迥异的阶段：</p>
 <ol>
-<li><strong>体量庞大且随请求线性膨胀</strong>：以 13B 参数量的模型（如 LLaMA-13B / OPT-13B，FP16 精度）为例，模型权重本身仅占约 $26\text{ GB}$；但在 40 GB A100 上剩余的可用显存中，单个最大长度 2048 的请求其 KV Cache 就可高达 <strong>$1.7\text{ GB}$</strong>（以 40 层、$d=5120$ 计算：$2 \times 40 \times 5120 \times 2\text{ B} \times 2048 \approx 1.68\text{ GB}$）。即便在 80 GB 显存下，若管理不善，KV Cache 很快耗尽全部动态显存。</li>
-<li><strong>生命周期与最终长度高度不可预测</strong>：由于每个请求的生成长度取决于模型语义输出（可能在几十个 Token 结束，也可能达到上限），分配器无法在请求到达时预先知晓所需的精确显存大小。</li>
+<li><strong>提示词预填充阶段</strong>（Prefill / Prompt Phase）：一次性并行处理全部 $n$ 个输入 Token，计算所有 Transformer 层的 Key 与 Value 投影向量并缓存，随后采样生成首个输出 Token $x_{n+1}$。该阶段矩阵乘批量大、算术强度高，通常属于<strong>计算受限</strong>（Compute-Bound）。</li>
+<li><strong>自回归解码阶段</strong>（Decode / Generation Phase）：每一步仅将上一步刚生成的单个 Token $x_{n+t-1}$ 送入模型，计算其 Query/Key/Value 向量，并与全部历史 $n+t-1$ 个 Token 的 Key/Value 缓存执行注意力计算，进而采样 $x_{n+t}$，直至命中 <code>&lt;EOS&gt;</code> 或触达最大输出长度上限。该阶段每步需要从 GPU HBM 搬运全量模型权重，但仅对每个请求执行 1 个 Token 的前向计算，属于典型的<strong>显存带宽受限</strong>（Memory-Bandwidth-Bound）。</li>
 </ol>
-<h3 id="12-传统引擎显存浪费的三重根源定量诊断">1.2 传统引擎显存浪费的三重根源定量诊断</h3>
-<p>在 vLLM 提出之前，以 <strong>FasterTransformer</strong> 与 <strong>Orca</strong> 为代表的早期主流推理引擎依赖深度学习框架（PyTorch/TensorFlow）的张量抽象，要求每个请求的 KV Cache 必须保存在一块<strong>物理连续的 GPU 显存区域</strong>中。由于无法低成本地在每次长度增长时执行显存重分配与拷贝，这些系统不得不在请求进入时按模型允许的最大可能序列长度（<code>max_seq_len</code>，如 2048）一次性静态预分配连续缓冲区。</p>
-<p>Kwon 等人在真实在线推理轨迹上对传统连续分配策略进行了细粒度剖析，发现<strong>仅有 $20.4\%$–$38.2\%$ 的 KV Cache 显存真正用于存储有效的历史状态，高达 $61.8\%$–$79.6\%$ 的显存被结构性浪费</strong>。这种惊人浪费由三类相互叠加的内存开销构成：</p>
+<p>在带宽受限的 Decode 阶段，多个并发请求共享同一次模型权重 HBM 读取，因此<strong>尽可能扩大并发批大小</strong>（Batch Size）是提升算术强度、压榨 GPU 吞吐的核心手段。然而，缓存历史注意力状态的 <strong>KV Cache</strong> 在显存占用与生命周期上呈现出极为棘手的系统特性：</p>
+<h4>KV Cache 体积的精确建模</h4>
+<p>对于层数为 $N_{\text{layers}}$、KV 注意力头数为 $H_{\text{kv}}$、单头维度为 $d_h$、数据类型字节宽度为 $b_{\text{kv}}$（FP16 / BF16 下 $b_{\text{kv}} = 2\text{ B}$）的 Transformer 模型，单条长度为 $L$ 的序列所占用的全层 KV Cache 字节量为：</p>
+<p>\[M_{\text{kv}}(L) = 2 \cdot N_{\text{layers}} \cdot H_{\text{kv}} \cdot d_h \cdot b_{\text{kv}} \cdot L\]</p>
+<p>以论文重点剖析的 <strong>OPT-13B / LLaMA-13B</strong>（标准多头注意力 MHA，$N_{\text{layers}} = 40$，$H_{\text{kv}} d_h = d_{\text{model}} = 5120$，FP16 精度 $b_{\text{kv}} = 2\text{ B}$）为例：</p>
+<ul>
+<li>单个 Token 的全层 KV Cache 体积为 $2 \times 40 \times 5120 \times 2\text{ B} = 819{,}200\text{ B} = 800\text{ KB}$；</li>
+<li>单条达到最大序列长度 $L = 2048$ 的请求，其 KV Cache 体积高达 $2048 \times 800\text{ KB} = 1.68\text{ GB}$（论文中记约 $1.7\text{ GB}$）。</li>
+</ul>
+<p>在一张 <strong>NVIDIA A100 40GB</strong> GPU 上部署 13B FP16 模型时，显存占用大致呈三段式分布：</p>
+<ul>
+<li><strong>模型权重</strong>：约 $26\text{ GB}$（占总显存约 $65\%$），在服务期间恒定不变；</li>
+<li><strong>动态 KV Cache 空间</strong>：约 $12\text{ GB}$（占总显存约 $30\%$ 以上），用于承载全部并发请求的动态上下文状态；</li>
+<li><strong>前向激活缓冲与框架开销</strong>：不足 $2\text{ GB}$（$< 5\%$），且仅在单步执行期间短暂存活。</li>
+</ul>
+<p>由此可见，KV Cache 空间直接决定了系统并发上限。更致命的是，KV Cache 具有<strong>高度动态且长度不可预测</strong>的生命周期：引擎在请求进入系统时仅知道输入 Prompt 长度，完全无法预先知晓模型何时会生成 <code>&lt;EOS&gt;</code>，请求可能在 20 个 Token 后结束，也可能一路增长至 2048 个 Token。</p>
+<h3 id="12-传统连续分配引擎的三重显存浪费定量诊断">1.2 传统连续分配引擎的三重显存浪费定量诊断</h3>
+<p>在 vLLM 提出之前，以 <strong>FasterTransformer</strong> 与 <strong>Orca</strong>（OSDI 2022，详见 <a href="../lec05-batching/">Lecture 05：批处理演进</a>）为代表的早期推理系统直接复用 PyTorch / TensorFlow 的标准张量抽象，强制要求每条请求的 KV Cache 必须存放在一块<strong>物理地址连续的 GPU 显存缓冲区</strong>中。由于在每次 Decode 步重新申请更大连续缓冲区并执行全量拷贝的代价过高，传统引擎只能在请求接纳时按模型允许的最大可能序列长度（如 <code>max_seq_len = 2048</code>）或按预设桶尺寸静态预留连续显存。</p>
+<p>Kwon 等人在真实在线推理轨迹上对传统连续分配器进行了细粒度追踪，揭示了一个惊人的事实：<strong>在现有主流引擎中，仅有 $20.4\%$ 至 $38.2\%$ 的 KV Cache 显存真正存储了有效 Token 状态，高达 $61.8\%$ 至 $79.6\%$ 的显存被结构性浪费。</strong> 这种显存黑洞由三类相互叠加的机制造成：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">浪费类型</th>
 <th style="text-align:left">产生机理</th>
-<th style="text-align:left">典型规模与影响</th>
+<th style="text-align:left">典型规模与系统后果</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>保留槽位（Reserved Slots）</strong></td>
-<td style="text-align:left">为正在运行中的请求预留、供未来可能生成但当前尚未写入的连续尾部空间</td>
-<td style="text-align:left">在整个请求生命周期内持续锁定，即便后续只生成少量 Token 也无法借给其他并发请求使用</td>
+<td style="text-align:left"><strong>保留槽位</strong>（Reserved Slots）</td>
+<td style="text-align:left">为正在运行的请求预留、留待未来可能生成但当前尚未写入的连续尾部槽位</td>
+<td style="text-align:left">在请求的整个生命周期内被持续独占锁定，哪怕此时其他排队请求急需显存也无法借用</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>内部碎片（Internal Fragmentation）</strong></td>
-<td style="text-align:left">由于无法预知输出何时遇到 <code>&lt;EOS&gt;</code>，按 <code>max_seq_len</code> 静态分配的缓冲区在请求提前结束后，尾部空间从未被使用即随请求销毁</td>
-<td style="text-align:left">在实际生成长度均值远小于 <code>max_seq_len</code> 的线上场景（如平均总长 400–750 vs 上限 2048），静态预留直接浪费超过半数显存</td>
+<td style="text-align:left"><strong>内部碎片</strong>（Internal Fragmentation）</td>
+<td style="text-align:left">因无法预知 <code>&lt;EOS&gt;</code> 出现位置，按最大长度静态预分配的连续缓冲区在请求提前结束后，未曾写入的尾部空间随请求销毁而彻底作废</td>
+<td style="text-align:left">在实际平均总长度（如 400–750 Token）远低于上限（2048 Token）的线上流量中，静态预留直接白白消耗超半数显存</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>外部碎片（External Fragmentation）</strong></td>
-<td style="text-align:left">在连续分配模型下（尤其是类似 Orca 按提示长度或分桶变长分配时），不同请求申请的连续块尺寸各异；随着请求到达与退出，空闲显存被切割成大量不相邻的小块空洞</td>
-<td style="text-align:left">虽然剩余显存总量充足，却因缺乏足够大的单个连续区间而无法接纳新请求，迫使系统提前拒绝并发</td>
+<td style="text-align:left"><strong>外部碎片</strong>（External Fragmentation）</td>
+<td style="text-align:left">在支持变长连续分配的系统（如按长度分桶或 Orca 变长预留）中，不同请求申请和释放的连续块尺寸各异，导致空闲显存被切割为大量不相邻的细碎空洞</td>
+<td style="text-align:left">即使全局空闲显存总和足以容纳新请求，却因找不到足够大的单块连续区间而被迫拒绝调度</td>
 </tr>
 </tbody>
 </table></div>
-<p>此外，在涉及多条输出共享同一前序上下文的复杂解码模式（如 Parallel Sampling 并行采样、Beam Search 束搜索）中，传统连续张量设计要求为每条独立分支复制一份完整的连续历史 KV Cache，进一步加剧了显存冗余。</p>
-<h3 id="13-pagedattention-算法与显存虚拟化架构">1.3 PagedAttention 算法与显存虚拟化架构</h3>
-<p>受经典操作系统<strong>虚拟内存（Virtual Memory）</strong>与<strong>分页（Paging）</strong>机制的启发，vLLM 提出了 <strong>PagedAttention</strong> 注意力算法与底层分布式块管理引擎，将“连续的逻辑序列视图”与“非连续的物理显存存储”彻底解耦。</p>
-<h4>核心抽象与数据结构</h4>
-<ol>
-<li><strong>逻辑 KV 块（Logical KV Blocks）</strong>：每条请求的 KV Cache 在逻辑上被切分为固定容量的连续块，每个块存储固定数量 $B$ 个 Token 的 Key 和 Value 向量（论文默认块大小 $B = 16$）。序列增长时，逻辑块从 $0, 1, 2, \dots$ 顺序编号追加；只有最后一个逻辑块允许处于未填满（partially filled）状态。</li>
-<li><strong>物理 KV 块（Physical KV Blocks）</strong>：系统初始化时在 GPU HBM 上预分配一块全局统一的 KV Cache 显存池，并将其切分为大量大小完全相同的固定物理块（Physical Block Frames），由全局 <strong>Block Manager</strong> 统一维护空闲块列表。物理块在显存中不需要连续相邻。</li>
-<li><strong>块表（Block Table）</strong>：类似于操作系统的页表（Page Table），Block Engine 为每条活跃请求维护一张轻量级 Block Table，记录其第 $i$ 个逻辑块所映射的物理块编号 <code>physical_block_idx</code> 以及该块当前已写入的有效 Token 数 <code>num_filled</code>（其中除尾块外其余块均为 $B$）。</li>
-</ol>
-<h4>PagedAttention 分块注意力计算公式</h4>
-<p>设当前步需要计算 Query 向量 $q_i \in \mathbb{R}^{1 \times d_h}$ 对其全部历史上下文的注意力输出。传统 Self-Attention 假定历史 Key 矩阵 $K \in \mathbb{R}^{L \times d_h}$ 与 Value 矩阵 $V \in \mathbb{R}^{L \times d_h}$ 连续存储；而 PagedAttention 将序列按块大小 $B$ 划分为 $M = \lceil i / B \rceil$ 个物理块，第 $j$ 个逻辑块对应的物理 Key 块与 Value 块分别为 $K_j \in \mathbb{R}^{B \times d_h}$ 与 $V_j \in \mathbb{R}^{B \times d_h}$（各行向量记为 $k_{j,1}, \dots, k_{j,B}$ 与 $v_{j,1}, \dots, v_{j,B}$）。PagedAttention 的核心计算过程定义为：</p>
-<p>\[a_{ij} = \frac{\exp\!\big(q_i K_j^T / \sqrt{d_h}\big)}{\sum_{t=1}^{M} \exp\!\big(q_i K_t^T / \sqrt{d_h}\big) \mathbf{1}_B}, \qquad o_i = \sum_{j=1}^{M} K_{\text{block\_table}[j]}^{V\text{-load}} \longrightarrow o_i = \sum_{j=1}^{M} V_j^T a_{ij}^T\]</p>
-<p>规范写成矩阵行向量形式，即对每个物理块 $j$ 分别从非连续物理地址读取 $K_j$ 和 $V_j$：</p>
-<p>\[A_{ij} = \frac{\exp\!\left(q_i K_j^T / \sqrt{d_h}\right)}{\sum_{t=1}^{M} \sum_{\tau=1}^{B} \exp\!\left(q_i k_{t,\tau}^T / \sqrt{d_h}\right)}, \qquad o_i = \sum_{j=1}^{M} \sum_{\tau=1}^{B} A_{ij,\tau}\, v_{j,\tau}\]</p>
-<p>在 GPU 内核执行过程中，Attention Kernel 根据 Block Table 直接跳转到各个非连续的物理块地址读取 $K_j$ 与 $V_j$ 并在片上寄存器/共享内存内完成在线归一化累加（Online Softmax / 分块归约），<strong>全程无需将散落的物理块预先拷贝拼接成连续张量</strong>。</p>
-<h4>显存映射运行生命周期示例</h4>
-<ol>
-<li><strong>Prefill 阶段</strong>：假设输入 Prompt 共有 7 个 Token（$B=4$ 为例）。Block Manager 分配 2 个物理块（如物理块 <code>7</code> 与 <code>1</code>），将前 4 个 Token 的逻辑块 <code>0</code> 映射至物理块 <code>7</code>，后 3 个 Token 的逻辑块 <code>1</code> 映射至物理块 <code>1</code>（剩余 1 个槽位暂空但属于同一已分配尾块）。</li>
-<li><strong>Decode 第 1 步</strong>：新生成第 8 个 Token 时，由于逻辑块 <code>1</code> 仍有 1 个空槽位，直接写入物理块 <code>1</code> 的第 4 槽位（<code>num_filled</code> 从 3 更新为 4），无需分配新物理块。</li>
-<li><strong>Decode 第 2 步</strong>：逻辑块 <code>1</code> 已满，生成第 9 个 Token 时，Block Manager 从空闲列表按需分配逻辑块 <code>2</code> 对应的物理块（如物理块 <code>3</code>），写入第 1 槽位。</li>
-</ol>
-<p>通过这种按需分页策略，<strong>外部碎片完全归零</strong>（所有物理块等大且可任意互换），<strong>保留槽位浪费完全归零</strong>（未用到的块绝不预留），仅在每条序列的最后一个未写满物理块中产生微小的内部碎片，平均尾块浪费不超过 $B/2$ 个 Token（总显存浪费率被压低至 <strong>$4\%$ 以下</strong>）。</p>
-<h3 id="14-内存共享与写时复制copy-on-write-cow">1.4 内存共享与写时复制（Copy-on-Write, CoW）</h3>
-<p>由于逻辑块与物理块之间通过 Block Table 间接寻址，多条逻辑序列可以天然地将各自的逻辑块指针指向<strong>同一组物理块</strong>。vLLM 在每个物理块元数据上维护一个引用计数 <strong><code>ref_count</code></strong>，实现了无需显存拷贝的跨序列共享与块级 <strong>Copy-on-Write（写时复制）</strong>：</p>
-<ol>
-<li><strong>Parallel Sampling（并行采样）</strong>：对于同一个 Prompt 生成 $k$ 条候选回答的请求（例如 <code>n = 4</code>），全部 $k$ 条分支在初始阶段共享相同的 Prompt 逻辑块映射，对应物理块的 <code>ref_count</code> 置为 $k$。当多条分支开始独立 Decode 第 1 个新 Token 时：
+<p>为全面评估传统连续分配的天花板，Kwon 等人在论文中构造了三个不同严格程度的 Orca 对比基线：</p>
 <ul>
-<li>若 Prompt 的最后一个逻辑块已写满，则每条分支各自申请一个新物理块写入自己的新 Token，历史 Prompt 物理块保持只读共享；</li>
-<li>若最后一个逻辑块尚未写满（<code>ref_count &gt; 1</code>），第 1 条尝试追加写入的分支会触发 <strong>块级 Copy-on-Write</strong>：Block Manager 分配一个新的物理块，将原共享尾块中已有的 Prompt KV 数据拷贝至新块，原块 <code>ref_count</code> 减 $1$，该分支的 Block Table 更新为指向新块并写入新 Token；其余分支同理或在最后一分支时因 <code>ref_count == 1</code> 而直接原地写入。</li>
+<li><strong>Orca（Oracle）</strong>：假设系统拥有“先知”能力，提前精确获知每个请求最终生成的输出长度，仅按精确最终长度连续预留（消除了内部碎片，但依然存在保留槽位与外部碎片）；</li>
+<li><strong>Orca（Pow2）</strong>：按大于等于真实长度的最小 2 的幂次方预留连续显存（最多浪费约 $50\%$ 内部碎片）；</li>
+<li><strong>Orca（Max）</strong>：现实系统默认做法，统一按模型最大上下文上限 <code>max_seq_len</code> 预留。</li>
 </ul>
-</li>
-<li><strong>Beam Search（束搜索）</strong>：在束宽（Beam Width）为 $B_{\text{beam}}$ 的束搜索中，每步每个候选序列会展开多个子分支并在得分排序后仅保留前 $B_{\text{beam}}$ 个。利用逻辑-物理映射与 <code>ref_count</code>，存活的候选序列不仅共享原始 Prompt 块，还能共享此前解码步生成的共同祖先前缀块；被淘汰的候选分支只需对其独占的逻辑块递减 <code>ref_count</code>，当计数归零时物理块即刻归还空闲池，彻底消除了传统方案每步重排 Beam 时高达上 GB 的显存张量拷贝开销。</li>
-<li><strong>Shared Prefix（共享系统提示词）</strong>：对于携带统一长系统提示词或 Few-shot 示例的多条独立请求，系统可预先将该前缀的逻辑块冻结并映射至只读物理块供后续请求共享。论文指出，在复杂的并行采样与束搜索负载下，CoW 共享机制可额外节省高达 <strong>$55\%$ 的 KV Cache 显存</strong>，使吞吐再获显著跃升。</li>
-</ol>
-<h3 id="15-抢占调度与恢复swapping-vs-recomputation">1.5 抢占调度与恢复：Swapping vs. Recomputation</h3>
-<p>由于 vLLM 采用按需分配而非按最坏情况静态预留，当大量活跃请求在 Decode 阶段同步增长时，全局物理块池仍可能出现瞬时耗尽。此时，调度器必须执行<strong>抢占（Preemption）</strong>，即暂时挂起部分正在执行的请求，释放其占用的物理 KV 块，待其他请求完成释放资源后再恢复执行。</p>
-<h4>调度与抢占原则</h4>
-<ul>
-<li><strong>FCFS 与 Sequence Group 全有或全无（All-or-Nothing）抢占</strong>：vLLM 在常规调度中优先遵循先来先服务（FCFS）以防止饥饿，而在抢占时采取“后进先抢占（优先驱逐最新到达的请求）”的反向策略。更重要的是，对于并行采样或束搜索等共享物理块的请求组（Sequence Group），必须实施 <strong>All-or-Nothing 原子抢占</strong>——将同一请求组的所有分支作为一个整体同时抢占或同时恢复，避免仅抢占其中一条分支却因共享块仍被同组其余分支锁定（<code>ref_count &gt; 0</code>）而无法释放出预期显存的窘境。</li>
-</ul>
-<h4>两种恢复机制的工程权衡</h4>
-<p>被抢占的请求在释放 GPU 物理块后，vLLM 提供了两种互补的恢复路径：</p>
-<ol>
-<li><strong>Swapping（换出至 CPU 内存）</strong>：当物理块不足时，将受害请求占用的物理块通过 PCIe 异步拷贝至 CPU 主存（DRAM），待 GPU 有足够空闲块时再将其换回 GPU 显存继续 Decode。</li>
-<li><strong>Recomputation（丢弃并重计算）</strong>：直接释放受害请求的全部物理 KV 块，并将其目前已生成的所有输出 Token 拼接在原始 Prompt 末尾作为一条新的输入序列放回等待队列；当重新获得调度机会时，以一次高并行的 Prefill 前向传播一次性重新计算出完整 KV Cache。</li>
-</ol>
-<p>论文深入剖析了两者的性能拐点：</p>
-<ul>
-<li><strong>小块尺寸（如 $B < 16$）下 Recomputation 显著优于 Swapping</strong>：因为小物理块导致 CPU↔GPU PCIe 传输退化为大量零碎的小包内存拷贝，难以打满 PCIe 带宽；而 GPU 重算只需一次批量 Prefill，充分吃满计算单元。</li>
-<li><strong>中等块尺寸（$B = 16$–$64$）下两者接近或视序列长度而定</strong>：Recomputation 的重算延迟仅随总长呈线性/亚二次缓慢增长且不受 PCIe 瓶颈限制；当块尺寸很大（如 $B \ge 64$）且请求极长时，Swapping 可打满 PCIe 带宽从而占优，但此时仍受限于主机侧可用 DRAM 容量及换入换出队列排队。因此，在默认配置（$B=16$）中，Recomputation 往往能提供更低且更稳定的恢复延迟。</li>
-</ul>
-<h3 id="16-分布式架构与-gpu-内核优化">1.6 分布式架构与 GPU 内核优化</h3>
-<h4>中心化控制、分布式执行（张量并行协同）</h4>
-<p>在需要多张 GPU 执行 Megatron-LM 风格<strong>张量并行（Tensor Parallelism, TP）</strong>的大模型（如 OPT-66B / OPT-175B）上，每个 Attention 层的多头在多张 GPU 间按注意力头维度切分，每张 GPU Worker 仅保存分配给自己的那部分 KV 头状态。vLLM 采用了<strong>单控制面 + 多分布式执行引擎</strong>架构：</p>
-<ul>
-<li><strong>中心化 Scheduler 与 Block Manager</strong>：位于控制器端，维护唯一的全局逻辑-物理块映射表（Block Table）。因为所有 Worker 在同一计算步处理的请求批次完全一致，各 GPU 同一物理块索引号对应相同的 Token 切片。</li>
-<li><strong>零 KV 数据跨卡传输的控制广播</strong>：调度器在每步推理前，仅需向各 GPU Worker 广播极小的整型元数据（包括本步调度请求 ID 列表、对应逻辑-物理 Block Table 以及写入槽位列表），各 GPU Worker 的本地 Cache Engine 独立依据该映射表读写各自 HBM 中的物理块，彻底消除了控制面同步 KV 状态的通信负担。</li>
-</ul>
-<h4>面向非连续物理块的 GPU 内核优化</h4>
-<p>在 FasterTransformer 等连续引擎的 Attention 内核基础上，vLLM 实施了三项关键底层优化以压低间接寻址带来的性能损耗：</p>
-<ol>
-<li><strong>融合 Reshape 与块写入（Fused Reshape and Block Write）</strong>：将新生成的 Key/Value 投影输出与按 Block Table 映射写入分散物理块的操作融合为单个 CUDA 内核，避免多一次全局显存读写往返。</li>
-<li><strong>并行读块与合并访存（Memory Coalescing）</strong>：在构建 PagedAttention 内核时，令 GPU Thread Block 内的不同 Warp 并行读取不同的物理块，而单个 Warp 内的相邻线程在同一个物理块内部沿 <code>head_dim</code> 连续维度对齐读取（例如将物理块布局设计为 <code>(num_blocks, num_kv_heads, head_dim // x, block_size, x)</code> 等矢量友好的排布），保证单次 128-bit 合并访存事务。</li>
-<li><strong>融合块级拷贝（Fused Block Copy）</strong>：当发生 CoW 或多块迁移时，将多个非连续小块的拷贝指令打包融合进单个 CUDA Kernel 批量发射，大幅削减频繁调用 <code>cudaMemcpyAsync</code> 的驱动启动开销。</li>
-</ol>
-<blockquote>
-<p>注：即便经过上述优化，在极小批或裸微基准测试中，由于每次访存需先查 Block Table 做间接寻址以及分块规约的寄存器压力，vLLM 的原生 PagedAttention 内核相比高度调优的连续访存 FasterTransformer 内核仍有约 <strong>20%–26% 的单算子内核延迟开销</strong>——但通过将批大小提升 $2\times$–$5\times$ 所获得的端到端吞吐红利远远掩盖了这一微小算子税。</p>
-</blockquote>
-<h3 id="17-sosp-23-核心实证评估结果">1.7 SOSP '23 核心实证评估结果</h3>
-<p>Kwon 等人在 Google Cloud A100（40GB / 80GB）集群上针对 OPT-13B、OPT-66B、OPT-175B 与 LLaMA-13B，在 ShareGPT（长文本真实对话分布）和 Alpaca（偏短指令分布）两大代表性负载上对比了 FasterTransformer、Orca（按不同预留策略配置的 Oracle / Pow2 / Max 版本）与 vLLM：</p>
-<ul>
-<li><strong>常规对话吞吐（Basic Sampling）</strong>：在同等满足低延迟 SLA（Normalized Latency，即每生成 Token 耗时）的前提下，vLLM 相比 Orca（Oracle）取得 <strong>$1.7\times$–$2.7\times$</strong> 吞吐提升，相比 Orca（Max）与 FasterTransformer 取得高达 <strong>$2\times$–$4\times$ 甚至更高的吞吐优势</strong>（在序列更长、输入输出方差更大的 ShareGPT 上可达 <strong>22×</strong> 相比静态最大预留系统的峰值优势）。</li>
-<li><strong>并发批大小实测</strong>：在 OPT-13B 上，FasterTransformer 平均并发批大小仅能达到个位数（如 1.4–2.2），Orca（Max）约 4–8，而 vLLM 将有效并发批大小直接推高至 <strong>30–40 以上</strong>，将 GPU 算力从极度饥饿的带宽受限区推向更高利用率区。</li>
-<li><strong>复杂解码（Parallel Sampling &amp; Beam Search）</strong>：在 <code>n=4</code> 或 <code>n=6</code> 的 Parallel Sampling 与 Beam Search 负载中，由于 CoW 共享消除了副本冗余，vLLM 额外节省了 <strong>$37.6\%$–$55.2\%$</strong> 的 KV 显存，吞吐相对 Orca 提升达到 <strong>$2.3\times$–$4.8\times$</strong>。</li>
-<li><strong>块大小（Block Size）消融实验</strong>：对比 $B \in \{8, 16, 32, 64, 128\}$ 发现，$B = 16$ 与 $B = 32$ 在所有测试集上达到了最佳平衡点——既将尾块内部碎片压缩在极低水平，又避免块过小引发的 GPU Warp 并行度不足与循环控制开销。</li>
-</ul>
-<hr>
-<h2 id="二sglang结构化语言模型程序的前后端协同执行引擎">二、SGLang：结构化语言模型程序的前后端协同执行引擎</h2>
-<p><strong>文献出处</strong>：Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, Ying Sheng (UC Berkeley / Stanford), <em>SGLang: Efficient Execution of Structured Language Model Programs</em>, Advances in Neural Information Processing Systems (NeurIPS 2024), <code>arXiv:2312.07104</code>.</p>
-<h3 id="21-研究动机从孤立单轮请求到复合语言模型程序lmps">2.1 研究动机：从孤立单轮请求到复合语言模型程序（LMPs）</h3>
-<p>随着大模型从简单的“单次提问-回答”走向复杂的 Agent 工作流、检索增强生成（RAG）、思维树（Tree-of-Thought）、Self-Consistency 多路径投票以及严格遵循 JSON Schema 的工具调用，应用层不再只是发送互不相关的孤立 Prompt，而是运行包含控制流、并行分支、状态复用与语法约束的<strong>语言模型程序（Language Model Programs, LMPs）</strong>。</p>
-<p>然而，传统的推理生态将“前端编排框架（如 LangChain、Guidance、AutoGen）”与“后端推理引擎（如 vLLM、TensorRT-LLM）”硬性割裂在<strong>无状态的 HTTP 请求边界</strong>两侧：前端把每一步生成拆分成独立请求发送给后端，后端引擎对程序的全局结构一无所知。这种割裂直接引发两大严峻的性能瓶颈：</p>
-<ol>
-<li><strong>大面积冗余前缀重算（Redundant KV Computation）</strong>：无论是多轮对话不断追加的历史上下文、Few-shot 评测中反复出现的相同示例、RAG 共享的检索文档，还是 Agent 并行探索多个分支的共同前缀，传统引擎在请求结束后即销毁其 KV Cache，迫使后续请求重复执行高昂的 $O(L^2)$ Prefill。</li>
-<li><strong>受限结构化解码的逐 Token 空转（Wasted Decoding Steps on Deterministic Tokens）</strong>：当使用正则表达式或 JSON Schema 约束输出格式时，传统掩码解码框架（如 Outlines / Guidance）在每一个 Decode 步仅通过计算合法 Token 掩码防止非法采样，但在输出高度确定的结构化骨架（如 <code>{&quot;summary&quot;: &quot;</code>, <code>&quot;, &quot;confidence&quot;: </code>）时，引擎依然必须一步一停地读取数十 GB 模型权重执行自回归前向传播。</li>
-</ol>
-<p>SGLang 的核心哲学是<strong>协同设计前端嵌入式领域特定语言（DSL）与后端运行时引擎（Runtime）</strong>，打破无状态请求边界，使程序级的数据依赖与语法约束直接转化为底层显存复用与算子跳过加速。</p>
-<h3 id="22-前端-dsl-与流式异步执行模型">2.2 前端 DSL 与流式异步执行模型</h3>
-<p>SGLang 将 LMP 原语直接嵌入 Python 之中，使用 <code>@sgl.function</code> 装饰器声明模型程序，提供一组精简而完备的语言原语：</p>
+<p>即便是在现实中无法实现的理想基线 <strong>Orca（Oracle）</strong> 下，保留槽位与外部碎片依然吞噬了可观显存；更进一步，当应用采用 <strong>Parallel Sampling</strong>（并行采样，同一提示词生成多条候选回答）或 <strong>Beam Search</strong>（束搜索）等高级解码算法时，连续张量布局迫使引擎为每条独立分支复制完整的前序 KV Cache，使得显存冗余进一步成倍恶化。</p>
+<h3 id="13-pagedattention-算法与虚拟内存分页架构">1.3 PagedAttention 算法与虚拟内存分页架构</h3>
+<p>受经典操作系统<strong>虚拟内存</strong>（Virtual Memory）与<strong>分页机制</strong>（Paging）的启发，vLLM 提出了 <strong>PagedAttention</strong> 注意力算法与底层块管理架构，彻底打破“逻辑序列连续”必须对应“物理显存连续”的刚性耦合。</p>
+<h4>操作系统虚拟内存与 vLLM 分页映射对照</h4>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">原语 / 语法</th>
-<th style="text-align:left">语义功能</th>
-<th style="text-align:left">后端调度映射</th>
+<th style="text-align:left">操作系统虚拟内存概念</th>
+<th style="text-align:left">vLLM / PagedAttention 对应抽象</th>
+<th style="text-align:left">工程语义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">进程（Process）</td>
+<td style="text-align:left">生成序列 / 请求（Sequence / Request）</td>
+<td style="text-align:left">拥有独立的逻辑地址空间视图</td>
+</tr>
+<tr>
+<td style="text-align:left">虚拟页（Virtual Page）</td>
+<td style="text-align:left"><strong>逻辑 KV 块</strong>（Logical KV Block）</td>
+<td style="text-align:left">按固定块大小 $B$ 顺序切分的逻辑 Token 切片（编号 $0, 1, 2, \dots$）</td>
+</tr>
+<tr>
+<td style="text-align:left">物理页帧（Physical Frame）</td>
+<td style="text-align:left"><strong>物理 KV 块</strong>（Physical KV Block）</td>
+<td style="text-align:left">GPU HBM 全局显存池中大小完全一致的离散物理存储块</td>
+</tr>
+<tr>
+<td style="text-align:left">页表（Page Table）</td>
+<td style="text-align:left"><strong>块表</strong>（Block Table）</td>
+<td style="text-align:left">记录每个逻辑块映射的 <code>physical_block_idx</code> 以及该块已写入有效 Token 数 <code>num_filled</code></td>
+</tr>
+<tr>
+<td style="text-align:left">写时复制（Copy-on-Write）</td>
+<td style="text-align:left"><strong>块级 CoW</strong>（Block-level CoW）</td>
+<td style="text-align:left">依托物理块引用计数 <code>ref_count</code>，多条序列只读共享历史物理块，仅在追加写入未满共享尾块时按需复制</td>
+</tr>
+<tr>
+<td style="text-align:left">换页（Swapping）</td>
+<td style="text-align:left"><strong>KV 块换出 / 重算</strong>（Swap / Recompute）</td>
+<td style="text-align:left">物理块池枯竭时挂起低优先级请求，将其物理块换出至 CPU DRAM 或丢弃后重新 Prefill</td>
+</tr>
+</tbody>
+</table></div>
+<h4>PagedAttention 精确数学定义</h4>
+<p>传统自回归单步注意力计算假设历史 Key 矩阵 $K = (k_1, \dots, k_i) \in \mathbb{R}^{i \times d_h}$ 与 Value 矩阵 $V = (v_1, \dots, v_i) \in \mathbb{R}^{i \times d_h}$ 连续排布。在 PagedAttention 中，我们将历史序列按固定<strong>块大小</strong>（Block Size）$B$ 切分为 $M = \lceil i / B \rceil$ 个 KV 块。第 $j$ 个逻辑块（$j \in \{1, \dots, M\}$）对应的物理 Key 块 $K_j \in \mathbb{R}^{B \times d_h}$ 与 Value 块 $V_j \in \mathbb{R}^{B \times d_h}$ 分别包含连续 $B$ 个 Token 的键值向量（尾块 $j = M$ 仅前 $i - (M-1)B$ 个槽位有效）：</p>
+<p>\[K_j = \big(k_{(j-1)B+1},\; \dots,\; k_{jB}\big), \qquad V_j = \big(v_{(j-1)B+1},\; \dots,\; v_{jB}\big)\]</p>
+<p>记第 $i$ 步的 Query 向量为 $q_i \in \mathbb{R}^{1 \times d_h}$。PagedAttention 在执行时无需将非连续物理块拷入连续缓冲区，而是直接通过块表指针 $\text{block\_table}[j]$ 跳转到第 $j$ 个物理块地址，分块计算第 $j$ 块对应的归一化注意力权重行向量 $A_{ij} = (a_{i,(j-1)B+1}, \dots, a_{i,jB}) \in \mathbb{R}^{1 \times B}$ 及最终输出向量 $o_i \in \mathbb{R}^{1 \times d_h}$：</p>
+<p>\[A_{ij} = \frac{\exp\!\left(\dfrac{q_i K_j^T}{\sqrt{d_h}}\right)}{\displaystyle\sum_{t=1}^{M} \exp\!\left(\dfrac{q_i K_t^T}{\sqrt{d_h}}\right) \mathbf{1}_B}, \qquad o_i = \sum_{j=1}^{M} A_{ij} V_j\]</p>
+<p>其中 $\mathbf{1}_B \in \mathbb{R}^{B \times 1}$ 为全 $1$ 列向量（尾块中未填充的空槽位在 Softmax 前置掩码为 $-\infty$）。展开为逐 Token 标量累加形式即为：</p>
+<p>\[a_{i,(j-1)B+\tau} = \frac{\exp\!\left(q_i k_{j,\tau}^T / \sqrt{d_h}\right)}{\displaystyle\sum_{t=1}^{M} \sum_{\tau'=1}^{B} \exp\!\left(q_i k_{t,\tau'}^T / \sqrt{d_h}\right)}, \qquad o_i = \sum_{j=1}^{M} \sum_{\tau=1}^{B} a_{i,(j-1)B+\tau}\, v_{j,\tau}\]</p>
+<p>在 GPU 内核执行层面，PagedAttention 结合数值稳定的 <strong>Online Softmax</strong>（或分块最大值归约）直接遍历各物理块完成 $q_i K_j^T$ 与 $A_{ij} V_j$ 的片上累加，全程零中间全局张量拼接拷贝。</p>
+<h4>请求全生命周期的块表动态映射示例</h4>
+<p>假设块大小 $B = 4$，全局物理块池维护空闲物理块列表。一条请求输入了 7 个 Prompt Token（如 <code>&quot;Four score and seven years ago our&quot;</code>）：</p>
+<ol>
+<li><strong>Prefill 阶段</strong>：输入长度为 7，所需逻辑块数为 $\lceil 7 / 4 \rceil = 2$。Block Manager 从空闲列表按需分配 2 个物理块（例如物理块 <code>7</code> 与物理块 <code>1</code>，无需相邻）：
+<ul>
+<li>逻辑块 <code>0</code> $\to$ 物理块 <code>7</code>（写入前 4 个 Token，<code>num_filled = 4</code>，已满）；</li>
+<li>逻辑块 <code>1</code> $\to$ 物理块 <code>1</code>（写入后 3 个 Token，<code>num_filled = 3</code>，剩余 1 个槽位空闲）。</li>
+</ul>
+</li>
+<li><strong>Decode 第 1 步</strong>（生成第 8 个 Token <code>&quot;fathers&quot;</code>）：调度器检查逻辑块 <code>1</code> 尚有空槽位，直接将该 Token 的 K/V 写入物理块 <code>1</code> 的第 4 个槽位，<code>num_filled</code> 更新为 4，<strong>不申请新物理块</strong>。</li>
+<li><strong>Decode 第 2 步</strong>（生成第 9 个 Token <code>&quot;brought&quot;</code>）：逻辑块 <code>1</code> 已满，Block Manager 为逻辑块 <code>2</code> 按需分配一个新物理块（例如物理块 <code>3</code>），写入第 1 个槽位（<code>num_filled = 1</code>）。</li>
+</ol>
+<h4>碎片上界推导与块大小 $B$ 的系统权衡</h4>
+<p>在按需分页分配模型下：</p>
+<ul>
+<li><strong>外部碎片严格为 $0$</strong>：所有物理块尺寸完全相同且可任意互换，释放任意物理块后即可立即分配给任意新请求；</li>
+<li><strong>保留槽位浪费严格为 $0$</strong>：引擎绝不提前为尚未生成的未来 Token 预留物理块；</li>
+<li><strong>仅存在尾块内部碎片</strong>：只有每条序列的<strong>最后一个逻辑块</strong>可能未填满，浪费的槽位数均匀分布在 $\{0, 1, \dots, B-1\}$，期望单序列浪费为 $\frac{B-1}{2}$ 个 Token。对于平均总长度为 $\bar{L}$ 的请求流，期望显存浪费率为：</li>
+</ul>
+<p>\[W(B, \bar{L}) = \frac{(B - 1) / 2}{\bar{L} + (B - 1) / 2}\]</p>
+<p>代入典型值 $B = 16$、$\bar{L} \approx 400$，期望内部碎片率仅为 $\frac{7.5}{407.5} \approx 1.84\%$，在几乎所有真实负载中总显存浪费率被压低至 <strong>$4\%$ 以下</strong>（相比传统系统 $61.8\%$–$79.6\%$ 的浪费实现了一个数量级以上的压缩）。</p>
+<p>块大小 $B$ 的选择本质上是在<strong>内部碎片 / 共享粒度</strong>与<strong>GPU 访存效率 / 页表开销</strong>之间寻找平衡点：</p>
+<ul>
+<li><strong>$B$ 过小</strong>（如 $B = 1$ 或 $4$）：尾块内部碎片趋近于 0，但 Block Table 条目数按 $O(L/B)$ 暴增，且每个物理块内连续 Token 过少，导致 GPU Warp 难以填满并行计算单元与实现高效合并访存，内核循环控制开销显著上升；</li>
+<li><strong>$B$ 过大</strong>（如 $B = 128$ 或 $256$）：页表极小且块内访存高度连续，但期望尾块内部碎片按 $O(B)$ 线性放大，同时降低了跨请求前缀共享的对齐命中粒度。</li>
+</ul>
+<p>SOSP '23 消融实验表明，<strong>$B = 16$ 与 $B = 32$</strong> 在全系列测试集上处于最佳帕累托拐点（vLLM 默认 $B = 16$，CS349D-MiniEngine 默认 <code>--page-size 32</code>）。</p>
+<h3 id="14-内存共享与块级写时复制copy-on-write-cow">1.4 内存共享与块级写时复制（Copy-on-Write, CoW）</h3>
+<p>逻辑块与物理块之间的间接寻址天然支持<strong>多对一映射</strong>——多条逻辑序列可以将各自的逻辑块表项指向同一组物理块。vLLM 在每个物理块元数据上维护整型引用计数 <strong><code>ref_count</code></strong>，实现了跨序列零拷贝内存共享与细粒度块级 <strong>Copy-on-Write</strong>（写时复制）：</p>
+<ol>
+<li><strong>并行采样</strong>（Parallel Sampling）：针对同一个输入 Prompt 同时采样生成 $k$ 条独立候选输出（例如 OpenAI API 中的 <code>n = 4</code> 或代码生成 <code>Best-of-N</code>）：
+<ul>
+<li>Prefill 完成后，全部 $k$ 条分支的逻辑块映射完全一致，对应 Prompt 物理块的 <code>ref_count</code> 初始化为 $k$；</li>
+<li>进入 Decode 第 1 步，各分支各自采样出不同 Token 并准备追加写入：
+<ul>
+<li>若 Prompt 的最后一个逻辑块已填满（<code>num_filled == B</code>），则所有 Prompt 物理块自动转为只读共享，每条分支只需各自申请一个新物理块写入新 Token；</li>
+<li>若 Prompt 的最后一个逻辑块未填满且 <code>ref_count &gt; 1</code>（例如 $B=4$、Prompt 长 7，尾块 <code>1</code> 尚余 1 个槽位），第 1 条尝试写入的分支触发<strong>块级 CoW</strong>：Block Manager 分配一个新物理块（如物理块 <code>3</code>），将物理块 <code>1</code> 中已有的 3 个 Token KV 拷贝至物理块 <code>3</code>，将原物理块 <code>1</code> 的 <code>ref_count</code> 减 1，将该分支的块表项改指物理块 <code>3</code> 并写入第 4 个槽位；后续分支依次触发 CoW，直至最后一条分支发现此时原块 <code>ref_count == 1</code>，便可直接<strong>原地写入</strong>无需再拷贝！</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>束搜索</strong>（Beam Search）：在束宽为 $k$ 的束搜索中，每一步从 $k$ 条现有候选扩展出多个子分支，按累积对数概率筛选出新的前 $k$ 条存活路径：
+<ul>
+<li>存活路径不仅共享原始 Prompt 块，还沿着动态演化的解码树共享此前各步生成的共同祖先物理块；</li>
+<li>被淘汰的候选分支仅需对其独占物理块递减 <code>ref_count</code>，计数归零即瞬间回收至空闲池；</li>
+<li>这一机制彻底根除了传统连续引擎每一步为了重组存活 Beam 而执行高达数 GB 的全量历史 KV 张量搬运拷贝的顽疾。</li>
+</ul>
+</li>
+<li><strong>共享前缀</strong>（Shared Prefix）：对于拥有共同长系统提示词（System Prompt）或固定 Few-shot 示例的多条独立用户请求，服务引擎可预先计算该共享前缀的 KV 块并将其冻结（保留物理块供只读映射），后续请求直接将其前段逻辑块指向这些物理块，仅对用户差异化输入执行 Prefill。</li>
+</ol>
+<p>论文定量评估显示，在复杂解码场景（Parallel Sampling / Beam Search）下，块级内存共享与 CoW 可在消除碎片之外<strong>额外节省 $37.6\%$ 至 $55.2\%$ 的 KV Cache 显存</strong>。</p>
+<h3 id="15-抢占调度与恢复机制swapping-vs-recomputation">1.5 抢占调度与恢复机制：Swapping vs. Recomputation</h3>
+<p>正因为 vLLM 取消了按最坏长度 <code>max_seq_len</code> 静态预留显存的做法，当大量活跃请求在 Decode 阶段同时持续生成时，全局物理块池仍可能遭遇瞬时耗尽。此时调度器必须触发<strong>抢占</strong>（Preemption）——暂时驱逐部分正在执行的请求以回收物理 KV 块，保障其余请求继续推进至完成，待显存释放后再恢复被抢占的请求。</p>
+<h4>调度顺序与 All-or-Nothing 原子抢占原则</h4>
+<ul>
+<li><strong>FCFS 正常接纳 + LIFO 反向抢占</strong>：vLLM 在常规排队中遵循<strong>先来先服务</strong>（First-Come, First-Served, FCFS）防止早期请求饥饿；一旦发生物理块枯竭，优先抢占<strong>最新到达</strong>（已投入计算最少）的请求。</li>
+<li><strong>Sequence Group 全有或全无抢占</strong>（All-or-Nothing Preemption）：对于 Parallel Sampling 或 Beam Search 等由多条共享物理块的序列组成的请求组（Sequence Group），调度器必须将整组序列作为一个不可分割的原子单元同时抢占或同时恢复。原因在于：如果仅抢占组内一条分支，它与同组其他活跃分支共享的物理块 <code>ref_count</code> 仍然大于 0，无法释放出预期物理块，反而会导致系统反复抢占却无法解困。</li>
+</ul>
+<h4>两种恢复路径的代价模型与拐点分析</h4>
+<p>被抢占请求释放 GPU 物理块后，vLLM 设计了两种互补的恢复机制：</p>
+<ol>
+<li><strong>换出至 CPU 内存</strong>（Swapping）：当触发抢占时，Block Manager 将受害请求占用的全部物理块通过 PCIe 异步拷贝（<code>cudaMemcpyAsync</code>）至主机 CPU DRAM 中的预留交换空间；当 GPU 空闲块恢复充足时，再将其换回 GPU 显存，随后无缝恢复 Decode。CPU 交换区容量上限受限于物理块总数配置，避免主机内存耗尽。</li>
+<li><strong>丢弃并重计算</strong>（Recomputation）：直接释放受害请求的全部物理块归还空闲池，将受害请求此前已经生成的全部输出 Token 拼接在原始 Prompt 末尾，构造成一条新的待 Prefill 序列放回等待队列头部；当重新获得调度时，通过一次高并行的 Prefill 前向传播一次性重新计算整条序列的完整 KV Cache。</li>
+</ol>
+<p>假设受害请求总长度为 $L$，块大小为 $B$，共有 $M = \lceil L / B \rceil$ 个物理块，则两种恢复路径的延迟代价对比可由物理硬件参数直接刻画：</p>
+<ul>
+<li><strong>Swapping 代价</strong>：需要跨 PCIe 执行一次“GPU $\to$ CPU 换出”加一次“CPU $\to$ GPU 换入”，双向总传输字节量为 $2 M_{\text{kv}}(L)$，但受限于每个离散块独立发起传输的有效 PCIe 带宽 $B_{\text{PCIe}}^{\text{eff}}(B)$：</li>
+</ul>
+<p>\[T_{\text{swap}}(L, B) \approx \frac{2 \cdot M_{\text{kv}}(L)}{B_{\text{PCIe}}^{\text{eff}}(B)} + 2 M \cdot t_{\text{launch}}\]</p>
+<ul>
+<li><strong>Recomputation 代价</strong>：在 GPU 上执行一次长度为 $L$ 的并行 Prefill 前向计算（算力受限，且无需跨 PCIe 传输），时间约为单步高算力利用率矩阵乘耗时：</li>
+</ul>
+<p>\[T_{\text{recomp}}(L) \approx \frac{2 P \cdot L + 2 N_{\text{layers}} d_{\text{model}} L^2}{F_{\text{GPU}}^{\text{eff}}}\]</p>
+<p>Kwon 等人通过系统级微基准剖析了二者的性能拐点：</p>
+<ul>
+<li><strong>小块尺寸</strong>（$B < 16$）：每个物理块仅包含数 KB 至数百 KB 数据，Swapping 退化为大量零碎小包 PCIe 传输，有效带宽 $B_{\text{PCIe}}^{\text{eff}}(B)$ 远低于理论峰值，此时 <strong>Recomputation 显著快于 Swapping</strong>；</li>
+<li><strong>中等块尺寸</strong>（$B = 16$ 至 $32$，即 vLLM 生产默认区间）：Recomputation 与 Swapping 延迟处于同一量级，但在常规序列长度与单步高并发重算下，Recomputation 既不受 PCIe 带宽争抢制约，又无需占用主机侧海量 DRAM 换出空间，表现更为稳健；</li>
+<li><strong>大块尺寸且超长序列</strong>（$B \ge 64$ 且 $L$ 极大）：单块体积足够打满 PCIe 有效带宽，同时 Prefill 二次项注意力重算成本上升，Swapping 开始取得优势。</li>
+</ul>
+<h3 id="16-分布式张量并行架构与-gpu-融合内核优化">1.6 分布式张量并行架构与 GPU 融合内核优化</h3>
+<h4>中心化控制面 + 分布式执行面（张量并行协同）</h4>
+<p>针对必须跨多张 GPU 采用 Megatron-LM 风格<strong>张量并行</strong>（Tensor Parallelism, TP）部署的超大模型（如 OPT-66B / OPT-175B），每张 GPU Worker 仅切分保存属于自己那部分注意力头的 KV Cache。vLLM 采用<strong>单中心调度控制器 + 多分布式执行 Worker</strong> 的清晰解耦架构：</p>
+<ul>
+<li><strong>全局唯一元数据真相源</strong>：中心节点的 Scheduler 与 Block Manager 统一管理全集群唯一的逻辑块 $\to$ 物理块映射表（Block Table）。由于同一计算步中所有 TP Worker 同步处理完全相同的请求批次，所有 GPU 上的物理块编号严格保持一一同步。</li>
+<li><strong>零 KV 数据跨卡同步</strong>：在每个解码步开始前，中心控制器仅需向各 GPU Worker 广播极轻量级的控制元数据（本步调度序列 ID、输入 Token ID、整型 Block Table 以及写入槽位索引）。各 GPU Worker 本地的 Cache Engine 依据同一套整型索引直接并行读写各自 HBM 中的物理块分片，控制面与执行面之间完全不需要传输任何 KV 张量。</li>
+</ul>
+<h4>面向非连续分页访存的三大 CUDA 内核优化</h4>
+<p>由于原始 FasterTransformer 等内核只支持连续 KV 张量，vLLM 围绕非连续块寻址设计了三项关键底层 CUDA 优化：</p>
+<ol>
+<li><strong>融合 Reshape 与块写入</strong>（Fused Reshape and Block Write）：在每层自注意力投影算出新 Token 的 Key/Value 之后，直接将形状重排（Reshape）与按 <code>slot_mapping</code> 写入离散物理块的操作融合为单个 CUDA 内核，消除一次额外的全局显存读写往返。</li>
+<li><strong>Warp 级并行读块与 128-bit 合并访存</strong>（Memory Coalescing）：在自定义 PagedAttention 内核中，将不同物理块的读取任务并行分派给 Thread Block 内的不同 GPU Warp；同时在单个物理块内部，精心设计物理 Key 缓存张量的内存排布为 <code>(num_blocks, num_kv_heads, head_dim // x, block_size, x)</code>（其中 <code>x = 16 // sizeof(dtype)</code>，FP16 下 <code>x = 8</code>），使同一个 Warp 内的相邻线程在单条指令周期内沿 <code>x</code> 维连续执行 <strong>128-bit 向量化合并访存</strong>，最大化 HBM 带宽利用率。</li>
+<li><strong>融合块级拷贝</strong>（Fused Block Copy）：当同一步中触发多次块级 Copy-on-Write 或跨块迁移时，如果逐块调用 <code>cudaMemcpyAsync</code> 会产生严重驱动发射开销。vLLM 将同一批中所有 <code>(src_block, dst_block)</code> 拷贝对打包送入单个自定义融合拷贝内核批量并行执行。</li>
+</ol>
+<blockquote>
+<p><strong>算子微基准税 vs. 端到端吞吐红利</strong>：即便经过上述深度优化，在单算子微基准测试中，由于每次访存需先查 Block Table 做间接寻址以及分块 Softmax 归约引入的额外寄存器与控制流开销，vLLM 原生 PagedAttention 内核相比高度调优的连续访存 FasterTransformer 内核仍存在约 <strong>$20\%$ 至 $26\%$ 的单算子延迟开销</strong>。但这一算子级微损耗在整个端到端前向传播中占比极小，而分页管理将并发批大小放大 $2\times$ 至 $5\times$ 所释放的吞吐收益远远盖过了这层内核税。</p>
+</blockquote>
+<h3 id="17-sosp-23-实证评估结果与架构局限性">1.7 SOSP '23 实证评估结果与架构局限性</h3>
+<p>Kwon 等人在 Google Cloud NVIDIA A100（40GB / 80GB）集群上，使用 <strong>OPT-13B、OPT-66B、OPT-175B</strong> 以及 <strong>LLaMA-13B</strong>，在 <strong>ShareGPT</strong>（真实多轮长对话，输入输出长度均值大、方差极高）与 <strong>Alpaca</strong>（短指令问答）两大真实数据集上系统评测了 vLLM 与 FasterTransformer、Orca（Oracle / Pow2 / Max）：</p>
+<ol>
+<li><strong>常规单样本解码吞吐</strong>（Basic Sampling）：在维持同等低归一化延迟（Normalized Latency，即端到端请求延迟除以生成 Token 数）的 SLA 约束下，vLLM 相比理想先知基线 <strong>Orca（Oracle）</strong> 依然实现 <strong>$1.7\times$ 至 $2.7\times$</strong> 的吞吐提升，相比 <strong>Orca（Max）</strong> 与 <strong>FasterTransformer</strong> 实现 <strong>$2\times$ 至 $4\times$</strong> 的主流吞吐优势；在序列长、长度方差大的 ShareGPT 轨迹上，相比静态最大预留基线甚至可达 <strong>$22\times$</strong> 的峰值吞吐增益。</li>
+<li><strong>有效并发批大小实测</strong>：在 OPT-13B 评测中，FasterTransformer 受限于静态预留与请求级批处理，平均并发批大小仅停留在 <strong>1.4 至 2.2</strong>；Orca（Max）提升至 <strong>4 至 8</strong>；而 vLLM 将平均并发批大小直接拉升至 <strong>30 至 40 以上</strong>，使 GPU 彻底摆脱极度饥饿的低并发泥潭。</li>
+<li><strong>复杂解码场景</strong>（Parallel Sampling &amp; Beam Search）：在 <code>n = 4</code> 或 <code>n = 6</code> 的并行采样与束搜索负载中，块级共享与 CoW 额外节省 <strong>$37.6\%$ 至 $55.2\%$</strong> 的 KV 显存，推动吞吐相比 Orca 跃升 <strong>$2.3\times$ 至 $4.8\times$</strong>。</li>
+<li><strong>块大小消融实验</strong>：对比 $B \in \{8, 16, 32, 64, 128\}$ 验证了 $B = 16$ 与 $B = 32$ 在全部模型和负载下稳定处于最优性能平台。</li>
+</ol>
+<h4>vLLM / PagedAttention 原始论文遗留的三项结构性局限</h4>
+<p>从后续 CS349D 课程演进视角审视，SOSP '23 版 vLLM 暴露了三项关键系统瓶颈，直接催生了后续多讲的核心工作：</p>
+<ol>
+<li><strong>无跨请求持久化前缀复用</strong>：原始 vLLM 在一条请求生成结束后即刻释放其全部物理 KV 块，无法在多轮对话、RAG 或 Agent 多分支调用间自动复用共同前缀的 Prefill 计算——这正是 <strong>SGLang / RadixAttention</strong> 攻克的首要战场；</li>
+<li><strong>间接寻址内核开销与格式异构</strong>：原生 PagedAttention 内核存在约 $20\%$–$26\%$ 的微基准开销，且难以统一适配前缀树、滑动窗口与混合块稀疏注意力——后续由 <a href="../lec10-efficient-attention/">Lecture 10：高效注意力内核（FlashInfer）</a> 提出可组合块稀疏模板加以根治；</li>
+<li><strong>细粒度分页加剧跨层存储 I/O 碎片</strong>：当长上下文 KV Cache 超出单卡 HBM 容量需要向 CPU DRAM / SSD 分层换出或跨节点 RDMA 传输时，离散小块页会引发严重的碎片化小包 I/O——这一难题将在 <a href="../lec09-context-management/">Lecture 09：长上下文缓存管理（Mooncake / Strata）</a> 中得到专门解决。</li>
+</ol>
+<hr>
+<h2 id="2-sglang结构化语言模型程序的前后端协同执行引擎required-2">2. SGLang：结构化语言模型程序的前后端协同执行引擎（Required 2）</h2>
+<p><strong>核心文献</strong>：Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, Ying Sheng（UC Berkeley / Stanford University），<em>SGLang: Efficient Execution of Structured Language Model Programs</em>，Advances in Neural Information Processing Systems（NeurIPS 2024），<a href="https://arxiv.org/abs/2312.07104"><code>arXiv:2312.07104</code></a>。</p>
+<h3 id="21-研究动机从孤立单轮请求到复合语言模型程序lmps">2.1 研究动机：从孤立单轮请求到复合语言模型程序（LMPs）</h3>
+<p>随着 LLM 应用从简单的单轮问答迅速演进为 <strong>Agent 工具调用循环</strong>、<strong>检索增强生成</strong>（RAG）、<strong>思维树</strong>（Tree-of-Thought）、<strong>自洽多路径投票</strong>（Self-Consistency）以及严格遵循 <strong>JSON Schema</strong> 的结构化信息抽取，应用层向模型发送的不再是互不相干的孤立 Prompt，而是包含复杂控制流、动态分支并行、跨步状态共享与形式化语法约束的<strong>语言模型程序</strong>（Language Model Programs, LMPs）。</p>
+<p>然而，传统推理技术栈将“前端编排框架”（如 LangChain、Guidance、LMQL、AutoGen）与“后端推理引擎”（如 vLLM、TensorRT-LLM）硬生生割裂在<strong>无状态的 HTTP 请求边界</strong>两侧：前端将复合程序逐句拆解成彼此孤立的文本请求发送，后端引擎对整个程序的控制流、状态继承关系及输出语法结构一无所知。这种前后端割裂直接造成两大系统级性能灾难：</p>
+<ol>
+<li><strong>海量冗余前缀重复计算</strong>（Redundant KV Computation）：多轮对话逐轮追加的历史上下文、Few-shot 基准测试中成百上千条样本共享的示范前缀、RAG 系统中同一批检索文档被多个子问题反复引用、以及思维树 / Agent 并行分叉探索的共同推理路径，在无状态引擎中每次请求结束即销毁 KV Cache，迫使 GPU 反复重算高昂的 $O(L^2)$ Prefill。</li>
+<li><strong>受限结构化解码的逐 Token 串行空转</strong>（Wasted Decoding Steps on Deterministic Tokens）：当任务要求输出严格符合正则表达式或 JSON Schema 时，常规掩码解码框架（如 Outlines / Guidance）在每个 Decode 步仅通过计算合法 Token 集合构建 Logit Mask，将非法 Token 概率置为 $-\infty$。然而，在输出完全确定的固定语法骨架（如 <code>{&quot;name&quot;: &quot;</code>, <code>&quot;, &quot;score&quot;: </code>）时，模型仍被迫一字一顿地反复搬运数十 GB 权重执行低效的自回归 Decode 步。</li>
+</ol>
+<p><strong>SGLang 的核心设计哲学</strong>在于<strong>协同设计前端嵌入式领域特定语言</strong>（Frontend DSL）<strong>与后端高性能运行时</strong>（Backend Runtime），打破无状态请求隔离壁垒，将程序级的数据依赖、并行分支结构与形式化语法直接下沉为底层显存复用与算子跳跃加速。</p>
+<h3 id="22-前端嵌入式-dsl流式异步执行与-api-投机执行">2.2 前端嵌入式 DSL、流式异步执行与 API 投机执行</h3>
+<p>SGLang 将 LMP 原语轻量级地嵌入 Python 中，开发者通过 <code>@sgl.function</code> 装饰器编写结构化模型程序。核心原语及其与后端运行时的协同映射如下表所示：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">前端原语 / 语法</th>
+<th style="text-align:left">编程语义</th>
+<th style="text-align:left">后端运行时协同机制</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:left"><code>s += &quot;...&quot;</code></td>
-<td style="text-align:left">向当前上下文状态追加静态提示文本或变量</td>
-<td style="text-align:left">标记为潜在共享前缀节点进入基数树</td>
+<td style="text-align:left">向当前上下文状态 <code>s</code> 追加静态文本提示词或变量</td>
+<td style="text-align:left">标记为可共享 Token 序列片段并映射入全局基数树</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>s += sgl.gen(&quot;var&quot;, max_tokens=..., regex=...)</code></td>
-<td style="text-align:left">触发自回归文本生成，可选长度、停止词与正则/JSON 约束</td>
-<td style="text-align:left">若存在正则约束则编译并绑定 Compressed FSM</td>
+<td style="text-align:left"><code>s += sgl.gen(&quot;var&quot;, max_tokens=..., stop=..., regex=...)</code></td>
+<td style="text-align:left">触发自回归生成并将结果绑定至命名槽位 <code>&quot;var&quot;</code>，支持长度、停止词及正则 / JSON 语法约束</td>
+<td style="text-align:left">若附带 <code>regex</code> 或 JSON Schema，自动编译并挂载 <strong>Compressed FSM</strong> 启用跳跃解码</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>s += sgl.select(&quot;choice&quot;, choices=[...])</code></td>
-<td style="text-align:left">计算一组候选字符串在当前上下文下的条件对数概率并择优</td>
-<td style="text-align:left">合并共享前缀，在最后一步并行打分</td>
+<td style="text-align:left">计算一组候选选项在当前上下文下的条件对数概率并择优返回</td>
+<td style="text-align:left">复用共同前缀 KV，将所有候选后缀打包并行打分</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>forks = s.fork(n)</code></td>
-<td style="text-align:left">将当前对话/程序状态无拷贝逻辑分叉为 $n$ 条并行执行流</td>
-<td style="text-align:left">共享全部已生成前缀的 RadixTree 物理 KV 页</td>
+<td style="text-align:left">将当前上下文状态零拷贝逻辑分叉为 $n$ 条独立并行执行流</td>
+<td style="text-align:left">共享截至分叉点的全部 RadixTree 物理 KV 页，并发发射 $n$ 条分支进入批调度队列</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>sgl.image(img)</code> / <code>sgl.video(...)</code></td>
-<td style="text-align:left">插入多模态视觉编码输入</td>
-<td style="text-align:left">统一纳入前缀树与批处理流水线</td>
+<td style="text-align:left"><code>sgl.image(img)</code> / <code>sgl.video(vid)</code></td>
+<td style="text-align:left">在对话上下文中插入多模态图像 / 视频视觉编码输入</td>
+<td style="text-align:left">将视觉 Token 序列纳入统一的前缀缓存与连续批处理管线</td>
 </tr>
 </tbody>
 </table></div>
-<h4>解释器–运行时流式流水线（Interpreter-Runtime Pipelining）</h4>
-<p>在常规 Python 同步执行流中，若程序连续调用多个 <code>gen</code> 或 <code>fork</code> 分支，Python 主线程在等待第一个 <code>gen</code> 返回结果期间会彻底阻塞，无法提前把后续分支或独立语句提交给 GPU 做并发批处理。为此，SGLang 采用了<strong>异步流式执行（Stream Execution）</strong>与类似 Future 的代理对象设计：</p>
+<p>以下是一段典型的 SGLang 多分支结构化分析程序示例，直观展示了 <code>fork</code>、<code>gen</code>（含正则约束）与 <code>select</code> 的组合用法：</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">import</span> sglang <span class="hljs-keyword">as</span> sgl
+
+<span class="hljs-meta">@sgl.function</span>
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">multi_dimensional_essay_judge</span>(<span class="hljs-params">s, essay</span>):
+    s += <span class="hljs-string">&quot;Please evaluate the following essay:\n&quot;</span> + essay + <span class="hljs-string">&quot;\n&quot;</span>
+    <span class="hljs-comment"># 逻辑分叉 3 条并行评估流，共享长文章 essay 的全部 Prefill KV Cache</span>
+    forks = s.fork(<span class="hljs-number">3</span>)
+    dimensions = [<span class="hljs-string">&quot;clarity&quot;</span>, <span class="hljs-string">&quot;originality&quot;</span>, <span class="hljs-string">&quot;evidence&quot;</span>]
+    <span class="hljs-keyword">for</span> f, dim <span class="hljs-keyword">in</span> <span class="hljs-built_in">zip</span>(forks, dimensions):
+        f += <span class="hljs-string">f&quot;Evaluate the <span class="hljs-subst">{dim}</span> in JSON format:\n&quot;</span>
+        f += sgl.gen(
+            <span class="hljs-string">&quot;critique&quot;</span>,
+            max_tokens=<span class="hljs-number">128</span>,
+            regex=<span class="hljs-string">r&#x27;\{&quot;score&quot;: [1-5], &quot;reason&quot;: &quot;[^&quot;]+&quot;\}&#x27;</span>,
+        )
+    <span class="hljs-comment"># 汇总各分支结果（仅在此处读取 f[&quot;critique&quot;] 时发生按需同步）</span>
+    <span class="hljs-keyword">for</span> f, dim <span class="hljs-keyword">in</span> <span class="hljs-built_in">zip</span>(forks, dimensions):
+        s += <span class="hljs-string">f&quot;Dimension (<span class="hljs-subst">{dim}</span>): &quot;</span> + f[<span class="hljs-string">&quot;critique&quot;</span>] + <span class="hljs-string">&quot;\n&quot;</span>
+    s += <span class="hljs-string">&quot;Final verdict: &quot;</span> + sgl.select(<span class="hljs-string">&quot;verdict&quot;</span>, choices=[<span class="hljs-string">&quot;Accept&quot;</span>, <span class="hljs-string">&quot;Revise&quot;</span>, <span class="hljs-string">&quot;Reject&quot;</span>])
+</code></pre>
+<h4>解释器–运行时流式异步执行（Interpreter-Runtime Pipelining）</h4>
+<p>如果在标准同步 Python 解释器中执行上述程序，主线程会在第一个 <code>forks[0]</code> 的 <code>sgl.gen(...)</code> 处彻底阻塞等待 GPU 返回文本，导致后续两条独立分支无法被提前提交给后端合并批处理，并发度瞬间退化为 1。</p>
+<p>SGLang 创新地采用<strong>流式异步执行模型</strong>（Stream Execution）与类似 Future 的代理句柄（<code>StreamExecutor</code>）：</p>
 <ul>
-<li>调用 <code>@sgl.function</code> 时，Python 解释器在一个独立线程中极速向前推进，将每个 <code>gen</code>、<code>select</code>、<code>fork</code> 操作非阻塞地提交为后台 Runtime 的<strong>异步计算图节点</strong>，立即返回一个状态占位句柄（<code>StreamExecutor</code>）；</li>
-<li>仅当用户的 Python 代码显式读取生成结果字符串（如 <code>state[&quot;answer&quot;]</code> 或用于常规 Python <code>if/else</code> 条件判断）时，才在读取点发生轻量同步等待；</li>
-<li>这一设计使整个多分支程序（如 Tree-of-Thought 或并行摘要提取）的所有分支在尚未读取结果前便全部涌入后端调度队列，最大化批处理并发度并自动隐藏解释器端控制开销。</li>
+<li>调用 <code>@sgl.function</code> 时，解释器在独立后台线程中极速向前推进 Python 控制流，遇到 <code>gen</code>、<code>select</code>、<code>fork</code> 等原语时<strong>非阻塞地向后端运行时提交异步执行节点</strong>，并立即返回一个尚未就绪的状态句柄；</li>
+<li>只有当用户的 Python 代码显式读取具体生成文本（例如访问 <code>f[&quot;critique&quot;]</code> 进行字符串拼接或执行常规 Python <code>if/else</code> 分支判断）时，解释器才在该同步点阻塞等待后端返回结果；</li>
+<li>因此，在多分支 Tree-of-Thought、并行文档摘要或 Agent 批量探索程序中，全部并发分支得以第一时间齐刷刷涌入后端调度队列，实现最大化的 GPU 批处理合并，并自动隐藏前端解释器开销。</li>
 </ul>
-<h4>面向闭源 API 的投机执行（API Speculative Execution）</h4>
-<p>当 SGLang 前端程序驱动无法访问内部 KV Cache 与 Logits 的闭源商业模型（如 OpenAI GPT-4）时，连续多个结构化字段原本需要多次高延迟 HTTP 往返。SGLang 创新性地在 API 后端支持<strong>投机执行</strong>：在第一次调用时允许模型越过模板提示词多生成一段后续 Token，前端解释器检查模型提前生成的内容是否匹配后续固定提示模板——若匹配则直接截取填入结果，免去一次完整 API 网络往返与重复输入计费。</p>
+<h4>面向闭源商业 API 的投机执行（API Speculative Execution）</h4>
+<p>当 SGLang 前端程序驱动无法访问内部 KV Cache 与 Logits 的闭源商业模型 API（如 OpenAI GPT-4）时，连续填写多个固定模板字段原本需要多次串行 HTTP 网络往返并重复为整个上文 Prompt 付费。SGLang 在 API 后端引入<strong>提示词级投机执行</strong>：在第一次 API 调用时，运行时忽略中间停止模板，允许模型多生成一段额外文本；前端解释器随即校验模型多生成的文本是否命中后续程序语句中的固定提示模板——若前缀匹配，直接从单次响应中截取后续字段结果，从而省去多次网络往返延迟与重复 Input Token 计费。</p>
 <h3 id="23-radixattention基于全局基数树的自动前缀缓存">2.3 RadixAttention：基于全局基数树的自动前缀缓存</h3>
-<p>为彻底解决跨越“多轮对话、Few-shot、Tree-of-Thought、RAG 与系统提示词”等任意形态下的 KV Cache 自动复用问题，SGLang 抛弃了传统引擎“请求完成即释放物理块”的模型，提出了 <strong>RadixAttention</strong>。</p>
+<p>为统一解决多轮对话、Few-shot 评测、RAG 共享文档、Tree-of-Thought 分叉以及系统提示词等所有形态下的 KV Cache 跨请求自动复用问题，SGLang 彻底放弃了传统引擎“请求完成即销毁 KV 块”的生命周期模型，提出了 <strong>RadixAttention</strong>。</p>
 <h4>1. 核心数据结构：压缩基数树（Radix Tree）</h4>
-<p>RadixAttention 在底层依然依托 PagedAttention 的等大物理 KV 块显存池，但将全局缓存索引组织为一棵<strong>基数树（压缩前缀 Trie）</strong>：</p>
+<p>RadixAttention 在底层沿用 PagedAttention 的等大物理 KV 块显存池，但在管理层维护一棵全局<strong>基数树</strong>（Radix Tree，即路径压缩的前缀字典树）：</p>
 <ul>
-<li><strong>边（Edge）</strong>：树中的每条边标注一段<strong>变长 Token 序列</strong>（不再限于单个 Token），避免深层前缀导致路径过长和指针跳跃开销；</li>
-<li><strong>节点（Node）</strong>：每个节点存储对应边上 Token 序列已经计算完成的物理 KV 块指针列表，以及用于锁定保护和淘汰统计的元数据（<code>ref_count</code> 与 <code>last_access</code> 时间戳）。</li>
+<li><strong>边标签</strong>（Edge Label）：树中的每条边标注一段<strong>变长 Token ID 序列</strong>（而非单 Token），避免数千 Token 长的公共前缀产生数千层深的链表式指针跳转；</li>
+<li><strong>节点载荷与元数据</strong>（Node Payload &amp; Metadata）：每个节点保存与该边 Token 序列精确对应的物理 KV 块索引列表 <code>pages</code>，以及用于并发锁页保护和缓存淘汰的两个核心字段——引用计数 <strong><code>ref_count</code></strong> 与最近访问时间戳 <strong><code>last_access</code></strong>。</li>
 </ul>
-<h4>2. 生命周期、锁页保护与 LRU 驱逐策略</h4>
+<h4>2. 四大核心树操作机制</h4>
 <ol>
-<li><strong>持久化驻留与最长前缀匹配（Longest Prefix Match）</strong>：当一个请求完成生成后，SGLang <strong>不释放</strong>其 Prompt 与生成结果对应的 KV 物理页，而是将该条完整 Token 路径插入并保留在 Radix Tree 中。当后续新请求到达时，调度器自根节点向下按 Token 匹配遍历，以 $O(L)$ 时间（按公共前缀快速比对）找到<strong>最长公共前缀节点</strong>，直接复用沿途全部已有 KV 页，仅对未命中的后缀 Token 执行 Prefill；若新序列在某条边的中间位置发生分叉，则在分叉点执行<strong>边分裂（Edge Split）</strong>操作，将原节点拆分为父子两个节点。</li>
-<li><strong>引用计数锁页（<code>inc_lock_ref</code> / <code>dec_lock_ref</code>）</strong>：正在执行 Prefill 或 Decode 的在飞（in-flight）请求绝不允许其依赖的共享 KV 页被中途驱逐。因此，请求进入运行态时沿其匹配路径向根节点递增引用计数 <code>ref_count</code>（表示该子树当前被多少在飞请求锁定）；请求完成或退出时再递减 <code>ref_count</code> 并刷新 <code>last_access</code> 时间戳。</li>
-<li><strong>LRU 递归驱逐（LRU Eviction）</strong>：当 GPU 物理显存池空闲页不足以分配给新请求或 Decode 增长时，触发驱逐器：系统仅从当前<strong>所有 <code>ref_count == 0</code> 的未锁定叶子节点</strong>中，依据 <code>last_access</code> 选出<strong>最近最少使用（LRU）</strong>的叶子节点，将其占用的物理 KV 页归还空闲池并从树中摘除；若其父节点因此变成新的无子节点且 <code>ref_count == 0</code> 的叶子，则继续纳入下一轮候选队列递归淘汰。</li>
+<li><strong>持久化驻留与最长前缀匹配</strong>（Longest Prefix Match）：当一条请求完成生成后，SGLang <strong>绝不释放</strong>其 Prompt 与新生成 Output 对应的物理 KV 块，而是将整条完整 Token 路径插入并常驻在 Radix Tree 中。当后续新请求到达时，调度器自根节点向下按 Token 序列逐边比对，以 $O(L)$ 时间（按边长快速切片比对）找出<strong>最长已缓存公共前缀节点</strong>，直接复用沿途全部物理 KV 页，仅对未命中的后缀 Token 执行 Prefill。</li>
+<li><strong>边分裂</strong>（Edge Split）：当新插入序列或匹配路径在某条现有边的中间位置发生分叉（例如已有边为 <code>[A, B, C, D]</code>，新请求路径为 <code>[A, B, E, F]</code>）时，运行时在公共前缀末尾位置执行原子<strong>边分裂</strong>，将原节点拆分为父节点 <code>[A, B]</code>（持有前段物理页）与原后缀子节点 <code>[C, D]</code>（持有后段物理页），再在父节点下挂接新分支 <code>[E, F]</code>。</li>
+<li><strong>在飞请求引用计数锁页</strong>（<code>inc_lock_ref</code> / <code>dec_lock_ref</code>）：正在 GPU 上执行 Prefill 或 Decode 的在飞（in-flight）请求依赖其借用的共享前缀物理页，运行期间绝不允许被驱逐器回收。请求被调度接纳时，沿匹配路径自底向上直至根节点递增 <code>ref_count</code>；请求完成或退回等待队列时，沿路径递减 <code>ref_count</code> 并刷新 <code>last_access</code> 时间戳。</li>
+<li><strong>未锁定叶节点递归 LRU 驱逐</strong>（Recursive LRU Eviction）：当物理显存池空闲页不足以满足新请求分配或活跃请求 Decode 增长时，触发驱逐器。驱逐器从当前所有满足 <strong><code>ref_count == 0</code> 的未锁定叶子节点</strong>中维护最小堆（按 <code>last_access</code> 排序），优先淘汰最久未使用的叶子节点并将其占用的物理页归还空闲池；若某叶节点被摘除后其父节点变成新的无子节点且 <code>ref_count == 0</code>，则顺势将该父节点压入候选堆继续递归淘汰，直至释放出足够页数。</li>
 </ol>
-<h4>3. 缓存感知调度（Cache-Aware Scheduling）</h4>
-<p>在引入前缀树之后，传统的<strong>先来先服务（FCFS）</strong>调度器在混合多租户负载下会导致严重的<strong>缓存抖动（Cache Thrashing）</strong>：假设系统依次收到来自不同共享前缀集合 $A$ 和 $B$ 的交替请求流 $A_1, B_1, A_2, B_2, \dots$，且显存一次仅够驻留一个前缀集合。若按 FCFS 严格交替调度，每次切换都会迫使系统驱逐刚建好的另一集合前缀树，导致命中率暴跌至接近零。</p>
-<p>SGLang 提出<strong>缓存感知调度器</strong>：在每个调度周期内，计算等待队列中各请求与当前基数树的<strong>最长匹配前缀长度（Matched Prefix Length）</strong>，并<strong>优先按最长匹配前缀降序调度请求</strong>（仅当无法匹配或需防止冷请求长期饿死时配合公平老化机制）。这一策略自然将共享同一前缀的请求聚簇（Cluster）连续执行，显著压低驱逐颠簸并最大化前缀命中率。在理论分析上，Zheng 等人指出：在单机或简单场景中，该调度器对总缓存命中数给出了有界近似保证（在标准模型下保持接近最优的缓存局部性）。</p>
-<h3 id="24-压缩有限状态机compressed-fsm跳跃式受限结构化解码">2.4 压缩有限状态机（Compressed FSM）：跳跃式受限结构化解码</h3>
-<p>针对 JSON Schema、正则表达式与 CFG（上下文无关文法）等受限解码场景，常规方案（如 Outlines）的工作流程是：提前将正则/语法编译为有限状态机（FSM），在每步 Decode 采样之前查询当前状态节点允许转移的合法字符/Token 集合，构造二进制 Logit Mask 将非法 Token 概率置零（$-\infty$）后采样。尽管保证了 $100\%$ 语法合法性，但该过程仍需逐 Token 串行运行模型。</p>
-<h4>奇异转移链压缩与 Jump-Forward 机制</h4>
-<p>SGLang 观察到，绝大多数结构化输出格式（尤其是 JSON 对象）中充斥着大量<strong>确定性语法骨架</strong>（例如字段键名 <code>{&quot;city&quot;: &quot;</code>、分隔符 <code>&quot;, &quot;population&quot;: </code>、闭合括号 <code>}</code>）。在 FSM 状态图中，这些片段表现为一连串<strong>出度严格为 $1$ 的状态节点</strong>——即不管模型内部概率分布如何，唯一合法的后继路径已经完全确定（称为<strong>奇异转移链，Singular Transition Chains</strong>）。</p>
-<p>SGLang 对 FSM 执行图压缩优化：</p>
+<p>下面给出 RadixAttention 核心查找、分裂与递归 LRU 驱逐逻辑的精简算法伪代码：</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">import</span> heapq
+<span class="hljs-keyword">import</span> time
+
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">RadixNode</span>:
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, key=(<span class="hljs-params"></span>), pages=(<span class="hljs-params"></span>), parent=<span class="hljs-literal">None</span></span>):
+        <span class="hljs-variable language_">self</span>.key = <span class="hljs-built_in">list</span>(key)          <span class="hljs-comment"># 边上的变长 Token 序列</span>
+        <span class="hljs-variable language_">self</span>.pages = <span class="hljs-built_in">list</span>(pages)      <span class="hljs-comment"># 对应的物理 KV 块索引列表</span>
+        <span class="hljs-variable language_">self</span>.parent = parent
+        <span class="hljs-variable language_">self</span>.children = {}            <span class="hljs-comment"># 首 Token (或首页键) -&gt; RadixNode</span>
+        <span class="hljs-variable language_">self</span>.ref_count = <span class="hljs-number">0</span>            <span class="hljs-comment"># 锁定该子树的在飞请求计数</span>
+        <span class="hljs-variable language_">self</span>.last_access = time.monotonic()
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">match_prefix</span>(<span class="hljs-params">root: RadixNode, tokens: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>):
+    node = root
+    matched_pages = []
+    pos = <span class="hljs-number">0</span>
+    <span class="hljs-keyword">while</span> pos &lt; <span class="hljs-built_in">len</span>(tokens):
+        child = node.children.get(tokens[pos])
+        <span class="hljs-keyword">if</span> child <span class="hljs-keyword">is</span> <span class="hljs-literal">None</span>:
+            <span class="hljs-keyword">break</span>
+        <span class="hljs-comment"># 计算当前边与剩余 tokens 的最长公共前缀长度 lcp</span>
+        lcp = common_prefix_len(child.key, tokens[pos:])
+        <span class="hljs-keyword">if</span> lcp &lt; <span class="hljs-built_in">len</span>(child.key):
+            <span class="hljs-comment"># 在边中间分叉：执行边分裂（按页边界对齐）</span>
+            split_node = split_edge(child, lcp)
+            matched_pages.extend(split_node.pages)
+            node = split_node
+            pos += lcp
+            <span class="hljs-keyword">break</span>
+        matched_pages.extend(child.pages)
+        node = child
+        pos += lcp
+    <span class="hljs-keyword">return</span> matched_pages, pos, node
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">evict_lru</span>(<span class="hljs-params">root: RadixNode, num_pages_needed: <span class="hljs-built_in">int</span>, free_pool: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>]</span>) -&gt; <span class="hljs-built_in">int</span>:
+    <span class="hljs-comment"># 收集所有 ref_count == 0 的未锁定叶子节点构建按 last_access 排序的最小堆</span>
+    heap = []
+    <span class="hljs-keyword">for</span> leaf <span class="hljs-keyword">in</span> iter_unlocked_leaves(root):
+        heapq.heappush(heap, (leaf.last_access, <span class="hljs-built_in">id</span>(leaf), leaf))
+
+    freed = <span class="hljs-number">0</span>
+    <span class="hljs-keyword">while</span> freed &lt; num_pages_needed <span class="hljs-keyword">and</span> heap:
+        _, _, leaf = heapq.heappop(heap)
+        <span class="hljs-keyword">if</span> leaf <span class="hljs-keyword">is</span> root <span class="hljs-keyword">or</span> leaf.ref_count &gt; <span class="hljs-number">0</span> <span class="hljs-keyword">or</span> leaf.children:
+            <span class="hljs-keyword">continue</span>
+        free_pool.extend(leaf.pages)
+        freed += <span class="hljs-built_in">len</span>(leaf.pages)
+        parent = leaf.parent
+        <span class="hljs-keyword">del</span> parent.children[leaf.key[<span class="hljs-number">0</span>]]
+        <span class="hljs-comment"># 若父节点沦为新的未锁定叶节点，递归加入淘汰候选堆</span>
+        <span class="hljs-keyword">if</span> parent <span class="hljs-keyword">is</span> <span class="hljs-keyword">not</span> root <span class="hljs-keyword">and</span> <span class="hljs-keyword">not</span> parent.children <span class="hljs-keyword">and</span> parent.ref_count == <span class="hljs-number">0</span>:
+            heapq.heappush(heap, (parent.last_access, <span class="hljs-built_in">id</span>(parent), parent))
+    <span class="hljs-keyword">return</span> freed
+</code></pre>
+<h4>3. Prefix Caching 对 Prefill FLOPs 与 TTFT 的定量削减模型</h4>
+<p>设一条新到达请求的完整输入序列长度为 $L = L_{\text{hit}} + L_{\text{miss}}$，其中 $L_{\text{hit}}$ 为 RadixTree 命中的已缓存前缀长度，$L_{\text{miss}}$ 为未命中的增量后缀长度，定义前缀命中率 $\eta_{\text{hit}} = L_{\text{hit}} / L$：</p>
+<ul>
+<li><strong>线性投影与 FFN 计算量</strong>：仅需对 $L_{\text{miss}}$ 个新 Token 执行 $QKV$、$W_O$ 与 FFN 投影，计算量从 $O(L d^2)$ 严格缩减至 $O(L_{\text{miss}} d^2)$；</li>
+<li><strong>因果自注意力计算量</strong>：全量重算需覆盖完整下三角矩阵面积 $\frac{1}{2} L^2$，而增量 Prefill 仅需计算 $L_{\text{miss}}$ 个新 Query 对全部历史 $L_{\text{hit}}$ 个已缓存 Key 与自身 $L_{\text{miss}}$ 个因果 Key 的<strong>梯形注意力区域</strong>：</li>
+</ul>
+<p>\[\text{FLOPs}_{\text{attn}}^{\text{radix}} \propto 2 N_{\text{layers}} d_{\text{model}} \left(L_{\text{hit}} L_{\text{miss}} + \frac{1}{2} L_{\text{miss}}^2\right)\]</p>
+<p>在绝大多数常规上下文长度下（线性投影与 FFN 主导 Prefill 耗时），首字延迟（TTFT）随未命中比例近似线性缩减，且生成的条件概率分布与全量重算在数学上<strong>完全等价</strong>（零精度损失）：</p>
+<p>\[\frac{\text{TTFT}_{\text{radix}}}{\text{TTFT}_{\text{full}}} \approx \frac{L_{\text{miss}}}{L_{\text{hit}} + L_{\text{miss}}} = 1 - \eta_{\text{hit}}\]</p>
+<h4>4. 缓存感知调度（Cache-Aware Scheduling）</h4>
+<p>在引入持久化前缀树后，传统推理引擎默认的<strong>先来先服务</strong>（FCFS）调度策略会在多租户混合工作负载下引发严重的<strong>缓存抖动</strong>（Cache Thrashing）。</p>
+<p>考虑一个直观的对抗场景：系统同时服务两个各自带有庞大共享系统提示词前缀的应用 $A$ 和 $B$，且 GPU HBM 剩余显存一次仅够容纳其中一个前缀集合。若到达队列按 $A_1, B_1, A_2, B_2, \dots, A_k, B_k$ 交替排列：</p>
+<ul>
+<li>在 <strong>FCFS 调度</strong>下，执行 $A_1$ 加载前缀 $A$ $\to$ 执行 $B_1$ 迫使驱逐前缀 $A$ 并加载前缀 $B$ $\to$ 执行 $A_2$ 又驱逐前缀 $B$ 并重算前缀 $A$……整个系统的缓存命中率暴跌至 <strong>$0\%$</strong>；</li>
+<li>在 <strong>SGLang 缓存感知调度</strong>下，调度器在每个调度步为等待队列中的所有请求计算其与当前基数树的<strong>最长匹配前缀长度</strong>（Longest Shared Prefix Match Length），并按匹配长度<strong>降序排列</strong>优先调度（将相同前缀簇的请求 $A_1, A_2, \dots, A_k$ 连续聚簇执行完毕，再统一切换至 $B_1, B_2, \dots, B_k$）。</li>
+</ul>
+<p>Zheng 等人在论文中从组合优化角度对批量静态请求下的前缀树调度进行了形式化分析：给定一批请求形成的公共前缀树，最优缓存复用顺序等价于对树的深度优先遍历（DFS）聚簇顺序；而 SGLang 的在线<strong>最长匹配前缀优先</strong>启发式在标准缓存容量模型下可实现接近最优的缓存局部性（对可实现的缓存命中收益具备有界近似保证，在静态树遍历下可达到至少 $1/2$ 的近似比界）。为防止高频热门前缀导致冷门请求长期饿死，生产调度器同时叠加基于等待时间的<strong>老化权重</strong>（Aging / Starvation Prevention），在最大化吞吐与保障尾部 TTFT 公平性之间取得平衡。</p>
+<h3 id="24-压缩有限状态机compressed-fsm与跳跃式受限解码">2.4 压缩有限状态机（Compressed FSM）与跳跃式受限解码</h3>
+<p>在工具调用、结构化数据抽取与代码生成等任务中，应用常使用正则表达式或 JSON Schema 严格约束模型输出语法。以 <strong>Outlines</strong> 为代表的常规受限解码方案虽然能够保证 $100\%$ 语法合法性，但其执行方式存在根本效率瓶颈：离线将正则/文法编译为确定性有限状态机（Deterministic Finite Automaton, FSM），在每一个自回归 Decode 步查询当前状态节点允许转移的合法 Token 集合，构造词表级二进制 Logit Mask 将非法 Token 的 Logits 置为 $-\infty$ 后再采样——这意味着<strong>哪怕接下来的连续 15 个字符完全没有任何自由选择余地，模型依然要逐 Token 串行执行多次完整前向传播</strong>。</p>
+<h4>1. 奇异转移链压缩与 Jump-Forward 解码机制</h4>
+<p>SGLang 洞察到：在 JSON Schema 等结构化格式中，大量输出内容属于<strong>完全确定的语法骨架</strong>（如字段名 <code>{&quot;summary&quot;: &quot;</code>、分隔符 <code>&quot;, &quot;confidence&quot;: </code>、布尔与闭合结构等）。反映在 FSM 状态转移图上，这些骨架表现为一连串<strong>出度严格等于 1</strong> 的单向链式状态节点——论文称之为<strong>奇异转移链</strong>（Singular Transition Chains）。无论模型内部神经网络给出何种概率分布，经过掩码后唯一合法的后继路径在编译期就已完全敲定。</p>
+<p>SGLang 对 FSM 实施图压缩与跳跃解码两步优化：</p>
 <ol>
-<li><strong>边压缩（Edge Compression）</strong>：离线/编译期扫描 FSM，将所有连续的单一合法转移边合并为一条标注有完整多字符（进而映射为多 Token）字符串的<strong>跳转边（Jump-Forward Edge）</strong>；</li>
-<li><strong>跳跃前向（Jump-Forward Decoding）</strong>：当解码进程进入一个经过压缩的确定性跳转状态时，运行时直接暂停逐 Token 采样循环，<strong>把整条跳转边上的确定性字符串拼接到当前已生成序列中</strong>，将其作为一个小规模连续块送入模型执行<strong>单步 Prefill（或并入下一批前向传播）</strong>以一次性补齐该片段对应的全部 KV Cache，随后直接将 FSM 状态推进至下一个存在多分支选择的自由生成节点。</li>
+<li><strong>离线边压缩</strong>（Edge Compression）：扫描编译后的 FSM 状态图，将所有连续的奇异转移节点折叠合并为一条单一的<strong>跳转边</strong>（Jump-Forward Edge），边上直接标注整段确定的多字符字符串（例如 <code>&quot;, &quot;confidence&quot;: </code>）。</li>
+<li><strong>运行时跳跃前向</strong>（Jump-Forward Decoding）：解码过程中，一旦 FSM 状态落入一条压缩跳转边的起点，引擎立即暂停低效的逐 Token 采样循环：
+<ul>
+<li>直接将该跳转边携带的整段确定性字符串拼接到已生成序列末尾；</li>
+<li>将这段新增字符串分词后作为一次<strong>批量单步 Prefill</strong>（或直接并入下一轮前向批次）一次性完成整段文本的 KV Cache 计算；</li>
+<li>将 FSM 状态直接推进至跳转边终点（即下一个出度 $>1$、需要模型真正做语义自由生成的节点），恢复正常解码。</li>
+</ul>
+</li>
 </ol>
-<h4>分词边界对齐挑战（Tokenization Boundary Misalignment）</h4>
-<p>Jump-Forward 在 BPE / SentencePiece 等子词分词器（Tokenizer）下必须精细处理一个隐蔽陷阱：<strong>模型实际自回归输出的 Token 边界，往往跨过语法分隔符与内容字符粘连</strong>（例如模型可能将 <code>&quot;: &quot;</code> 合并为一个 Token，或将 <code>&quot;</code> 与后续英文单词首字母合并为一个 Token <code> &quot;Alice</code>）。如果简单按字符串拼接并在跳转后强行把后续字符串独立分词，会造成分词序列与正常自回归采样不一致，从而扭曲模型真实条件概率分布甚至引发生成退化。</p>
-<p>SGLang 通过维护准确的<strong>字符到 Token 前缀匹配与必要时的边界回退重分词（Re-tokenization）</strong>机制解决这一难题：在跳转前检查已生成文本末尾字符与待跳转骨架的合并边界，确保拼接后的整体字符串重新分词与流式推进一致，在保留 <strong>数学等价解码质量</strong> 的前提下彻底消除无效 Decode 步。</p>
-<h3 id="25-neurips-24-核心实证评估结果">2.5 NeurIPS '24 核心实证评估结果</h3>
-<p>Zheng 等人在 LLaMA-7B / 70B、Mixtral-8x7B（MoE）与 LLaVA-v1.5-7B（多模态）上，构建了覆盖广泛现实应用的 LMP 基准测试套件（包括 MMLU 5-shot、HellaSwag、Tree-of-Thought 24点求解、文档摘要与并行提炼、JSON Schema 解码、多轮对话、RAG 流水线与 ReAct Agent 工具调用），并将 SGLang 与 <strong>vLLM（v0.2）</strong>、<strong>Guidance</strong>、<strong>LMQL</strong> 及 <strong>Outlines</strong> 进行系统对比：</p>
+<h4>2. 受限解码步数压缩的定量模型</h4>
+<p>设目标结构化输出总长度为 $L_{\text{out}}$，其中比例 $\rho \in (0, 1)$ 的 Token 落在确定性语法骨架中，压缩后每条奇异跳转边平均跨越 $m$ 个 Token（典型 JSON 键名与标点骨架下 $m \approx 4\text{–}8$）。传统掩码方案必须执行 $L_{\text{out}}$ 次串行 Decode 前向步，而启用 Compressed FSM 跳跃解码后，所需前向步数缩减为：</p>
+<p>\[N_{\text{steps}}^{\text{FSM}} = (1 - \rho) L_{\text{out}} + \frac{\rho}{m} L_{\text{out}} = \left(1 - \rho + \frac{\rho}{m}\right) L_{\text{out}}\]</p>
+<p>举例而言，在字段密集的 JSON 抽取任务中（设 $\rho = 0.5$，$m = 5$），模型前向传播步数直接减少 $40\%$；由于自回归 Decode 步数在带宽受限区近乎线性决定单请求生成延迟，系统吞吐与端到端延迟随之获得近线性跃升。</p>
+<h4>3. 分词边界对齐陷阱（Tokenization Boundary Misalignment）</h4>
+<p>在现代 BPE / SentencePiece 子词分词器（Tokenizer）体系下，Jump-Forward 解码隐藏着一个极易破坏输出质量的微妙陷阱：<strong>真实自回归逐 Token 采样产生的子词切分边界，往往会跨越语法分隔符与自由文本内容发生粘连合并</strong>。</p>
+<p>例如，假设模型自由生成的英文值以引号结尾，紧接 JSON 语法骨架 <code>&quot;, &quot;age&quot;: </code>。在标准自回归过程中，BPE 分词器很可能将末尾字符与标点合成为一个跨边界 Token（如 <code>&quot;,</code> 或 <code>&quot;:</code>），或者将后继自由文本的开头空格/引号与首字母合并为一个 Token（如 <code>&quot;Alice</code> 或 <code> 42</code>）。如果运行时草率地将跳步字符串独立分词并生硬拼接在旧 Token 序列之后，就会产生与模型训练分布偏离的异常分词序列（Out-of-Distribution Tokenization），进而显著扭曲条件概率分布甚至引发生成质量退化。</p>
+<p>SGLang 通过<strong>细粒度字符–Token 边界校验与按需局部回退重分词</strong>（Re-tokenization）彻底化解这一难题：在执行字符串拼接跳转前后，检查已生成序列末尾 Token 与跳转骨架边界是否存在更长的合法合并子词；若触发边界错位，仅需将受影响的极少数（通常 1–2 个）尾部 Token 与跳转字符串合并重新分词，并在随后的单步 Prefill 中连同该重分词片段一并刷新 KV 状态。该机制在消除无效 Decode 步的同时，严格守住了<strong>数学等价无损生成质量</strong>的底线。</p>
+<h3 id="25-neurips-24-实证评估结果与系统权衡">2.5 NeurIPS '24 实证评估结果与系统权衡</h3>
+<p>Zheng 等人在 <strong>LLaMA-7B / 70B</strong>、<strong>Mixtral-8x7B</strong>（MoE 架构）与 <strong>LLaVA-v1.5-7B</strong>（多模态视觉语言模型）上，围绕涵盖现实复合工作流的综合 LMP 评测套件（MMLU 5-shot、HellaSwag、Tree-of-Thought 24 点推理、多维度文档并行提炼与摘要、JSON Schema 严格抽取、多轮对话、RAG 流水线以及 ReAct Agent 工具调用），全面对比了 <strong>SGLang</strong> 与 <strong>vLLM（v0.2）</strong>、<strong>Guidance</strong>、<strong>LMQL</strong> 及 <strong>Outlines</strong>：</p>
 <ol>
-<li><strong>端到端吞吐最高提升 $6.4\times$</strong>：在多分支控制流、Few-shot 评测（大量共享示例前缀）、多轮对话与 Tree-of-Thought 任务中，得益于 RadixAttention 消除重复 Prefill 与前端流式异步流水线释放高并发批处理，SGLang 相比当时的 vLLM 和 Guidance 取得 <strong>$1.5\times$–$6.4\times$ 的吞吐提升</strong>。</li>
-<li><strong>结构化 JSON 解码提速近 $2\times$</strong>：在严格 JSON Schema 抽取任务上，Compressed FSM 的 Jump-Forward 机制相比普通逐 Token 掩码基线（Outlines / vLLM+FSM）直接跳过了 $30\%$–$50\%$ 的前向 Decode 步数，实现 <strong>$1.6\times$–$2.3\times$</strong> 的吞吐与延迟改进，且准确率与无损基线完全一致。</li>
-<li><strong>Cache-Aware Scheduling 消融收益</strong>：在混合前缀并发流中，开启缓存感知调度相比纯 FCFS 调度将 RadixAttention 前缀命中率从不到 $20\%$ 拉升至 $75\%$–$95\%$ 以上，端到端完成时间缩短超过 $2\times$；同时系统引入队列等待计数与防饿死权重，确保冷门前缀请求不会无限期延迟。</li>
-<li><strong>低运行时开销</strong>：在 LLaMA-70B 与高并发压力下，RadixTree 匹配与节点分裂/驱逐引入的 CPU 元数据开销仅占总推理时间的 <strong>不到 $1\%$</strong>，而并发树共享带来的额外 HBM 节省使系统能稳定维持更大批大小。</li>
+<li><strong>端到端吞吐最高提升 $6.4\times$</strong>：在 Few-shot 评测、多轮对话、Tree-of-Thought 与多分支文档提炼等共享前缀密集且具备分支并行的 LMP 任务上，RadixAttention 复用与前端异步流式流水线协同发力，使 SGLang 相比同期 vLLM 与 Guidance 取得 <strong>$1.5\times$ 至 $6.4\times$</strong> 的吞吐提升。</li>
+<li><strong>结构化 JSON 解码提速近 $2\times$</strong>：在严格遵循复杂 JSON Schema 的抽取基准上，Compressed FSM 的 Jump-Forward 机制直接跳过了 <strong>$30\%$ 至 $50\%$</strong> 的前向 Decode 步，相比常规逐 Token 掩码基线（Outlines / vLLM+FSM）实现 <strong>$1.6\times$ 至 $2.3\times$</strong> 的吞吐与延迟提升，且任务准确率与无损基线完全一致。</li>
+<li><strong>缓存感知调度消融收益</strong>：在多前缀混合到达的并发测试流中，启用 Cache-Aware Scheduling 将 RadixAttention 前缀命中率从纯 FCFS 下的 <strong>不足 $20\%$</strong> 拉升至 <strong>$75\%$ 至 $95\%$ 以上</strong>，将端到端任务完成时间缩短超过 <strong>$2\times$</strong>。</li>
+<li><strong>极低的运行时元数据开销</strong>：在 LLaMA-70B 与高并发压力下，RadixTree 路径匹配、边分裂、锁页维护与 LRU 驱逐带来的 CPU 侧管理开销仅占总推理墙钟时间的 <strong>不到 $1\%$</strong>。</li>
+</ol>
+<h4>SGLang 原始架构的三项工程权衡</h4>
+<ol>
+<li><strong>缓存局部性与长尾公平性的权衡</strong>：激进的最长匹配前缀优先调度能把吞吐推向极限，但若缺乏严格的老化提升（Aging）或公平性配额，冷门前缀请求可能在高负载下遭遇严重排队饥饿与 P99 TTFT 恶化；</li>
+<li><strong>字节/字符级边界维护复杂度</strong>：对于高度灵活的上下文无关文法（CFG）与动态词表，离线 FSM 压缩与边界重分词的工程实现复杂度显著高于无约束解码；</li>
+<li><strong>单卡 HBM 容量上限</strong>：当多租户长对话与企业级 RAG 文档库总规模远远超过单节点 GPU 显存时，纯 HBM 内的 RadixTree 仍会频繁发生淘汰抖动，必须向多级分层缓存（HBM $\to$ CPU DRAM $\to$ NVMe SSD）与集群前缀感知路由演进（详见 <a href="../lec08-sglang-guest/">Lecture 08：SGLang/RadixArk 生产演进</a>、<a href="../lec09-context-management/">Lecture 09：长上下文缓存管理</a> 与 <a href="../lec14-routing-balancing/">Lecture 14：前缀感知路由</a>）。</li>
 </ol>
 <hr>
-<h2 id="三双引擎技术范式对比与课程体系演进桥梁">三、双引擎技术范式对比与课程体系演进桥梁</h2>
-<p>PagedAttention（vLLM）与 SGLang 分别从<strong>底层系统资源虚拟化</strong>与<strong>高层程序–运行时协同设计</strong>两个维度重塑了现代 LLM 推理引擎的技术标准：</p>
+<h2 id="3-cs349d-miniengine-官方工程落地对照milestone-2-amp-3">3. CS349D-MiniEngine 官方工程落地对照（Milestone 2 &amp; 3）</h2>
+<p>在 Stanford CS349D 课程实战仓库（<a href="https://github.com/stanford-mast/CS349D-miniengine"><code>CS349D-miniengine</code></a>）中，PagedAttention 与 RadixAttention 并非纸上谈兵，而是被提炼为两份结构高度清晰的核心模块源码骨架。理解其中的工程不变量，是打通“学术论文 $\to$ 生产推理引擎”的关键一步。</p>
+<h3 id="31-milestone-2kvmemorypool-与页对齐-pagedattention-契约">3.1 Milestone 2：<code>KVMemoryPool</code> 与页对齐 PagedAttention 契约</h3>
+<p>在 <a href="../milestone1-batching/">Milestone 1</a> 的朴素批处理实现中，每个 Decode 步都通过 <code>torch.cat</code> 动态拼接增长每条请求的 KV 张量，既造成严重的 PyTorch 分配器碎片与指针漂移，又缺乏全局显存预算上限导致高并发下不可控 OOM。<strong>Milestone 2</strong>（<code>miniengine/kv_memory_pool.py</code>）要求将其全面替换为<strong>静态预分配分页 KV 显存池</strong>：</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">class</span> <span class="hljs-title class_">KVMemoryPool</span>:
+    SCRATCH_PAGE = <span class="hljs-number">0</span>  <span class="hljs-comment"># 永久保留页：永不分配给真实请求，专门吸收 CUDA Graph Padding 写入</span>
+
+    <span class="hljs-keyword">def</span> <span class="hljs-title function_">__init__</span>(<span class="hljs-params">self, num_pages, page_size, num_layers, num_kv_heads, head_dim, dtype, device</span>):
+        <span class="hljs-comment"># 页主序张量布局 (Page-Major Layout)，生命周期内指针地址恒定不变</span>
+        shape = (num_pages, page_size, num_kv_heads, head_dim)
+        <span class="hljs-variable language_">self</span>.k_caches = [torch.zeros(shape, dtype=dtype, device=device) <span class="hljs-keyword">for</span> _ <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers)]
+        <span class="hljs-variable language_">self</span>.v_caches = [torch.zeros(shape, dtype=dtype, device=device) <span class="hljs-keyword">for</span> _ <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(num_layers)]
+        <span class="hljs-comment"># 空闲页表跳过 0 号保留页，实际可用页数为 num_pages - 1</span>
+        <span class="hljs-variable language_">self</span>._free: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = <span class="hljs-built_in">list</span>(<span class="hljs-built_in">range</span>(<span class="hljs-number">1</span>, num_pages))
+</code></pre>
+<p>该实现精准体现了生产引擎的四项核心设计决策：</p>
+<ol>
+<li><strong>页主序张量布局与零转置内核对接</strong>：每层预分配形状为 <code>(num_pages, page_size, num_kv_heads, head_dim)</code> 的固定 <code>K/V</code> 张量池。该布局与 <code>flash-attn</code> 库的 <code>flash_attn_varlen_func</code>（用于无 Padding 打包变长 Prefill）和 <code>flash_attn_with_kvcache</code>（用于分页 Decode）所期望的 <code>block_table</code> 寻址布局 <strong>100% 匹配</strong>，在注意力内核边界实现零 <code>reshape</code>、零 <code>transpose</code> 开销。</li>
+<li><strong>扁平化全局槽位映射写入</strong>：将前两维展平为 <code>view(-1, num_kv_heads, head_dim)</code> 后，任意 Token 对应的全局槽位索引为 $\text{slot\_mapping} = \text{page\_idx} \times \text{page\_size} + \text{offset}$，单条 <code>index_copy_</code> 即可直接将新算出的 K/V 精准写入物理页槽位。</li>
+<li><strong>指针恒定性与 <code>SCRATCH_PAGE = 0</code> 保留页</strong>：预分配池在引擎启动后永不重分配，满足 <strong>CUDA Graph 捕获对张量设备指针地址恒定不变的刚性要求</strong>。更精妙的是，由于 CUDA Graph 仅针对离散捕获批大小（如 $B \in \{1, 2, 4, 8, 16, 32\}$）回放，当实际活跃请求数为 11 时必须回放 $B=16$ 的图，多出的 5 个 Padding 槽位仍会向 KV Pool 写入无效 K/V——专用保留页 <strong><code>SCRATCH_PAGE = 0</code></strong> 专门用作这些 Padding 写入的安全垃圾吸收槽，彻底杜绝垃圾数据静默覆写真实请求 KV 状态或引发非法访存。</li>
+<li><strong>确定性显存预算推导</strong>（<code>from_budget</code>）：给定静态显存预算 <code>bytes_budget</code>（由 <code>--mem-fraction-static</code> 推导）及 CLI 可调参数 <code>--page-size</code>（默认 32），按单页全层字节数计算总页数：</li>
+</ol>
+<p>\[\text{bytes\_per\_page} = 2 \cdot N_{\text{layers}} \cdot H_{\text{kv}} \cdot \text{page\_size} \cdot d_h \cdot b_{\text{kv}}, \qquad N_{\text{pages}} = \left\lfloor \frac{\text{bytes\_budget}}{\text{bytes\_per\_page}} \right\rfloor\]</p>
+<h3 id="32-milestone-3radixcache-不变量与-decode-oom-retraction">3.2 Milestone 3：<code>RadixCache</code> 不变量与 Decode OOM Retraction</h3>
+<p><strong>Milestone 3</strong>（<code>miniengine/radix_cache.py</code>）在 <code>KVMemoryPool</code> 之上叠加 <code>--prefill-chunk-size</code> 分块预填充与 SGLang 风格的 <code>RadixCache</code> 前缀树，明确规定了四项工业级工程不变量：</p>
+<pre><code class="hljs language-python"><span class="hljs-keyword">class</span> <span class="hljs-title class_">RadixNode</span>:
+    __slots__ = (<span class="hljs-string">&quot;parent&quot;</span>, <span class="hljs-string">&quot;children&quot;</span>, <span class="hljs-string">&quot;key&quot;</span>, <span class="hljs-string">&quot;pages&quot;</span>, <span class="hljs-string">&quot;ref_count&quot;</span>, <span class="hljs-string">&quot;last_access&quot;</span>)
+
+<span class="hljs-meta">@dataclass</span>
+<span class="hljs-keyword">class</span> <span class="hljs-title class_">MatchResult</span>:
+    matched_pages: <span class="hljs-built_in">list</span>[<span class="hljs-built_in">int</span>] = field(default_factory=<span class="hljs-built_in">list</span>)
+    matched_tokens: <span class="hljs-built_in">int</span> = <span class="hljs-number">0</span>
+    last_node: RadixNode | <span class="hljs-literal">None</span> = <span class="hljs-literal">None</span>
+</code></pre>
+<ol>
+<li><strong>严格页对齐匹配</strong>（Page-Aligned Matching）：强制任意 <code>RadixNode</code> 满足 <code>len(key) % page_size == 0</code> 且 <code>len(pages) == len(key) // page_size</code>，<code>match_prefix</code> 绝不返回半页命中。如果允许不同请求共享同一物理页的前半段，两条请求在向该页后半段写入各自不同的后缀 Token 时会立刻发生数据冲突，且破坏 FlashAttention 分页元数据假设。</li>
+<li><strong>Prompt + Generation 联合缓存</strong>：请求完成时不仅缓存输入 Prompt，还将模型生成的完整输出 Token 拼接一并调用 <code>insert_and_return(tokens, pages)</code> 插入基数树，确保多轮对话下一轮带着上轮回复回来时能够直接命中历史回复。若多个并发请求同时计算了相同前缀，后插入者会通过 <code>redundant_pages</code> 返回值识别出树中已存在的重复页，并立即归还给 <code>KVMemoryPool</code> 防止显存泄漏。</li>
+<li><strong>锁页保护与分配期按需驱逐</strong>（Eviction-on-Allocate）：缓存树持有的页<strong>不在</strong> <code>KVMemoryPool._free</code> 中。活跃请求通过与 SGLang 同名的 <code>inc_lock_ref</code> / <code>dec_lock_ref</code> 沿匹配路径维护 <code>ref_count</code>（记录子树中被锁定的叶节点数）。仅当 <code>pool.allocate(n)</code> 发现空闲页不足时，才自动回调 <code>cache.evict(n)</code> 按 <code>last_access</code> 淘汰未锁定 LRU 节点，释放对应物理页供本次分配使用。</li>
+<li><strong>Decode 期显存枯竭与 Retraction</strong>（进阶挑战）：即便启用了分块预填充与前缀缓存，当所有在飞请求均处于 Decode 阶段持续增长、且所有缓存页均被在飞请求锁死（<code>num_evictable_pages() == 0</code>）时，下一步页分配仍会触发 OOM。标准解法是实现 <strong>Retraction</strong>（与 vLLM Recomputation 异曲同工）：
+<ul>
+<li>依据启发式策略（如选择最年轻或剩余工作量最大的受害请求）从运行集合中选中 Victim；</li>
+<li>调用 <code>dec_lock_ref</code> 解除该请求对共享前缀节点的锁（<strong>绝不可释放</strong>仍被同批其他活跃请求锁定且 <code>ref_count &gt; 0</code> 的共享根页），仅回收该受害者独占的私有 KV 页归还空闲池；</li>
+<li>将其已生成 Token 拼接回原始 Prompt，重置预填充进度后放回等待队列头部；</li>
+<li>若受害者恰好处于 <strong>Chunked Prefill 执行中途</strong>，必须一并清理其已分配但尚未插入基数树的中间私有页并安全回滚 <code>prefill_offset = 0</code>，避免页泄漏或孤儿锁计数。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="4-双引擎技术范式对比与-cs349d-课程演进脉络">4. 双引擎技术范式对比与 CS349D 课程演进脉络</h2>
+<p>PagedAttention（vLLM）与 SGLang 分别从<strong>底层系统资源虚拟化</strong>与<strong>高层程序–运行时协同设计</strong>两条正交维度，奠定了现代 LLM 推理引擎的工业标准架构：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">对比维度</th>
-<th style="text-align:left">PagedAttention / vLLM (<code>arXiv:2309.06180</code>)</th>
-<th style="text-align:left">SGLang (<code>arXiv:2312.07104</code>)</th>
+<th style="text-align:left">PagedAttention / vLLM（<code>arXiv:2309.06180</code>）</th>
+<th style="text-align:left">SGLang（<code>arXiv:2312.07104</code>）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>核心隐喻与出发点</strong></td>
-<td style="text-align:left"><strong>操作系统虚拟内存与分页</strong>：把动态变长的 KV Cache 映射为固定尺寸非连续物理块</td>
-<td style="text-align:left"><strong>编译器/语言与运行时协同设计</strong>：把多步、有状态、受约束的 LMP 提升为一等执行对象</td>
+<td style="text-align:left"><strong>核心系统隐喻</strong></td>
+<td style="text-align:left"><strong>操作系统虚拟内存与分页</strong>：解耦逻辑序列连续视图与非连续物理显存块</td>
+<td style="text-align:left"><strong>语言–运行时协同设计</strong>：将多步、有状态、受约束的 LMP 提升为一等执行对象</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>解决的核心瓶颈</strong></td>
-<td style="text-align:left">连续预分配导致的内部碎片、保留浪费与外部碎片（浪费高达 60%–80%）</td>
-<td style="text-align:left">无状态请求边界导致的跨轮/跨分支前缀重算，以及受限解码的确定性 Token 空转</td>
+<td style="text-align:left"><strong>攻克的首要瓶颈</strong></td>
+<td style="text-align:left">静态连续预留造成的保留槽位、内部碎片与外部碎片（浪费 $61.8\%$–$79.6\%$）</td>
+<td style="text-align:left">无状态 HTTP 请求边界导致的跨轮/跨分支前缀重算，以及受限解码确定性 Token 空转</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>KV 共享与复用机制</strong></td>
-<td style="text-align:left">请求内/组内显式拓扑共享（Parallel Sampling / Beam Search）与块级 Copy-on-Write</td>
-<td style="text-align:left"><strong>RadixAttention</strong> 全局压缩基数树，统一跨请求与跨程序分支的隐式/显式复用，配合 LRU 驱逐</td>
+<td style="text-align:left">请求内 / 序列组内显式共享（Parallel Sampling / Beam Search）与块级 <strong>Copy-on-Write</strong></td>
+<td style="text-align:left"><strong>RadixAttention</strong> 全局压缩基数树，统一跨请求与跨分支隐式/显式复用，配合锁页与 LRU 驱逐</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>调度与解码加速</strong></td>
-<td style="text-align:left">FCFS + All-or-Nothing 序列组抢占（Swapping vs Recomputation）</td>
-<td style="text-align:left"><strong>Cache-Aware Scheduling</strong>（防抖动聚簇）+ <strong>Compressed FSM</strong>（Jump-Forward 跳步）+ 流式异步执行</td>
+<td style="text-align:left"><strong>核心调度与加速原语</strong></td>
+<td style="text-align:left">FCFS 正常调度 + LIFO <strong>All-or-Nothing</strong> 序列组抢占（Swapping vs. Recomputation）</td>
+<td style="text-align:left"><strong>Cache-Aware Scheduling</strong>（防抖动聚簇）+ <strong>Compressed FSM</strong>（Jump-Forward 跳步）+ 异步流式执行</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>代表性性能提升</strong></td>
-<td style="text-align:left">相比 FasterTransformer / Orca 取得 <strong>$2\times$–$4\times$ 吞吐提升</strong>，显存浪费 $< 4\%$</td>
-<td style="text-align:left">相比 vLLM / Guidance / Outlines 取得最高 <strong>$6.4\times$ 吞吐提升</strong>，JSON 解码提速 ~$2\times$</td>
+<td style="text-align:left"><strong>代表性实证增益</strong></td>
+<td style="text-align:left">相比 FasterTransformer / Orca 吞吐提升 <strong>$2\times$–$4\times$</strong>，显存浪费压低至 <strong>$< 4\%$</strong></td>
+<td style="text-align:left">相比 vLLM v0.2 / Guidance / Outlines 吞吐最高提升 <strong>$6.4\times$</strong>，JSON 解码提速约 <strong>$2\times$</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>MiniEngine 实战映射</strong></td>
+<td style="text-align:left"><a href="../milestone2-paged-kv/">Milestone 2</a>：<code>KVMemoryPool</code>、<code>SCRATCH_PAGE = 0</code>、打包 Prefill 与 CUDA Graph</td>
+<td style="text-align:left"><a href="../milestone3-chunked-radix/">Milestone 3</a>：页对齐 <code>RadixCache</code>、<code>inc_lock_ref</code>/<code>dec_lock_ref</code>、Chunked Prefill 与 Retraction</td>
 </tr>
 </tbody>
 </table></div>
-<h3 id="演进脉络从-lecture-3-通向后续全栈课程与-miniengine-实战">演进脉络：从 Lecture 3 通向后续全栈课程与 MiniEngine 实战</h3>
-<p>这两篇论文奠定的架构底座将在本课程后续模块中不断深化与扩展：</p>
+<h3 id="课程全景演进脉络">课程全景演进脉络</h3>
+<p>Lecture 03 构建的单机推理引擎底座，将沿着三条主线向后续 CS349D 核心专题不断延展：</p>
+<ol>
+<li><strong>批处理调度与 PD 分离演进</strong>：<a href="../lec05-batching/">Lecture 05：批处理演进</a> 回溯 Orca 迭代级调度与 Clipper 自适应批处理的理论渊源；<a href="../lec06-disaggregation/">Lecture 06：Prefill-Decode 分离</a>（DistServe / Sarathi-Serve / Dynamo）进一步剖析混合 Prefill 与 Decode 在同一引擎内互相干扰引发的“生成停顿”问题，通过 Chunked Prefill 或物理 PD 集群分离实现 TTFT 与 TPOT 双 SLA 解耦。</li>
+<li><strong>工业级调度重叠、分层上下文与高性能注意力内核</strong>：<a href="../lec08-sglang-guest/">Lecture 08：特邀报告（Ying Sheng / RadixArk）</a> 深度拆解生产级 SGLang 如何通过<strong>零开销 CPU 重叠调度器</strong>隐藏数毫秒级调度气泡，并面向 DeepSeek MoE 落地 <strong>DP Attention + EP</strong>；<a href="../lec09-context-management/">Lecture 09：长上下文缓存管理</a>（Mooncake / CacheGen / Strata）解决 RadixTree 溢出单卡 HBM 后的分级存储与离散页 I/O 碎片问题；<a href="../lec10-efficient-attention/">Lecture 10：高效注意力内核</a>（FlashAttention 1–4 / FlashInfer）彻底扫清 PagedAttention 原始内核的间接寻址开销。</li>
+<li><strong>多机前缀路由与多租户虚拟显存演进</strong>：<a href="../lec14-routing-balancing/">Lecture 14：前缀感知路由与负载均衡</a>（Preble）将单机 RadixTree 缓存感知调度推广至分布式多节点集群；<a href="../lec18-multitenancy/">Lecture 18：GPU 多租户与资源隔离</a>（Prism / <code>kvcached</code>）则重新审视硬件虚拟内存 API，在多模型共置场景下实现跨引擎弹性 KV 显存气球回收。</li>
+</ol>
+<hr>
+<h2 id="5-cs349d-研讨班定量分析与批判性思考">5. CS349D 研讨班定量分析与批判性思考</h2>
+<h3 id="思考题-1为什么-vllm-采用软件页表-自定义内核而非直接使用-gpu-硬件虚拟内存cumemmap">思考题 1：为什么 vLLM 采用“软件页表 + 自定义内核”而非直接使用 GPU 硬件虚拟内存（<code>cuMemMap</code>）？</h3>
 <ul>
-<li><strong>批处理与 PD 分离（L05–L06）</strong>：在 PagedAttention 实现高效混合批的基础上，Lecture 5 回溯 Orca 迭代级调度，Lecture 6（DistServe / SarathiServe / Dynamo）则进一步剖析混合 Prefill 与 Decode 在同一批中互相干扰时如何通过 Chunked Prefill 或 PD 分离实现 TTFT/TPOT 解耦；</li>
-<li><strong>工业级演进与上下文分层（L08–L10）</strong>：Lecture 8（Ying Sheng / RadixArk）揭示 SGLang 如何通过<strong>零开销异步重叠调度器</strong>与 <strong>DP Attention + EP</strong> 压榨 H100/B200 极限；Lecture 9（Mooncake / Strata）与 Lecture 10（FlashInfer）则专门攻克“RadixTree 超出单卡 HBM 容量向 DRAM/SSD 扩展时的分层 I/O 碎片”以及“Paged KV 分块访存时的模板化高性能内核”；</li>
-<li><strong>CS349D-MiniEngine 官方编程里程碑</strong>：在课程实战代码库中，<strong>Milestone 2</strong>（<code>miniengine/kv_memory_pool.py</code>）要求你亲手实现基于预分配固定页池与 <code>SCRATCH_PAGE = 0</code> 的 PagedAttention 与 CUDA Graph 捕获；<strong>Milestone 3</strong>（<code>miniengine/radix_cache.py</code>）则要求你在页池之上完整构建页对齐的 <code>RadixCache</code>（包含 <code>match_prefix</code>、<code>inc_lock_ref</code>/<code>dec_lock_ref</code>、分配期按需 LRU 驱逐及进阶 Decode OOM <strong>Retraction</strong> 抢占恢复）。</li>
+<li><strong>分析要点</strong>：CUDA 虚拟内存管理 API（<code>cuMemAddressReserve</code> / <code>cuMemMap</code>）受限于 GPU 硬件页表（MMU）粒度，最小物理分配粒度通常为 <strong>$2\text{ MB}$ 大页</strong>。以常见 GQA 模型（如 Qwen3-8B，$L=36, H_{\text{kv}}=8, d_h=128$, BF16）计算，单个 Token 全层 KV 仅为 $144\text{ KB}$，而在单层视角下更仅有 $4\text{ KB}$——硬件 $2\text{ MB}$ 映射粒度对单层逻辑块而言过于粗糙，会造成极其严重的跨层内部碎片与低效前缀共享粒度；此外，每次动态 <code>cuMemMap</code> 涉及驱动层页表修改与 TLB 刷新开销，无法满足 Decode 阶段毫秒级高频动态增删与块级 CoW 需求。</li>
+<li><strong>架构演进反转</strong>：但在<strong>跨多个独立推理引擎实例共享整卡 HBM</strong> 的多租户场景（<a href="../lec18-multitenancy/">Lecture 18：Prism / <code>kvcached</code></a>）中，实例级显存池扩容缩容的粒度天然在数十 MB 至 GB 级别且频次较低，此时启用底层 <code>cuMemMap</code> 硬件虚拟内存“气球机制”反而能实现跨进程透明弹性显存共享——这完美体现了系统设计中“粒度决定抽象层级”的第一性原理。</li>
 </ul>
+<h3 id="思考题-2cs349d-miniengine-中-pagesize-16-与-pagesize-64-的显存容量与并发对比">思考题 2：CS349D-MiniEngine 中 <code>page_size = 16</code> 与 <code>page_size = 64</code> 的显存容量与并发对比</h3>
+<p>考虑在单张 80 GB H100 上使用 <strong>CS349D-MiniEngine</strong> 部署 BF16 精度的 Qwen3-8B（权重约占 $16\text{ GB}$，设置 <code>--mem-fraction-static 0.85</code>，额外预留 $4\text{ GB}$ 给激活缓冲与 CUDA 上下文；模型结构 $N_{\text{layers}} = 36$，$H_{\text{kv}} = 8$，$d_h = 128$），线上平均请求总长度为 $\bar{L} = 384$ Token：</p>
+<ol>
+<li><strong>单 Token KV 体积与总可用页数</strong>：
+<ul>
+<li>单 Token 全层 KV 体积：$c_{\text{kv}} = 2 \times 36 \times 8 \times 128 \times 2\text{ B} = 147{,}456\text{ B} = 144\text{ KB}$；</li>
+<li>KV 静态池预算：$\text{Budget}_{\text{KV}} = 80 \times 0.85 - 16 - 4 = 48\text{ GB} \approx 5.033 \times 10^7\text{ KB}$；</li>
+<li>理论可存储总 Token 槽位数：$\lfloor 5.033 \times 10^7 / 144 \rfloor \approx 349{,}525\text{ tokens}$；</li>
+<li><strong><code>page_size = 16</code></strong>：总页数 $\lfloor 349{,}525 / 16 \rfloor = 21{,}845$ 页，扣除永久保留页 <code>SCRATCH_PAGE = 0</code> 后，<strong>可用页数为 $21{,}844$ 页</strong>；</li>
+<li><strong><code>page_size = 64</code></strong>：总页数 $\lfloor 349{,}525 / 64 \rfloor = 5{,}461$ 页，扣除 <code>SCRATCH_PAGE = 0</code> 后，<strong>可用页数为 $5{,}460$ 页</strong>。</li>
+</ul>
+</li>
+<li><strong>期望内部碎片率与最大并发请求数</strong>：
+<ul>
+<li><strong><code>page_size = 16</code></strong>：期望尾块浪费 $7.5$ Token，碎片率 $W_{16} = \frac{7.5}{384 + 7.5} = 1.92\%$，平均每请求占 $391.5$ 槽位，最大并发约 <strong>$892$ 请求</strong>；</li>
+<li><strong><code>page_size = 64</code></strong>：期望尾块浪费 $31.5$ Token，碎片率 $W_{64} = \frac{31.5}{384 + 31.5} = 7.58\%$，平均每请求占 $415.5$ 槽位，最大并发降至约 <strong>$841$ 请求</strong>（并发容量损失约 $5.7\%$，同时 Milestone 3 中 <code>RadixCache</code> 页对齐前缀匹配粒度变粗 $4\times$）。</li>
+</ul>
+</li>
+</ol>
+<h3 id="思考题-3radixattention-锁页引发-decode-oom-与-retraction-账本追踪">思考题 3：RadixAttention 锁页引发 Decode OOM 与 Retraction 账本追踪</h3>
+<p>设 <code>KVMemoryPool</code> 共有 $1000$ 个可用页。当前有 $20$ 个多轮对话请求同时在飞（均处于 Decode 阶段），全部共享占用 $200$ 页的系统提示词根节点 $R$，且每个请求各自额外持有 $40$ 页私有历史与生成 KV：</p>
+<ol>
+<li><strong>显存账本与死锁诱因</strong>：当前已分配物理页总计 $200 + 20 \times 40 = 1000$ 页，空闲页数为 $0$。由于 $20$ 个请求全部在飞，根节点 $R$ 的 <code>ref_count = 20 &gt; 0</code>，私有页尚未提交缓存树，故 <strong><code>num_evictable_pages() == 0</code></strong>。下一步只要任意请求的尾页写满并申请第 41 页，<code>pool.allocate(1)</code> 回调 <code>cache.evict(1)</code> 返回 0 页，立即触发 OOM。</li>
+<li><strong>Retraction 安全回收量</strong>：选中一条受害请求执行 Retraction 时，先调用 <code>dec_lock_ref</code> 将根节点 $R$ 的 <code>ref_count</code> 从 $20$ 递减为 $19$（仍 $> 0$，绝不可释放 $R$ 的 $200$ 页），安全回收该受害者独占的 <strong>$40$ 页私有页</strong>归还空闲池；同时将其已生成 Token 拼接回 <code>prompt_tokens</code> 重置进度放回等待队列。待显存充裕重新接纳该请求时，它仍可直接命中常驻的根节点 $R$，仅需重算这 $40$ 页私有上下文，将抢占恢复开销降至最低。</li>
+</ol>
 </article>
       
       <nav class="chapter-pager" aria-label="章节导航">
@@ -340,7 +644,7 @@
         <a class="pager-card next" href="../lec05-batching/"><span class="pager-dir">下一章 (Lec 05) →</span><span class="pager-title">L05 连续批处理：Orca/Clipper</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一pagedattention-与-vllm面向-llm-服务的高效显存管理">一、PagedAttention 与 vLLM：面向 LLM 服务的高效显存管理</a></li><li class="toc-h3"><a href="#11-研究动机自回归推理的显存墙与批处理瓶颈">1.1 研究动机：自回归推理的显存墙与批处理瓶颈</a></li><li class="toc-h3"><a href="#12-传统引擎显存浪费的三重根源定量诊断">1.2 传统引擎显存浪费的三重根源定量诊断</a></li><li class="toc-h3"><a href="#13-pagedattention-算法与显存虚拟化架构">1.3 PagedAttention 算法与显存虚拟化架构</a></li><li class="toc-h3"><a href="#14-内存共享与写时复制copy-on-write-cow">1.4 内存共享与写时复制（Copy-on-Write, CoW）</a></li><li class="toc-h3"><a href="#15-抢占调度与恢复swapping-vs-recomputation">1.5 抢占调度与恢复：Swapping vs. Recomputation</a></li><li class="toc-h3"><a href="#16-分布式架构与-gpu-内核优化">1.6 分布式架构与 GPU 内核优化</a></li><li class="toc-h3"><a href="#17-sosp-23-核心实证评估结果">1.7 SOSP '23 核心实证评估结果</a></li><li class="toc-h2"><a href="#二sglang结构化语言模型程序的前后端协同执行引擎">二、SGLang：结构化语言模型程序的前后端协同执行引擎</a></li><li class="toc-h3"><a href="#21-研究动机从孤立单轮请求到复合语言模型程序lmps">2.1 研究动机：从孤立单轮请求到复合语言模型程序（LMPs）</a></li><li class="toc-h3"><a href="#22-前端-dsl-与流式异步执行模型">2.2 前端 DSL 与流式异步执行模型</a></li><li class="toc-h3"><a href="#23-radixattention基于全局基数树的自动前缀缓存">2.3 RadixAttention：基于全局基数树的自动前缀缓存</a></li><li class="toc-h3"><a href="#24-压缩有限状态机compressed-fsm跳跃式受限结构化解码">2.4 压缩有限状态机（Compressed FSM）：跳跃式受限结构化解码</a></li><li class="toc-h3"><a href="#25-neurips-24-核心实证评估结果">2.5 NeurIPS '24 核心实证评估结果</a></li><li class="toc-h2"><a href="#三双引擎技术范式对比与课程体系演进桥梁">三、双引擎技术范式对比与课程体系演进桥梁</a></li><li class="toc-h3"><a href="#演进脉络从-lecture-3-通向后续全栈课程与-miniengine-实战">演进脉络：从 Lecture 3 通向后续全栈课程与 MiniEngine 实战</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-pagedattention-与-vllm面向-llm-服务的高效显存管理required-1">1. PagedAttention 与 vLLM：面向 LLM 服务的高效显存管理（Required 1）</a></li><li class="toc-h3"><a href="#11-研究动机自回归推理的显存墙与批处理吞吐瓶颈">1.1 研究动机：自回归推理的显存墙与批处理吞吐瓶颈</a></li><li class="toc-h3"><a href="#12-传统连续分配引擎的三重显存浪费定量诊断">1.2 传统连续分配引擎的三重显存浪费定量诊断</a></li><li class="toc-h3"><a href="#13-pagedattention-算法与虚拟内存分页架构">1.3 PagedAttention 算法与虚拟内存分页架构</a></li><li class="toc-h3"><a href="#14-内存共享与块级写时复制copy-on-write-cow">1.4 内存共享与块级写时复制（Copy-on-Write, CoW）</a></li><li class="toc-h3"><a href="#15-抢占调度与恢复机制swapping-vs-recomputation">1.5 抢占调度与恢复机制：Swapping vs. Recomputation</a></li><li class="toc-h3"><a href="#16-分布式张量并行架构与-gpu-融合内核优化">1.6 分布式张量并行架构与 GPU 融合内核优化</a></li><li class="toc-h3"><a href="#17-sosp-23-实证评估结果与架构局限性">1.7 SOSP '23 实证评估结果与架构局限性</a></li><li class="toc-h2"><a href="#2-sglang结构化语言模型程序的前后端协同执行引擎required-2">2. SGLang：结构化语言模型程序的前后端协同执行引擎（Required 2）</a></li><li class="toc-h3"><a href="#21-研究动机从孤立单轮请求到复合语言模型程序lmps">2.1 研究动机：从孤立单轮请求到复合语言模型程序（LMPs）</a></li><li class="toc-h3"><a href="#22-前端嵌入式-dsl流式异步执行与-api-投机执行">2.2 前端嵌入式 DSL、流式异步执行与 API 投机执行</a></li><li class="toc-h3"><a href="#23-radixattention基于全局基数树的自动前缀缓存">2.3 RadixAttention：基于全局基数树的自动前缀缓存</a></li><li class="toc-h3"><a href="#24-压缩有限状态机compressed-fsm与跳跃式受限解码">2.4 压缩有限状态机（Compressed FSM）与跳跃式受限解码</a></li><li class="toc-h3"><a href="#25-neurips-24-实证评估结果与系统权衡">2.5 NeurIPS '24 实证评估结果与系统权衡</a></li><li class="toc-h2"><a href="#3-cs349d-miniengine-官方工程落地对照milestone-2-amp-3">3. CS349D-MiniEngine 官方工程落地对照（Milestone 2 &amp;amp; 3）</a></li><li class="toc-h3"><a href="#31-milestone-2kvmemorypool-与页对齐-pagedattention-契约">3.1 Milestone 2：KVMemoryPool 与页对齐 PagedAttention 契约</a></li><li class="toc-h3"><a href="#32-milestone-3radixcache-不变量与-decode-oom-retraction">3.2 Milestone 3：RadixCache 不变量与 Decode OOM Retraction</a></li><li class="toc-h2"><a href="#4-双引擎技术范式对比与-cs349d-课程演进脉络">4. 双引擎技术范式对比与 CS349D 课程演进脉络</a></li><li class="toc-h3"><a href="#课程全景演进脉络">课程全景演进脉络</a></li><li class="toc-h2"><a href="#5-cs349d-研讨班定量分析与批判性思考">5. CS349D 研讨班定量分析与批判性思考</a></li><li class="toc-h3"><a href="#思考题-1为什么-vllm-采用软件页表-自定义内核而非直接使用-gpu-硬件虚拟内存cumemmap">思考题 1：为什么 vLLM 采用“软件页表 + 自定义内核”而非直接使用 GPU 硬件虚拟内存（cuMemMap）？</a></li><li class="toc-h3"><a href="#思考题-2cs349d-miniengine-中-pagesize-16-与-pagesize-64-的显存容量与并发对比">思考题 2：CS349D-MiniEngine 中 page_size = 16 与 page_size = 64 的显存容量与并发对比</a></li><li class="toc-h3"><a href="#思考题-3radixattention-锁页引发-decode-oom-与-retraction-账本追踪">思考题 3：RadixAttention 锁页引发 Decode OOM 与 Retraction 账本追踪</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../assets/app.js"></script>

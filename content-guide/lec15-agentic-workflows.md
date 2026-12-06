@@ -1,301 +1,568 @@
-当单节点引擎通过 PagedAttention、Continuous Batching 与 RadixAttention 将单次请求的显存与算力利用率推向硬件边界，集群路由器（L14）解决了多副本前缀局部性问题之后，Stanford CS349D **Lecture 15（Agentic Workflows）**将目光投向 AI 推理全栈中最上层的结构性瓶颈：**推理引擎与多步 Agentic 工作流之间的抽象错位**。现实生产中的 ReAct、SWE-Agent、Tree-of-Thoughts 与多代理协同系统并非彼此孤立的文本补全，而是包含条件循环、并发扇出（Fan-out）、同步汇聚（Join）与外部工具停顿（Tool Stalls）的通用程序图。本精学指南带你从排队论证明、关键路径图调度、HBM 访存带宽模型与 PCIe DMA 硬件视角，彻底掌握 **Autellix**、**Parrot**、**MetaGPT** 与 **DSPy** 的核心机制与设计权衡。
+在单节点引擎通过 PagedAttention（[Lecture 03](../lec03-serving-engines/)）、连续批处理（[Lecture 05](../lec05-batching/)）与分块预填充将单请求吞吐推近硬件边界，且集群前缀路由（[Lecture 14](../lec14-routing-balancing/)）解决多副本静态局部性之后，推理基础设施的上层结构性矛盾全面显现：**传统推理引擎以无状态单次请求作为调度与访存单元，而真实生产中的 Agent 应用是包含条件循环、并行扇出（Fan-out）、同步汇聚（Join）与外部工具停顿（Tool Stalls）的通用程序计算图**。
+
+本精学指南对应 Stanford CS349D Spring 2026 第 15 讲（Mon May 18: *Agentic Workflows*，同步交付 [Milestone 3](../milestone3-chunked-radix/)），从排队论非先知调度证明、DAG 关键路径建模、HBM 算术强度 Roofline 与 PCIe DMA 物理传输第一性原理出发，系统剖析两篇必读引擎论文 **[Autellix](https://arxiv.org/abs/2502.13965)**（UC Berkeley, 2025）与 **[Parrot](https://arxiv.org/abs/2405.19888)**（MSR & SJTU, OSDI 2024），以及塑造上层工作流特征的两篇选读范式论文 **[MetaGPT](https://arxiv.org/abs/2308.00352)** 与 **[DSPy](https://arxiv.org/abs/2310.03714)**，最终落脚到 `CS349D-MiniEngine` Milestone 3 的源码改造路径。
 
 <div class="guide-hero-grid">
   <div class="guide-card accent-blue">
-    <div class="guide-card-title">OS 调度视角 · Autellix</div>
-    <p>将 Agent Program 提升为一等公民：全局进程表 + PLAS/ATLAS 累计服务关键路径调度，消除双重队头阻塞。</p>
+    <div class="guide-card-title">1. OS 进程调度 · Autellix</div>
+    <p>将通用 Agent Program 提升为一等公民：全局进程表 <code>pt</code> + PLAS/ATLAS 关键路径调度 + 连续 KV 交换，在同延迟下提升吞吐 <strong>4×–15×</strong>。</p>
   </div>
   <div class="guide-card accent-green">
-    <div class="guide-card-title">编译器数据流视角 · Parrot</div>
-    <p>Semantic Variable 暴露应用依赖 DAG：Semantic Fork 去重、两阶段共享注意力压缩 HBM 流量与跨调用流水线。</p>
+    <div class="guide-card-title">2. 编译器数据流 · Parrot</div>
+    <p>以 <code>Semantic Variable</code> 穿透窄 API 墙：Semantic Fork 动态分叉、两阶段共享注意力消除 HBM 带宽冗余与跨调用流水线，提速可达 <strong>10×+</strong>。</p>
   </div>
   <div class="guide-card accent-amber">
-    <div class="guide-card-title">多代理负载源 · MetaGPT</div>
-    <p>SOP 角色装配线制造高并发共享前缀扇出风暴（Fan-out）与刚性 Fork-Join 同步屏障。</p>
+    <div class="guide-card-title">3. 多代理负载源 · MetaGPT</div>
+    <p>将软件工程 SOP 固化为结构化角色装配线，在底层制造高并发长前缀扇出风暴与刚性 Fork-Join 同步屏障。</p>
   </div>
   <div class="guide-card accent-red">
-    <div class="guide-card-title">声明式编译源 · DSPy</div>
-    <p>Signature 与优化编译器解耦程序图与模型/提示参数，驱动编译器感知服务与批量提示词评估。</p>
+    <div class="guide-card-title">4. 声明式编译源 · DSPy</div>
+    <p>用 <code>Signature</code>、参数化 <code>Module</code> 与优化编译器解耦计算图与提示/模型参数，驱动编译器感知服务与批量提示词评测。</p>
   </div>
 </div>
 
 ---
 
-## <span class="step-badge">Step 1</span>核心痛点透视：为什么请求级 FCFS 在 Agent 工作流上雪崩？
+## 一、抽象错位的数学根源：为什么请求级 FCFS 在 Agent 工作流上雪崩？
 
-在常规单轮对话中，每次请求到达即执行一次 Prefill + Decode，完成后会话结束，请求级先来先服务（FCFS）足以保持直观的公平性。但一旦负载切换为**多步顺序推理 + 并行分支 DAG + 工具调用**，请求级 FCFS 会瞬间触发两类灾难性退化：
+在单轮对话服务中，一次 HTTP 请求对应一次完整的 Prefill + Decode，核心 SLO 指标是单请求的 TTFT 与 TPOT。但在 SWE-Agent、ReAct、Tree-of-Thoughts 与多代理协作系统中，单个用户任务是一个动态展开的程序有向无环图 $G_i = (V_i, E_i)$：
+- 每个节点 $v \in V_i$ 是一次 LLM 推理调用，消耗 GPU 服务时间 $s(v)$；
+- 每条有向边 $(u, v) \in E_i$ 承载数据依赖与外部工具停顿 $d(u, v) \ge 0$（如代码沙箱测试、检索查询或数据库调用）；
+- 用户感知的真实延迟不再是孤立单次调用耗时，而是整张程序图的**端到端程序完成时间**（Program Completion Time, PCT）。
 
-1. **串行循环中的跨步反复队尾重排（Program-Level HoL Blocking）**：
-   假设 1 个只需 2 步即可完工的短 Agent $P_S$，与 $M=10$ 个各需 12 步的长 Agent $P_L$ 混跑。$P_S$ 完成第 1 步后进入 150 ms 的沙箱/检索工具等待，随后提交第 2 步。在请求级 FCFS 引擎看来，$P_S$ 的第 2 步是一个“毫无历史的全新请求”，直接被丢到队列最末端，被迫再次等待前方 10 个长 Agent 当前轮次的全部请求执行完毕。每经历一次工具停顿，短程序就被重新惩罚一轮！
-2. **并行扇出 DAG 中的 Join 同步放大效应（Straggler Amplification）**：
-   更致命的是并行分支型 Agent（如代码多方案采样、树搜索或 MetaGPT 并行模块开发）。假设某程序在根节点 `plan` 后并发扇出 $k$ 个独立子调用 $b_1, b_2, \dots, b_k$，下游汇总节点 `merge` 必须等待**全部 $k$ 个分支**完成后才能启动：
+当此类工作流落入默认采用请求级先来先服务（FCFS）与无状态 HTTP API 的推理引擎时，抽象错位会同时摧毁**时间维度的排队延迟**与**空间维度的 HBM 访存效率**。
 
-$$
-T_{\text{join}} = \max_{j \in \{1,\dots,k\}} T(b_j)
-$$
+### 1.1 双重队头阻塞与 Join 长尾放大的定量推导
 
-在请求级 FCFS 或不区分分支归属的随机调度下，只要这 $k$ 个兄弟请求中**哪怕只有 1 个分支**排在若干超长请求后面（或被发往高负载副本/丢失 KV 缓存），就会成为整个 DAG 的木桶短板：其余 $k-1$ 个已经算完的分支结果只能干等，直接把单次调用的局部尾延迟（P99）等比例放大为整个 Agent 程序的端到端 P99 延迟。
+<div class="formula-card">
 
-<div class="callout" markdown="1">
-**工程核心洞察 1 · 抽象墙的双重代价**：
-请求级无状态 API（"text in, text out"）同时毁掉了**时间调度**与**空间访存**两件事：在调度器眼里，程序变成了互相割裂的碎片（引发调用级 + 程序级双重 HoL 阻塞与 Join 长尾放大）；在执行引擎眼里，同一工作流的共享前缀与前后继依赖变得不可见（引发客户端往返 RTT 气泡与 Decode 阶段 HBM 带宽的 $B$ 倍重复读取）。**Autellix** 与 **Parrot** 分别从“操作系统进程表”与“编译器数据流图”两条技术路线击穿这堵抽象墙。
+<div class="box-label">公式推导 · 串行跨步重排税（Program-Level HoL）与并行 Join 阶统计量长尾放大</div>
+
+**1. 串行循环中的跨步反复重排（Program-Level HoL Blocking）**
+
+设系统内有 $M$ 个长程 Agent 程序 $P_{L,1}, \dots, P_{L,M}$（每个需 $K_L$ 步，单步等效 GPU 耗时 $s_L$）与 $1$ 个短 Agent 程序 $P_S$（仅需 $K_S \ll K_L$ 步，单步耗时 $s_S$，相邻两步间存在外部工具停顿 $d_{\text{tool}} > 0$）。在稳态拥塞的请求级 FCFS 队列中：
+- **调用级队头阻塞**（Call-Level HoL）：$P_S$ 的单步短调用排在前方超长 Prefill 或长输出请求之后；
+- **程序级队头阻塞**（Program-Level HoL）：$P_S$ 完成第 $j$ 步后离开引擎执行工具调用，经过 $d_{\text{tool}}$ 返回提交第 $j+1$ 步时，无状态引擎无法识别其归属，只能将其追加到队列末尾——被迫再次等待全部 $M$ 个长程序当前轮次的请求执行完毕。
+
+在单步串行化下界模型中，$P_S$ 每一步均承受约 $M \cdot s_L$ 的额外排队等待，其端到端程序完成时间膨胀为：
+
+$$\text{PCT}_{\text{FCFS}}(P_S) \approx K_S \cdot \left(M \cdot s_L + s_S\right) + (K_S - 1) d_{\text{tool}}$$
+
+而在能够识别程序累计服务并给予短程序高优先级的调度器下，$P_S$ 仅在首步（或当前步边界）承受至多 $O(s_L)$ 的非抢占残余等待，后续 $K_S - 1$ 步工具返回后直接插队执行：
+
+$$\text{PCT}_{\text{prog}}(P_S) \approx s_{\text{rem}} + K_S \cdot s_S + (K_S - 1) d_{\text{tool}}, \qquad s_{\text{rem}} \in [0, s_L]$$
+
+当 $M = 10, K_S = 2, s_L = 2\text{ s}, s_S = 1\text{ s}$ 时，请求级 FCFS 令 $P_S$ 的纯粹等待税高达 $2 \times 20 = 40\text{ s}$，而程序级调度将其压缩至 $1\text{–}2\text{ s}$，跨步拖尾直接相差一个数量级。
+
+**2. 并行扇出 DAG 中的 Join 长尾放大（Straggler Amplification）**
+
+假设某并行分支型 Agent 在根节点 `plan` 后并发扇出 $k$ 个独立兄弟分支 $b_1, b_2, \dots, b_k$，下游汇总节点 `merge` 必须等待全部 $k$ 个分支完工才能启动：
+
+$$T_{\text{join}} = \max_{j \in \{1, \dots, k\}} T(b_j)$$
+
+若在请求级无感知调度下，各分支完成时间 $T(b_j)$ 近似独立同分布且具有累积分布函数 $F_T(t) = \mathbb{P}(T \le t)$，则最大阶统计量 $T_{\text{join}}$ 的分布函数为：
+
+$$F_{\text{join}}(t) = \mathbb{P}\!\left(\max_{1 \le j \le k} T(b_j) \le t\right) = \prod_{j=1}^{k} \mathbb{P}\!\left(T(b_j) \le t\right) = \big[F_T(t)\big]^k$$
+
+设单次调用的 P99 延迟阈值为 $t_{99}$（即 $F_T(t_{99}) = 0.99$）。那么整组并行扇出在 Join 处超过 $t_{99}$ 的违约概率急剧放大为：
+
+$$\mathbb{P}(T_{\text{join}} > t_{99}) = 1 - (0.99)^k \approx k \cdot 0.01$$
+
+当 $k = 8$ 时违约概率升至 $7.7\%$；当 $k = 16$ 时高达 $14.9\%$。反过来，若要求端到端 Join 延迟维持 P99 达标（$F_{\text{join}}(t^*) = 0.99$），则每个独立分支必须达到的尾部标准被强行收紧为：
+
+$$F_T(t^*) = (0.99)^{1/k} \approx 1 - \frac{0.01}{k}$$
+
+对于 $k = 16$ 的并行代码采样或树搜索，单次调用必须死守 **P99.94** 延迟线——只要 $k$ 个兄弟请求中任意 $1$ 个被误排至长任务队尾或遭遇缓存失配，其余 $k-1$ 个已完成分支全部白白空等。
+
 </div>
 
-### 交互直观对比：FCFS vs. Autellix 程序级调度
+### 1.2 交互模拟：请求级 FCFS vs. Autellix 程序级调度
 
-通过下方交互模拟器切换调度模式，观察短 Agent（2 步）与长 Agent（12 步）混合负载下，端到端程序完成时间（PCT）的剧烈分化：
+在下方交互面板中切换 **传统 FCFS (vLLM)** 与 **Autellix 程序级调度** 两种模式，重点观察三个指标的变化规律：
+1. 短 Agent（2 步）端到端完成时间从 `26.0 s` 骤降至 `4.2 s`（缩短 **6.2×**），说明跨步重排税被彻底消除；
+2. 长 Agent（12 步）端到端完成时间仅从 `28.0 s` 微增至 `28.5 s`（代价不足 `2%`），因为短程序消耗的总 GPU 算力微乎其微；
+3. 混合负载的平均程序完成时间（Avg PCT）从 `27.0 s` 降至 `16.3 s`（下降 **40%**），呈现出近乎帕累托占优的系统收益。
 
 <div data-widget="cs349d-agent-sched"></div>
 
+### 1.3 击穿抽象墙的两条正交技术路线
+
+请求级无状态接口（`"text in, text out"`）同时割裂了**控制面的程序进度感知**与**数据面的跨调用张量依赖**。本讲两篇必读论文分别从操作系统与编译器两个维度正面破解这堵墙：
+
+| 对比维度 | 传统单请求引擎（vLLM / SGLang 默认） | Autellix（OS 进程抽象） | Parrot（编译器数据流抽象） |
+| :--- | :--- | :--- | :--- |
+| **一等调度对象** | 孤立单次 HTTP 请求 | 整个 **Agent Program**（会话级进程） | 应用级 **Semantic Variable DAG** |
+| **拓扑可见性** | 无（Black-box） | **非先知**（Non-Clairvoyant），运行时通过 `pt` 动态观测 | **显式暴露**输入/输出变量依赖图 |
+| **应用代码改造成本** | 零改造，标准 Chat API | 极轻量拦截（传递 `program_id` / `parent_call_id`），兼容任意 Python 控制流 | 需在 Prompt 模板中标注 `Semantic Variable` |
+| **时间调度机制** | 请求级 FCFS | PLAS（单线程 MLFQ）与 ATLAS（DAG 关键路径对齐） | 性能目标导向调度（SLO 传播与分支对齐） |
+| **空间访存与传输** | 单请求 PagedAttention（仅显存容量去重） | 有状态亲和路由 + 批量连续 KV Swap（降 PCIe 延迟 3×–7×） | Semantic Fork 零拷贝 + 两阶段共享注意力（HBM 带宽去重）+ 服务端流水线 |
+
 ---
 
-## <span class="step-badge">Step 2</span>Autellix 深度解析：队列数学推导、关键路径调度与硬件级优化
+## 二、Autellix 深度解析：OS 进程表、重尾排队最优性与硬件级优化（必读 1）
 
-> **核心论文**：Michael Luo 等（UC Berkeley），*Autellix: An Efficient Serving Engine for LLM Agents as General Programs*（`arXiv:2502.13965`）。
+**文献出处**：Michael Luo, Xiaoxiang Shi, Colin Cai, Tianjun Zhang, Justin Wong 等（UC Berkeley），*Autellix: An Efficient Serving Engine for LLM Agents as General Programs*，[`arXiv:2502.13965`](https://arxiv.org/abs/2502.13965)（2025）。
 
-### 2.1 架构核心：全局进程表（Global Process Table, `pt`）
+### 2.1 系统架构：轻量有状态拦截与全局进程表（`pt`）
 
-Autellix 不要求开发者用特定 DSL 重写 Agent 代码，而是通过极轻量的会话拦截层（传递 `program_id` 与父子调用边 `parent_call_id`），在控制面维护一张类似 OS 内核 PCB 表的**全局进程表（`pt`）**。每条表项实时记录：
-- 程序的累计已获 GPU 服务时间 $a_i$（用于单线程 PLAS）；
-- 各活跃线程的前驱关键路径进度 $A_{\text{crit}}$（用于多线程 ATLAS）；
-- 排队等待时长 $w_i$（用于反饥饿老化）；
-- 历史前缀 KV Cache 所在的推理副本 ID（用于有状态局部性路由与置换）。
+真实生产中的 Agent（如 SWE-Agent 根据单元测试报错决定继续修补还是回滚）包含高度动态的 Python 控制流、第三方工具调用与不可预知的循环终止条件，强迫开发者用静态图 DSL 重写应用极不现实。Autellix 采用操作系统内核管理进程的经典思路：
 
-### 2.2 数学推导：为什么非先知的 PLAS（LAS）能逼近理论最优 SRPT？
+1. **轻量级有状态拦截层**（Stateful Interception）：开发者沿用标准异步客户端，仅在会话初始化时携带程序标识 `program_id` 及父子因果边标识 `parent_call_id`。拦截层自动捕获每次 LLM 调用的提交、执行与返回事件，无需修改应用逻辑。
+2. **全局进程表**（Global Process Table, `pt`）：类似于 OS 内核的进程控制块（PCB）数组，`pt` 在控制面为每个活跃程序维护四类实时元数据：
+   - **累计已获服务时间** $a_i$：该程序历史已完成及在途 LLM 调用累计消耗的 GPU 计算时间（驱动单线程 PLAS）；
+   - **调用依赖图与关键路径进度** $A_{\text{crit}}$：记录并行调用的父子边关系，实时计算关键路径累计服务（驱动多线程 ATLAS）；
+   - **累计排队等待时长** $w_i$：用于触发反饥饿老化提升（Anti-Starvation Aging）；
+   - **KV 缓存副本亲和映射**：记录该程序历史多轮前缀 KV Cache 驻留的推理副本 ID，驱动有状态局部性路由。
 
-在排队论中，如果预知每个程序的总 GPU 服务时间 $S_i$，最小化平均程序完成时间（$\text{Avg PCT}$）的最优策略是 **SRPT（Shortest Remaining Processing Time）**。但 Agent 程序下一步会生成多少 Token、是否触发重试循环完全取决于外部工具返回值，系统必然是**非先知的（Non-Clairvoyant）**。
+### 2.2 完整数学证明：为什么非先知 PLAS（LAS）在重尾负载下逼近理论最优 SRPT？
 
-Autellix 能够绕开先知假设的关键在于真实 Agent 工作负载的服务时间分布特性：设单程序总服务时间 $S$ 服从概率分布函数 $F(x)$ 与密度函数 $f(x)$，定义其在时刻 $x$ 的**失效率（Hazard Rate / Completion Rate）**为：
+在排队论中，如果预知每个作业的总 GPU 服务时间 $S_i$，最小化平均完成时间的理论最优策略是 **SRPT**（Shortest Remaining Processing Time）。然而 Agent 程序下一步是否触发重试、将生成多少 Token 取决于运行时外部工具反馈，引擎必然是**非先知的**（Non-Clairvoyant）——调度器只能观测到程序 $i$ 截至目前已经消耗的累计服务时间 $a_i$。
 
-$$
-h(x) = \frac{f(x)}{1 - F(x)}
-$$
+Autellix 的 **PLAS**（Program-Level Attained Service）将单线程程序按累计服务时间 $a_i$ 映射进**多级反馈队列**（MLFQ），始终优先调度 $a_i$ 最小的程序。这一策略看似简单，其背后有严格的排队论定理支撑。
 
-在单轮简单工具与长程多步规划混合的 Agent 流量中，程序总服务时间呈典型的**重尾分布（Heavy-Tailed Distribution，如 Pareto 或 $k<1$ 的 Weibull 分布）**。这类分布满足 **DFR（Decreasing Failure Rate，递减失效率）** 性质——即程序已经运行得越久，下一瞬间立刻结束的概率反而越低（$h(x)$ 单调递减）。由此写出条件期望剩余服务时间的积分表达式：
+<div class="formula-card">
 
-$$
-\mathbb{E}[S - a \mid S > a] = \int_{0}^{\infty} \frac{1 - F(a + t)}{1 - F(a)}\,dt = \int_{0}^{\infty} \exp\!\left(-\int_{a}^{a+t} h(u)\,du\right) dt
-$$
+<div class="box-label">公式推导 · 递减失效率（DFR）下条件期望剩余服务时间的单调性证明</div>
 
-当 $h(u)$ 单调递减时，对任意两个已获服务时间 $a_1 < a_2$ 与任意增量 $t > 0$，区间 $[a_1, a_1 + t]$ 上的平均失效率严格大于 $[a_2, a_2 + t]$：
+设单程序总 GPU 服务时间 $S > 0$ 为连续随机变量，累积分布函数为 $F(x) = \mathbb{P}(S \le x)$，概率密度函数为 $f(x) = F'(x)$，定义**生存函数**（Survival Function）与**失效率**（Hazard Rate / Completion Rate）分别为：
 
-$$
-\int_{a_1}^{a_1 + t} h(u)\,du > \int_{a_2}^{a_2 + t} h(u)\,du \implies \mathbb{E}[S - a_1 \mid S > a_1] < \mathbb{E}[S - a_2 \mid S > a_2]
-$$
+$$R(x) = 1 - F(x) = \mathbb{P}(S > x), \qquad h(x) = \frac{f(x)}{1 - F(x)} = -\frac{R'(x)}{R(x)} = -\frac{d}{dx}\ln R(x)$$
 
-<div markdown="1" class="formula-card">
-<div class="box-label">核心定理：DFR 负载下的 PLAS 最优性与反饥饿保护</div>
-在满足 DFR 性质的重尾 Agent 负载下，**程序历史累计已获服务时间 $a$ 越小，其期望剩余服务时间 $\mathbb{E}[S - a \mid S > a]$ 就越短**。因此，Autellix 的 **PLAS（Program-Level Attained Service）** 将所有待执行调用按其所属程序的累计服务时间 $a_i$ 投入多级反馈队列（MLFQ）优先调度最小 $a_i$，在统计意义上等价于 SRPT，从而在所有非先知调度器中最小化 $\text{Avg PCT}$。同时，`pt` 通过监控累计等待时间触发老化提升（Anti-Starvation），防止超长程 Agent 在持续短请求洪峰下饿死。
+**Step 1：由失效率积分恢复条件生存概率**
+
+对 $-\frac{d}{du}\ln R(u) = h(u)$ 在区间 $[a, a+t]$（其中 $a \ge 0,\; t \ge 0$）上定积分：
+
+$$-\big(\ln R(a+t) - \ln R(a)\big) = \int_{a}^{a+t} h(u)\,du \implies \frac{R(a+t)}{R(a)} = \exp\!\left(-\int_{a}^{a+t} h(u)\,du\right)$$
+
+由条件概率定义，在程序已消耗服务 $a$ 且尚未结束（$S > a$）的条件下，其剩余服务时间超过 $t$ 的概率恰好等于上式：
+
+$$\mathbb{P}(S - a > t \mid S > a) = \frac{\mathbb{P}(S > a + t)}{\mathbb{P}(S > a)} = \frac{R(a+t)}{R(a)} = \exp\!\left(-\int_{a}^{a+t} h(u)\,du\right)$$
+
+**Step 2：非负随机变量的尾部积分恒等式**
+
+对任意非负随机变量 $Y \ge 0$，利用指示函数与 Fubini 积分交换次序，有 $\mathbb{E}[Y] = \mathbb{E}\!\left[\int_0^{\infty} \mathbb{I}(Y > t)\,dt\right] = \int_0^{\infty} \mathbb{P}(Y > t)\,dt$。代入条件剩余服务时间 $Y = (S - a) \mid (S > a)$，得到精确闭式表达式：
+
+$$\mathbb{E}[S - a \mid S > a] = \int_{0}^{\infty} \frac{R(a+t)}{R(a)}\,dt = \int_{0}^{\infty} \exp\!\left(-\int_{a}^{a+t} h(u)\,du\right) dt$$
+
+**Step 3：代入重尾分布的 DFR 性质**
+
+生产级 Agent 工作负载（混合了 1–2 步简单检索/工具查询与数十步复杂代码修复/树搜索规划）的服务时间服从典型的**重尾分布**（如 Pareto、超指数或形状参数 $k < 1$ 的 Weibull 分布），满足 **DFR**（Decreasing Failure Rate，递减失效率）性质：即 $h(u)$ 随 $u$ 严格单调递减——程序运行得越久，下一瞬结束的概率反而越低。
+
+取任意两个已获服务时间 $0 \le a_1 < a_2$。对任意 $t > 0$ 与 $v \in [0, t]$，因 $a_1 + v < a_2 + v$ 且 $h$ 严格递减，有 $h(a_1 + v) > h(a_2 + v)$。两边对 $v$ 从 $0$ 到 $t$ 积分：
+
+$$\int_{a_1}^{a_1 + t} h(u)\,du > \int_{a_2}^{a_2 + t} h(u)\,du \implies \exp\!\left(-\int_{a_1}^{a_1 + t} h(u)\,du\right) < \exp\!\left(-\int_{a_2}^{a_2 + t} h(u)\,du\right)$$
+
+对 $t \in (0, \infty)$ 积分保持严格不等号，证毕：
+
+$$a_1 < a_2 \implies \mathbb{E}[S - a_1 \mid S > a_1] < \mathbb{E}[S - a_2 \mid S > a_2]$$
+
+**Step 4：典型分布显式校验（为什么 DFR 是必要前提？）**
+
+- **重尾 Pareto 分布（DFR）**：设 $R(x) = (x_m / x)^{\alpha}$（$x \ge x_m > 0,\; \alpha > 1$），则 $h(x) = \frac{\alpha}{x}$ 严格递减。代入尾部积分得：
+
+$$\mathbb{E}[S - a \mid S > a] = \int_{0}^{\infty} \left(\frac{a}{a + t}\right)^{\alpha} dt = \frac{a}{\alpha - 1}$$
+
+  期望剩余时间严格正比于已获服务 $a$！因此按最小 $a_i$ 排序的 **PLAS（即程序级 LAS）在期望意义下严格等价于 SRPT**，在所有非先知策略中最小化 $\text{Avg PCT}$。
+- **指数分布（无记忆边界）**：$h(x) \equiv \lambda$ 为常数，$\mathbb{E}[S - a \mid S > a] = 1/\lambda$ 与 $a$ 无关，LAS 不优于 FCFS。
+- **均匀/轻尾分布（IFR，递增失效率）**：例如固定步数与固定长度的离线批处理任务，$h(x)$ 单调递增，反而是已执行最久的程序最接近完工；此时 LAS 退化为处理器共享（Processor Sharing），平均完成时间劣于 FCFS。
+
 </div>
+
+**反饥饿老化保护**（Anti-Starvation）：在持续涌入的新短程序洪峰下，纯 LAS 会令累计服务 $a_i$ 较大的超长程 Agent 长期得不到调度。Autellix 在 `pt` 中持续追踪每个程序的排队等待时长 $w_i$，当等待-服务比 $w_i / \max(a_i, \epsilon)$（或等待时长）越过预设阈值时自动将其提升至高优先级队列，为长程序提供确定性进度下界。
 
 ### 2.3 从单线程到并行 DAG：ATLAS 关键路径调度
 
-面对多线程并行展开的 Agent DAG $G=(V, E)$，直接把整张图的所有节点 GPU 耗时求和作为优先级键值会引发严重偏差——一条并行展开 8 个分支的 2 步宽 DAG 会被误算成 16 步长程序而惨遭降级。反之，如果所有线程各自独立按 $0$ 起步计费，又会放任非关键枝叶线程抢跑而延迟真正的 Join 关键节点。
+面对并行展开多条推理路径或并发工具调用的分布式/多线程 Agent DAG $G = (V, E)$，直接套用单线程 PLAS 会陷入两难病态：
+- **病态 1（总服务求和过度惩罚并行度）**：把整张 DAG 所有节点的 GPU 耗时直接求和 $\sum_{v \in V} s(v)$ 作为优先级键值，会使一个 2 步深、8 路并发的宽 DAG 计费膨胀为单线程程序的 8 倍，惨遭 MLFQ 降级；
+- **病态 2（各线程独立按 $a=0$ 计费引发 Join 失步）**：若每个子线程独立计费，非关键短分支可能抢跑并挤占算力，而决定 `merge` 汇聚时刻的最长瓶颈分支却被遗留在队尾，放大 $T_{\text{join}}$ 尾延迟。
 
-Autellix 的 **ATLAS（Adaptive Thread-Level Attained Service）** 为 DAG 中每个节点 $v \in V$ 递归计算**关键路径累计服务时间**：
+Autellix 的 **ATLAS**（Adaptive Thread-Level Attained Service）利用 `pt` 记录的父子调用边，为 DAG 中每个节点 $v \in V$ 递归维护**关键路径累计服务时间**：
 
-$$
-A_{\text{crit}}(v) = s(v) + \max_{u \in \text{pred}(v)} A_{\text{crit}}(u)
-$$
+$$A_{\text{crit}}(v) = s(v) + \max_{u \in \text{pred}(v)} A_{\text{crit}}(u)$$
 
-其中 $s(v)$ 是调用 $v$ 的 GPU 执行时间，$\text{pred}(v)$ 是其已完成的前驱父调用集合。在运行时，ATLAS 以程序的当前最大关键路径服务进度作为同程序活跃分支的基准优先级键值（并根据集群负载动态调整），带来两大决定性收益：
-1. **并行不加罚**：$k$ 个并行分支从同一父节点分叉时共享相同的 $\max_{u} A_{\text{crit}}(u)$，合法并发度不受惩罚；
-2. **消除 Join 长尾空等**：关键路径链上的慢分支与兄弟分支保持对齐的高优先级，确保决定下游聚合时刻的最长依赖链率先推进，从而大幅压低多线程 DAG 的端到端 P99 完工延迟。
+其中 $s(v)$ 为调用 $v$ 的 GPU 执行时间，$\text{pred}(v)$ 为其已完成的前驱父调用集合（入口节点的前驱最大值为 $0$）。在调度决策时刻，ATLAS 以程序当前观测到的关键路径进度作为同一 DAG 活跃分支的对齐优先级键值（并结合集群实时负载动态调节），同时兑现两项核心收益：
+1. **并行不加罚**：从同一父节点并发扇出的 $k$ 个兄弟分支共享相同的 $\max_{u} A_{\text{crit}}(u)$，合法并发度不再招致优先级惩罚；
+2. **压缩 Join 关键链尾延迟**：同一 DAG 的活跃线程沿关键路径保持对齐推进，避免部分枝叶分支无意义抢跑而把瓶颈分支拖入队列深处。
 
-### 2.4 架构对比图：请求级 FCFS vs. Autellix 关键路径调度 vs. Parrot 数据流图
+### 2.4 硬件级系统协同：状态亲和路由、连续 KV 交换内核与多步调度
 
-```text
-[1] 传统请求级 FCFS (vLLM 默认) —— 程序归属与拓扑完全丢失:
-  Waiting Queue: [Long_A_s1] -> [Long_B_s1] -> [Short_S_s1] -> [Long_A_s2] -> [Short_S_s2 (重排至队尾!)]
-  并行 DAG:      branch_1 ──(早完成, 空等)──────────────────────────┐
-                 branch_2 ──(排在 Long 后被阻塞)──> [延迟拖垮整个 Join!] ──> merge
+如果程序级抢占脱离了显存层次结构与 PCIe 总线的物理现实，频繁驱逐或跨副本迁移带来的 Prefill 重算与换页开销将反噬调度收益。Autellix 为此构建了三项硬核底层机制：
 
-[2] Autellix 程序级调度 (OS 视角: Global Process Table + PLAS / ATLAS):
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ Global Process Table (pt): {prog_id, attained_svc a_i, pred_edges}  │
-  └──────────┬───────────────────────────────────┬──────────────────────┘
-             ▼ (PLAS: 单线程 MLFQ, 最小 a_i 优先)   ▼ (ATLAS: DAG 关键路径对齐)
-  Q0 (a=0..2s):  [Short_S_s1] ─(工具返回)─> [Short_S_s2] ──> 极速完工!
-  Q1 (a=2..8s):  [DAG critical branches: A_crit 同步对齐推进] ──> 无 Join 长尾
-  Q2 (a>8s):     [Long_A / Long_B 后台填满剩余批容量]
-  ──► 路由与显存: 有状态调用 Pin 回驻留 KV 的副本; 抢占时批量 Contiguous Swap 降 PCIe 碎片 3–7×
+#### （1）数据局部性感知的负载均衡（Stateful Affinity vs. Load Balancing）
 
-[3] Parrot 语义变量引擎 (编译器视角: Semantic Variable + Two-Phase Attention):
-  Prompt 标注: prefix_doc = SemanticVar(read_only), mid = SemanticVar(output)
-       │ (异步一次性提交变量依赖图，无需等待 Client RTT)
-       ▼
-  Server DAG ──► Semantic Fork (Copy-on-Write 共享 prefix_doc 与 mid KV)
-             ──► Two-Phase Attention: [Q_1..Q_B] 合并乘一次 HBM 读 L_p + 各自私有 L_s
-             ──► DAG Fusion & Cross-Call Pipelining (服务端原地注入输出并流式触发下游)
-```
+多轮 Agent 调用往往携带数千至上万 Token 的历史对话与工具返回前缀。Autellix 路由器查询 `pt` 中记录的 KV 驻留副本表：
+- 对**长前缀、有状态**（Stateful）的后续调用，优先通过亲和规则固定路由（Pin）回原副本以复用历史 KV Cache（前提是该副本排队延迟未突破过载阈值）；
+- 对**无状态或短前缀**的新程序入口调用，自由分散至当前最空闲的副本执行算力均衡。
+这一机制与 [Lecture 14](../lec14-routing-balancing/) 的 Preble 形成直接呼应：前者围绕“程序会话状态表 `pt`”做动态亲和绑定，后者围绕“全局前缀树 E2 代价函数”做热点前缀复制与分流。
 
-### 2.5 硬件级系统细节：有状态 KV 局部性路由、Contiguous Swap 与多步调度
+#### （2）批量连续 KV 交换内核（Contiguous Batch-Gathered Swap Kernel）
 
-在多副本与高抢占负载下，调度优先级如果脱离显存与 PCIe 物理现实，反而可能引发严重的换页抖动与重算开销。Autellix 为此配套了三项硬核系统优化：
+当高优先级短程序抢占显存、迫使低优先级长程序将 KV Cache 从 GPU HBM 换出（Swap Out）至主机 CPU DRAM 时，PagedAttention 的离散物理块（如每块 16 Token，体积仅数百 KB）暴露出严重的 PCIe 碎片化税。逐块调用 `cudaMemcpyAsync` 时，每块都要承担主机端 CUDA 驱动发射/描述符同步延迟 $t_{\text{launch}}$，且小粒度传输无法打满 PCIe 事务层包（TLP）有效载荷，实测带宽常跌至物理峰值的 $20\%$ 以下。
 
-1. **有状态局部性路由（Stateful Affinity / Pinning vs. Load Balancing）**：
-   多轮 Agent 对话往往累计携带上万 Token 历史上下文。Autellix 的分布式路由器通过 `pt` 感知各程序历史 KV Cache 驻留的 GPU 副本：对**长前缀、有状态（Stateful）**的后续调用优先固定路由（Pin）回原副本以复用 Radix/Paged KV（在排队延迟不越过过载阈值的前提下）；对**短前缀或无状态（Stateless）**的新入口调用则分散至最空闲副本，实现“缓存复用”与“算力均衡”的精准解耦。
-2. **批量连续 KV 交换内核（Contiguous Swap Kernel）**：
-   当高优先级短程序抢占显存而迫使低优先级长程序暂时换出（Swap Out）到 CPU DRAM 时，PagedAttention 的离散物理块（通常每块仅 16 个 Token，约数百 KB）若逐块调用 `cudaMemcpyAsync`，每次拷贝都要承担微秒级的 CUDA 驱动发射开销与 PCIe 事务层包（TLP）碎片损耗，实测有效带宽往往不足物理峰值的 $20\%$。Autellix 在 GPU 显存内先启动一个高并发 Gather CUDA Kernel，把属于目标程序的数十上百个离散 KV 物理块**紧致拷贝（Gather）至一块连续的 GPU 暂存缓冲区**，随后触发**单次大块 DMA 异步传输**跨越 PCIe（换入时逆向 DMA + Scatter 回物理页池），将端到端 Swap 延迟压低 **3×–7×**。
-3. **多步调度与显存适度超配（Multi-Step Scheduling & Overprovisioning）**：
-   每生成一个 Token 就跑一次全局调度不仅浪费 CPU 周期，还会因瞬时显存波动诱发频繁的乒乓换页（Swap Thrashing）。Autellix 将调度周期拉长至每 $N$ 个 Decode 步执行一次，并在活跃批中保留适度的显存安全冗余缓冲，既消除了单步调度开销，又显著降低了触发 Swap 的次数。
+<div class="formula-card">
+
+<div class="box-label">公式推导 · 离散逐块 Swap vs. Autellix 连续聚集（Gather + Bulk DMA）延迟对比</div>
+
+设待换出的低优先级程序 KV Cache 总字节数为 $V_{\text{kv}}$，切分为 $N_{\text{blk}}$ 个离散物理页块。设单次 `cudaMemcpyAsync` 固定发射开销为 $t_{\text{launch}}$，小块碎片化 PCIe 有效带宽为 $BW_{\text{frag}}$，大块连续 PCIe DMA 有效带宽为 $BW_{\text{bulk}}$，GPU 片内 HBM 带宽为 $BW_{\text{HBM}}$。
+
+- **传统逐块异步拷贝**（vLLM 默认路径）：
+
+$$T_{\text{frag}} = N_{\text{blk}} \cdot t_{\text{launch}} + \frac{V_{\text{kv}}}{BW_{\text{frag}}}$$
+
+- **Autellix Contiguous Swap**：先启动单次高并发 GPU CUDA Kernel，以 $BW_{\text{HBM}} \approx 3{,}000\text{ GB/s}$ 将 $N_{\text{blk}}$ 个离散块读出并紧致写入（Gather，共 $2 V_{\text{kv}}$ 字节 HBM 读写）到一块连续的 GPU 暂存缓冲，再发起**单次大粒度异步 DMA** 跨越 PCIe 总线（换入时逆向 Bulk DMA + GPU Scatter 回离散页池）：
+
+$$T_{\text{contig}} = \underbrace{\frac{2 V_{\text{kv}}}{BW_{\text{HBM}}}}_{\text{GPU 片内 Gather}} + \underbrace{t_{\text{launch}} + \frac{V_{\text{kv}}}{BW_{\text{bulk}}}}_{\text{单次连续 PCIe DMA}}$$
+
+由于 $BW_{\text{HBM}}$ 比 PCIe Gen5 x16 带宽（约 $50\text{ GB/s}$）高出约 **$60\times$**，片内 Gather 耗时几乎可以忽略（仅占总耗时约 $3\%$），却彻底消灭了 $(N_{\text{blk}} - 1) \cdot t_{\text{launch}}$ 的主机驱动发射税并将 PCIe 带宽恢复至 $BW_{\text{bulk}}$，实测端到端 Swap 延迟降低 **3×–7×**。
+
+</div>
+
+#### （3）多步调度与显存适度超配（Multi-Step Scheduling & Overprovisioning）
+
+每生成 1 个 Token 就执行一次全局优先级重排与显存抢占，既消耗 CPU 控制面周期，又会因瞬时批大小抖动触发乒乓换页（Swap Thrashing）。Autellix 将调度器周期放宽至每 $N$ 个 Decode 步运行一次，并在 GPU KV 池中保留适度缓冲冗余，平滑吸收新到达与刚退出的短程序，大幅降低 Swap 触发频率。
+
+### 2.5 实证表现与适用边界
+
+- **端到端收益**：在 Llama-3 系列等多种开源 LLM 及覆盖单线程 ReAct、多线程规划与代码修复的 Agent 基准上，Autellix 在维持相同端到端 PCT 延迟 SLO 的前提下，相比 vLLM 等 SOTA 引擎取得 **4×–15× 的程序吞吐量提升**。
+- **工程边界**：（1）在步长高度均一（IFR 分布）的批处理任务上，LAS 的统计优势消失；（2）极高抢占压力下需谨慎标定 MLFQ 时间片量子与 Swap 阈值；（3）若存在恶意多租户通过不断重置 `program_id` 逃避累计服务计费（Sybil 攻击），必须与租户级配额隔离（见 [Lecture 18](../lec18-multitenancy/)）联合治理。
 
 ---
 
-## <span class="step-badge">Step 3</span>Parrot 深度解析：Semantic Variable、数据流编译与两阶段注意力带宽推导
+## 三、Parrot 深度解析：Semantic Variable、数据流编译与两阶段共享注意力（必读 2）
 
-> **核心论文**：Chaofan Lin 等（Microsoft Research & SJTU），*Parrot: Efficient Serving of LLM-based Applications with Semantic Variable*（`arXiv:2405.19888`, **USENIX OSDI 2024**）。
+**文献出处**：Chaofan Lin, Zhenhua Han, Chengruidong Zhang, Yuqing Yang, Fan Yang 等（Microsoft Research & 上海交通大学），*Parrot: Efficient Serving of LLM-based Applications with Semantic Variable*，[`arXiv:2405.19888`](https://arxiv.org/abs/2405.19888)（**USENIX OSDI 2024**）。
 
-### 3.1 从“纯文本请求”到“Semantic Variable 数据流图”
+### 3.1 从孤立文本请求到 Semantic Variable 数据流图
 
-如果说 Autellix 是在**不知晓未来图结构（Non-Clairvoyant）**的前提下把 OS 进程调度做到极致，那么 **Parrot** 则走上了另一条路线——打开应用与服务端之间的信息黑盒。开发者在编写 Prompt 模板时，将输入共享内容与待生成输出分别标注为 **Semantic Variable**：
+Autellix 在**黑盒非先知**假设下把 OS 调度做到极致；**Parrot** 则直接打开应用层与推理引擎之间的信息黑盒。在传统公共 LLM API 下，客户端编排的多步管道被切碎为孤立的纯文本 HTTP 请求，引发三大损失：
+1. **跨请求共享上下文不透明**：32 个子任务各自携带同一份 8K Token 规范文档，引擎收到的只是 32 段扁平字符串；
+2. **客户端阻塞往返 RTT 气泡**：下游请求 B 必须等待上游请求 A 解码完毕并传回客户端，由客户端拼接字符串后再发回服务端重做 Prefill；
+3. **端到端性能目标不可见**：服务端无法区分“交互式关键路径任务”与“离线高吞吐 Map 批任务”。
 
-- 客户端通过异步提交把引用同一 `Semantic Variable` 的多条请求一次性推送给服务端；
-- 服务端构建应用级 **Dataflow DAG**，直接打通四项跨调用编译器优化：
-  1. **Semantic Fork（语义分叉 / Context Forking）**：不仅静态系统提示词，连上游节点**动态生成**的 Output Semantic Variable 被多个下游分支引用时，也能只算一次 KV 并零拷贝分叉给全部消费者；
-  2. **DAG Fusion & Cross-Call Pipelining（图融合与跨调用流水线）**：生产者节点生成 Output Semantic Variable 后在服务端原地触发下游节点，彻底消灭 `Server -> Client -> Server` 网络 RTT 与重编码开销；
-  3. **Performance-Oriented Request Scheduling（目标导向调度）**：根据应用声明的端到端 SLO（交互低延迟 vs. 离线高吞吐），为关键路径任务分配高优先级并共置（Co-locate）相关节点到同一 GPU；
-  4. **Two-Phase Shared Attention（两阶段共享注意力）**：在内核层消除共享前缀的重复 HBM 读取。
+Parrot 引入统一抽象 **语义变量**（Semantic Variable）：开发者在 Prompt 模板中将共享输入片段和待生成的输出槽位显式声明为 `Semantic Variable`（语义上等价于异步计算图中的 `Future` 或张量句柄）。当下游 Prompt 引用上游的 Output Semantic Variable 时，客户端无需阻塞等待，直接异步批量提交所有含变量引用的请求；Parrot 服务端执行经典编译器的**定义-使用链（Def-Use Chain）数据流分析**，自动重建完整的应用级 **Dataflow DAG**，进而解锁四项跨请求协同优化：
 
-### 3.2 硬件级带宽与算术强度推导：为什么 PagedAttention 显存去重还不够？
+1. **语义分叉**（Semantic Fork / Context Forking）：不仅静态系统提示词，连上游节点**动态生成**的 Output Semantic Variable 被 $N$ 个下游分支消费时，也只保留一份只读 KV Cache 并以零拷贝（Copy-on-Write 语义）分叉给全部分支，彻底消除重复 Prefill 与重复显存占用；
+2. **DAG 融合与跨调用流水线**（DAG Fusion & Cross-Call Pipelining）：生产者节点生成 Output Semantic Variable 后在服务端原地注入下游槽位并直接触发执行，消灭 `Server -> Client -> Server` 网络 RTT 与重编码气泡；对可流式消费的依赖边提前启动下游算子；
+3. **性能目标导向调度与共置放置**（Performance-Oriented Scheduling & Co-location）：将应用声明的 SLO 目标（低延迟 vs. 高吞吐）沿 DAG 向下传播；在多副本集群中将共享同一 Semantic Variable 或存在强前后依赖的节点共置到同一 GPU，避免跨机搬运 KV；
+4. **两阶段共享注意力**（Two-Phase Shared Attention）：将显存容量去重进一步升级为 **HBM 访存带宽去重**。
 
-这是极易被初学者忽略的硬件真相：**PagedAttention 实现了物理显存容量的去重（Memory Deduplication），但常规 Decode 内核并未实现 HBM 内存带宽的去重（Bandwidth Deduplication）！**
+### 3.2 第一性原理推导：为什么 PagedAttention 显存去重还不够？
 
-考虑一个在 MetaGPT 编码阶段或树搜索中极常见的场景：$B$ 个并行解码分支共享长度为 $L_p$ 的前置上下文（如架构规范或检索文档），各自拥有长度为 $L_s$ 的私有推理后缀。设模型每 Token 跨全部层存储的 KV Cache 总字节数为 $S_{\text{kv}}$，隐藏维度为 $d$（为清晰展示主导项，假设单层/等效维度下每 Token 每 Query 执行 $2d$ 次乘加 FLOPs，或每 Token KV 读取 $S_{\text{kv}}$ 字节对应的注意力乘加计算量为 $C_{\text{tok}}$ FLOPs，用 FP16/BF16 表示每个元素占 2 字节）。
+<div class="intuition-box">
 
-1. **常规 PagedAttention（每请求独立遍历全序列）**：
-   即使 $B$ 个分支的页表指向同一组 $L_p$ 物理页，常规 Attention Kernel 仍对 $b=1,\dots,B$ 分别加载全部 $L_p + L_s$ 个 Token 的 KV：
-   - 总 HBM 读取量：$\text{Bytes}_{\text{naive}} = B \cdot (L_p + L_s) \cdot S_{\text{kv}}$
-   - 总有效算术强度（Arithmetic Intensity, AI）：对于单个请求，Query 只有 1 个向量（批维度为 1），每读入 $1$ 个 Token 的 K 和 V 向量（共 $2 d \times 2 = 4d$ 字节，单层单头组视角），仅做约 $4d$ 次 FLOPs，因此 $\text{AI}_{\text{naive}} \approx 1\text{ FLOP/Byte}$——死死卡在 **Memory-Bound（显存带宽受限）** 泥潭中！
+<div class="box-label">硬件核心洞察 · 显存容量去重 $\neq$ HBM 带宽去重</div>
 
-2. **Parrot 两阶段共享注意力（Two-Phase Attention）**：
-   利用 Semantic Variable 暴露的共享前缀边界，Parrot 将单个 Decode 步拆分计算：
-   - **Phase 1（共享前缀 GEMM 化合并读取）**：把 $B$ 个分支当前步的 Query 向量聚合成矩阵 $Q \in \mathbb{R}^{B \times d}$，与长度为 $L_p$ 的共享前缀 KV 相乘。由于共享前缀对所有 $B$ 个 Query 完全一致，**长度 $L_p$ 的 KV 只需从 HBM 读入 SRAM 一次**！共享部分 HBM 读量降至 $L_p \cdot S_{\text{kv}}$，而计算量仍为 $B$ 份，其算术强度直接乘以 $B$ 倍（$\text{AI}_{\text{shared}} \approx B\text{ FLOPs/Byte}$），在 $B=32\sim 128$ 时跨过 GPU 屋顶线拐点转为 **Compute-Bound（Tensor Core 高效执行）**！
-   - **Phase 2（私有后缀独立读取 + Online Softmax 精确合并）**：每个分支各自读取长度为 $L_s$ 的私有 KV（共 $B \cdot L_s \cdot S_{\text{kv}}$ 字节），得到局部注意力输出 $(O_{\text{priv}}, m_{\text{priv}}, \ell_{\text{priv}})$，再与 Phase 1 产出的 $(O_{\text{shared}}, m_{\text{shared}}, \ell_{\text{shared}})$ 按 FlashAttention 在线 Softmax 公式精确归约：
+PagedAttention 与 RadixAttention（[Lecture 03](../lec03-serving-engines/)、[Lecture 08](../lec08-sglang-guest/)）通过让多个请求的页表指向同一组物理 KV 页，解决了 **HBM 容量**冗余；但在标准 Decode Attention 内核中，每个请求仍独立启动一次向量-矩阵乘（GEMV）遍历其完整 KV 序列——这意味着同一份物理共享前缀被从 HBM 重复搬入 SRAM 高达 $B$ 遍！在 Decode 阶段被 HBM 带宽死死卡住的物理现实下，**带宽冗余直接等同于延迟放大**。
 
-$$
-m_{\text{new}} = \max(m_{\text{shared}}, m_{\text{priv}}), \quad \ell_{\text{new}} = e^{m_{\text{shared}} - m_{\text{new}}}\ell_{\text{shared}} + e^{m_{\text{priv}} - m_{\text{new}}}\ell_{\text{priv}}
-$$
+</div>
 
-$$
-O_{\text{final}} = \frac{e^{m_{\text{shared}} - m_{\text{new}}}\ell_{\text{shared}} \cdot O_{\text{shared}} + e^{m_{\text{priv}} - m_{\text{new}}}\ell_{\text{priv}} \cdot O_{\text{priv}}}{\ell_{\text{new}}}
-$$
+<div class="formula-card">
 
-   - **总 HBM 带宽压缩比**：
+<div class="box-label">公式推导 · 两阶段共享注意力的 HBM 流量压缩、Roofline 算术强度跃迁与 Online Softmax 归约</div>
 
-$$
-\text{Bytes}_{\text{two-phase}} = (L_p + B \cdot L_s) \cdot S_{\text{kv}}, \qquad \text{Speedup}_{\text{BW}} = \frac{B(L_p + L_s)}{L_p + B L_s} = \frac{1 + L_s / L_p}{\frac{1}{B} + L_s / L_p}
-$$
+考虑 $B$ 个并发解码分支共享长度为 $L_p$ 的前置上下文（如架构文档或检索段落），各自拥有长度为 $L_s$ 的私有后缀。设模型有 $L$ 层，采用 GQA（$H_q$ 个 Query 头、$H_{\text{kv}}$ 个 KV 头，分组比 $g = H_q / H_{\text{kv}}$，单头维度 $d_h$），KV 精度为每元素 $b_{\text{kv}}$ 字节（FP16/BF16 取 $b_{\text{kv}} = 2$）。
 
-<div class="callout" markdown="1">
-**工程核心洞察 2 · 显存容量去重 $\neq$ HBM 带宽去重**：
-当 $L_p = 8192,\, L_s = 256,\, B = 32$ 时，尽管普通 PagedAttention 已经把显存占用降到了单份 $L_p$，它在每个 Decode 步仍要从 HBM 重复搬运 $32 \times 8192$ 个共享 Token 的 KV；而 Parrot 两阶段注意力将单步 HBM 总读量从 $270,336$ Token-reads 骤降至 $16,384$ Token-reads（**削减 16.5×**），并把共享段计算从 1 FLOP/Byte 的向量-矩阵乘（GEMV）一举升级为可充分压榨 Tensor Core 的矩阵-矩阵乘（GEMM）。这一思想也是现代推理内核（如 FlashInfer Cascade Attention / SGLang Radix + Cascade）共同遵循的硬件黄金准则。
+**Step 1：单 Token 全层 KV 体积与常规 PagedAttention 带宽开销**
+
+每层每 Token 需存储 $K$ 和 $V$ 两个张量，共 $2 H_{\text{kv}} d_h b_{\text{kv}}$ 字节；跨越 $L$ 层：
+
+$$S_{\text{kv}} = 2 L H_{\text{kv}} d_h b_{\text{kv}}$$
+
+常规 PagedAttention 在单步 Decode 中为 $B$ 个分支各自扫描完整 $L_p + L_s$ 个 Token，总 HBM 读取量与单 KV 头组算术强度（忽略极小的 Query 访存）为：
+
+$$\text{Bytes}_{\text{naive}} = B \cdot (L_p + L_s) \cdot S_{\text{kv}}$$
+
+对单个 KV 头及任意 $1$ 个 Token 的 $(K, V)$ 向量，读取字节数为 $2 d_h b_{\text{kv}}$，而对应 $g$ 个 Query 头执行的 $Q K^\top$ 与 $P V$ 两次乘加共产生 $g \cdot 2 \cdot (2 d_h) = 4 g d_h$ 次 FLOPs，故常规 Decode 算术强度被锁死在：
+
+$$\text{AI}_{\text{naive}} = \frac{4 g d_h}{2 d_h b_{\text{kv}}} = \frac{2 g}{b_{\text{kv}}} \quad \xrightarrow{\text{FP16 } (b_{\text{kv}} = 2)} \quad \text{AI}_{\text{naive}} = g\text{ FLOPs/Byte}$$
+
+以 H100 SXM（BF16 峰值 $989\text{ TFLOPS}$，HBM3 带宽 $3.35\text{ TB/s}$，Roofline 拐点 $I^*_{\text{hw}} \approx 295\text{ FLOPs/Byte}$）为例，即便 GQA 分组比 $g = 4$，常规 Decode 的 Tensor Core 利用率仍低至 $4 / 295 \approx 1.36\%$，深陷 Memory-Bound 泥潭。
+
+**Step 2：Parrot 两阶段共享注意力与算术强度 $B$ 倍跃迁**
+
+利用 Semantic Variable 暴露的共享前缀边界，Parrot 将单步 Decode Attention 拆分为两阶段：
+
+1. **Phase 1（共享前缀 GEMM 化合并读取）**：将 $B$ 个分支的当前步 Query 向量聚合成紧凑矩阵 $Q_{\text{shared}} \in \mathbb{R}^{B \times d_h}$（单头视角），与长度为 $L_p$ 的共享前缀 KV 执行矩阵-矩阵乘（GEMM）。**共享前缀 $L_p$ 只需从 HBM 读取一次**，供全部 $B$ 个分支复用！共享阶段算术强度瞬间乘以 $B$ 倍：
+
+$$\text{AI}_{\text{shared}} = \frac{4 B g d_h}{2 d_h b_{\text{kv}}} = \frac{2 B g}{b_{\text{kv}}} \quad \xrightarrow{\text{FP16 } (b_{\text{kv}} = 2)} \quad \text{AI}_{\text{shared}} = B \cdot g\text{ FLOPs/Byte}$$
+
+当 $B = 64, g = 4$ 时，$\text{AI}_{\text{shared}} = 256\text{ FLOPs/Byte}$，一举跨近 H100 SXM 屋顶线拐点，充分释放 Tensor Core 算力。
+
+2. **Phase 2（私有后缀独立读取 + Online Softmax 精确归约）**：各分支独立读取长度为 $L_s$ 的私有 KV。对任意分支 $b$，设 Phase 1（共享段 $j \in \mathcal{S}$）与 Phase 2（私有段 $j \in \mathcal{P}$）分别计算局部注意力统计量（其中 $s_j = q^\top k_j / \sqrt{d_h}$）：
+
+$$m_c = \max_{j \in c} s_j, \qquad \ell_c = \sum_{j \in c} e^{s_j - m_c}, \qquad O_c = \frac{1}{\ell_c} \sum_{j \in c} e^{s_j - m_c} v_j, \qquad c \in \{\mathcal{S}, \mathcal{P}\}$$
+
+为验证两段合并与全序列单次 Softmax 代数等价，令全局最大值 $m_{\text{new}} = \max(m_{\mathcal{S}}, m_{\mathcal{P}})$。将全序列指数和拆为两段并提取各自局部缩放因子 $e^{m_c - m_{\text{new}}} \le 1$（保证无上溢）：
+
+$$\ell_{\text{new}} = \sum_{j \in \mathcal{S} \cup \mathcal{P}} e^{s_j - m_{\text{new}}} = e^{m_{\mathcal{S}} - m_{\text{new}}}\underbrace{\sum_{j \in \mathcal{S}} e^{s_j - m_{\mathcal{S}}}}_{\ell_{\mathcal{S}}} + e^{m_{\mathcal{P}} - m_{\text{new}}}\underbrace{\sum_{j \in \mathcal{P}} e^{s_j - m_{\mathcal{P}}}}_{\ell_{\mathcal{P}}}$$
+
+同理对加权值向量分子展开，直接得到精确归约公式（与 FlashAttention / FlashInfer Cascade Attention 一致，见 [Lecture 10](../lec10-efficient-attention/)）：
+
+$$O_{\text{final}} = \frac{\sum_{j \in \mathcal{S} \cup \mathcal{P}} e^{s_j - m_{\text{new}}} v_j}{\ell_{\text{new}}} = \frac{e^{m_{\mathcal{S}} - m_{\text{new}}} \ell_{\mathcal{S}} \cdot O_{\mathcal{S}} + e^{m_{\mathcal{P}} - m_{\text{new}}} \ell_{\mathcal{P}} \cdot O_{\mathcal{P}}}{\ell_{\text{new}}}$$
+
+**Step 3：总 HBM 带宽缩减比与物理渐近区间**
+
+合并两阶段访存量，单步 Decode 总 HBM 流量与带宽加速比为：
+
+$$\text{Bytes}_{\text{two-phase}} = (L_p + B \cdot L_s) \cdot S_{\text{kv}}, \qquad \text{Speedup}_{\text{BW}} = \frac{B(L_p + L_s)}{L_p + B L_s} = \frac{1 + L_s / L_p}{\frac{1}{B} + L_s / L_p}$$
+
+观察两个物理渐近区：
+- **长共享前缀主导区**（$L_s / L_p \ll 1/B$）：私有后缀访存可忽略，$\text{Speedup}_{\text{BW}} \to B$，带宽收益随并发分支数线性扩张；
+- **私有后缀渐显区**（$L_s / L_p \gg 1/B$）：私有段成为新的带宽地板，$\text{Speedup}_{\text{BW}} \to 1 + L_p / L_s$（例如 $L_p = 8{,}192,\; L_s = 256,\; B = 32$ 时，$\text{Speedup}_{\text{BW}} = \frac{32 \times 8{,}448}{8{,}192 + 8{,}192} = \mathbf{16.5\times}$）。
+
+</div>
+
+### 3.3 全景架构对照图：请求级 FCFS vs. Autellix vs. Parrot
+
+```text
+[1] 传统请求级 FCFS (vLLM 默认) —— 程序归属与数据流拓扑完全丢失:
+  Waiting Queue: [Long_A_s1] -> [Long_B_s1] -> [Short_S_s1] -> [Long_A_s2] -> [Short_S_s2 (工具返回被打回队尾!)]
+  并行 DAG:      branch_1 ──(早完工, 挂起空等)────────────────────────────┐
+                 branch_2 ──(被 Long 阻塞)──► [局部尾延迟拖垮整个 Join!] ──► merge
+  Decode 访存:   B 个分支各自从 HBM 重复读取 L_p 共享前缀 ──► 带宽浪费 B 倍, AI 锁死在 g FLOPs/Byte
+
+[2] Autellix (OS 进程调度视角: Global Process Table + PLAS / ATLAS):
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ Global Process Table (pt): {prog_id, attained_svc a_i, pred_edges, kv}  │
+  └──────────┬──────────────────────────────────────┬───────────────────────┘
+             ▼ (PLAS: 单线程 MLFQ, 最小 a_i 优先)      ▼ (ATLAS: DAG 关键路径对齐)
+  Q0 (a=0..2s):  [Short_S_s1] ─(工具返回)─► [Short_S_s2] ──► 极速完工!
+  Q1 (a=2..8s):  [DAG critical branches: A_crit 同步对齐推进] ──► 消除 Join 长尾
+  Q2 (a>8s):     [Long_A / Long_B 后台填满剩余批容量 + 防饥饿老化]
+  ──► 底层协同: 有状态长前缀 Pin 回原副本; 抢占时 GPU Gather + Bulk DMA 压低 Swap 延迟 3×–7×
+
+[3] Parrot (编译器数据流视角: Semantic Variable + Two-Phase Attention):
+  Prompt 标注: prefix_doc = SemanticVar(input), draft = SemanticVar(output)
+       │ (客户端异步批量提交变量依赖图, 消除同步等待 RTT)
+       ▼
+  Server DAG ──► Semantic Fork (静态与动态 Output 变量零拷贝共享 KV)
+             ──► Two-Phase Attention: [Q_1..Q_B] 合并 GEMM 仅读一次 L_p + Online Softmax 合并 L_s
+             ──► DAG Fusion & Pipelining (服务端原地注入输出, 按应用 SLO 共置放置)
+```
+
+### 3.4 实证表现与 Autellix / Parrot 互补边界
+
+Parrot 在多代理辩论协作、长文档 Map-Reduce 摘要与复杂链式推理上，取得最高达**一个数量级**（10×+）的延迟降低或吞吐提升。把两篇必读论文放在一起审视，它们构成完美的**互补闭环**而非互相替代：
+- **Parrot 擅长“显式静态/半静态数据流”**：只要应用通过 `Semantic Variable` 声明共享与依赖关系，就能在计算核层实现 $B\times$ HBM 带宽压缩与服务端零 RTT 流水线；但在循环步数和分支结构完全由外部 Python 解释器动态决定的通用黑盒 Agent 上，静态建图覆盖面受限。
+- **Autellix 擅长“任意动态控制流调度”**：无需重写 DSL，仅凭会话级进程表即可在重尾负载下逼近 SRPT 理论最优并消除 Join 长尾；但它无法提前洞察未提交的下游依赖边来做前瞻性算子融合。
+- **现代生产收敛形态**：在控制面运行 Autellix 式的程序感知优先级调度与有状态亲和路由，在数据面以 Parrot 式的共享变量/前缀树驱动 FlashInfer Cascade Attention（两阶段共享注意力内核），实现“调度无阻塞 + 访存无冗余”的双重最优。
+
+---
+
+## 四、上层 Agentic 编程范式选读：MetaGPT 与 DSPy 的底层负载画像
+
+Lecture 15 的两篇选读论文分别站在**多代理工程协作**与**声明式流水线编译**的高层视角，解释了为何现代 AI 应用必然演化出“重度前缀共享 + 刚性 Fork-Join + 批量编译评估”的极端推理负载特征。
+
+### 4.1 MetaGPT：SOP 驱动的多代理装配线（选读 1）
+
+**文献出处**：Sirui Hong, Mingchen Zhuge, Jiaqi Chen, Xiawu Zheng, Yuheng Cheng 等，*MetaGPT: Meta Programming for A Multi-Agent Collaborative Framework*，[`arXiv:2308.00352`](https://arxiv.org/abs/2308.00352)（2023）。
+
+#### 核心机制
+早期基于自由自然语言对话的多智能体系统在复杂软件工程任务中极易陷入**级联幻觉**（Cascading Hallucinations）——上游角色一句含糊的自然语言表述经多轮闲聊传递后被不断扭曲放大，导致最终产出代码无法编译运行。MetaGPT 将人类软件工程团队的**标准化作业流程**（Standardized Operating Procedures, SOPs）显式编码为元编程框架：
+1. **装配线角色分工**（Assembly Line Paradigm）：划分严格职责边界——产品经理（Product Manager）$\to$ 架构师（Architect）$\to$ 项目经理（Project Manager）$\to$ 工程师（Engineer）$\to$ QA 测试工程师；
+2. **结构化中间产物与交叉验证**：禁止无约束自由对话，强制各角色输出标准化契约产物——PRD、用户故事、系统设计图、文件目录树、API 数据结构定义、模块化代码文件与单元测试报告，下游角色严格依据上游结构化产物执行验证与开发。
+
+#### 对推理基础设施的系统含义
+- **长共享前缀扇出风暴**（Fan-Out Prefix Bursts）：进入并行编码阶段后，多个工程师角色并发生成不同模块代码，但几乎共享同一份长达数千 Token 的全局 PRD、架构图与接口规范前缀——这正是 **Parrot Semantic Fork + 两阶段共享注意力**及 [Lecture 14](../lec14-routing-balancing/) **Preble 前缀路由**收益最大的黄金负载。
+- **刚性 Fork-Join 同步屏障**（Synchronization Barriers）：所有并行开发子模块必须全部通过单元测试后才能汇聚进入集成 QA。任意 1 个工程师分支在请求级 FCFS 队列中遭遇长尾阻塞，都会拖垮整条装配线——直接呼唤 **Autellix ATLAS** 的关键路径对齐调度。
+
+### 4.2 DSPy：声明式 LM 流水线与自优化编译（选读 2）
+
+**文献出处**：Omar Khattab, Arnav Singhvi, Paridhi Maheshwari, Zhiyuan Zhang, Keshav Santhanam 等（Stanford NLP），*DSPy: Compiling Declarative Language Model Calls into Self-Improving Pipelines*，[`arXiv:2310.03714`](https://arxiv.org/abs/2310.03714)（2023）。
+
+#### 核心机制与实证突破
+传统 LM 流水线依赖开发者试错手写脆弱的硬编码 Prompt 字符串，模型一换版本整套提示词便全线失效。DSPy 引入类 PyTorch 的**声明式文本变换计算图**（Declarative Computational Graph）：
+1. **签名**（`Signature`）：以简洁输入输出语义契约（如 `"context, question -> answer"`）声明“做什么”，彻底解耦任务意图与提示词格式；
+2. **参数化模块**（Parameterized `Module`）：封装 `dspy.Predict`、`dspy.ChainOfThought`、`dspy.ReAct`、`dspy.Retrieve` 等可复用推理原语，内部持有可学习的提示参数（指令文本、Few-Shot 示范样例或模型权重）；
+3. **编译器 / 优化器**（Compiler / Teleprompter）：给定端到端评估指标（Metric）与少量训练/验证样本，编译器自动追踪正确推理轨迹以自举示范样例（Bootstrap Few-Shot）、搜索提示或蒸馏微调权重，端到端最大化目标指标。
+
+**论文实证数据**：在数学应用题、多跳检索问答（Multi-Hop RAG）与 Agent 控制循环基准上，仅数行 DSPy 代码在几分钟编译内即可令 GPT-3.5 与 `llama2-13b-chat` 分别超越标准 Few-Shot 提示超过 **25%** 与 **65%**，超越专家手写示范链最高 **5%–46%** 与 **16%–40%**；经编译优化的 **770M 参数 T5** 与 **13B 开源模型**甚至可匹敌依赖专家提示词链的闭源 GPT-3.5 系统。
+
+#### 对推理基础设施的系统含义
+- **编译器感知的端到端服务协同**（Compiler-Aware Serving）：DSPy 首次将“逻辑流水线 DAG”与“具体模型/示范参数”彻底解耦——**Parrot** 可直接充当 DSPy 图的运行时数据流引擎，而 [Lecture 14](../lec14-routing-balancing/) 的 **LLMSELECTOR** 则可直接作为 DSPy 的异构多模型分配编译 Pass。
+- **批量提示优化突发负载**（Batch Prompt Optimization Bursts）：DSPy 编译阶段在验证集上批量并发评测数十组候选流水线，这些评测请求**共享同一批检索文档与任务描述、仅少数 Few-Shot 示范样例不同**，制造出极高密度的共享前缀批处理流量。
+
+### 4.3 Lecture 15 四篇论文全栈定位总览
+
+| 论文 / 系统 | 系统层次 | 核心抽象与核心机制 | 攻克的瓶颈 | 全栈上下游衔接 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Autellix** (`2502.13965`) | 推理调度与运行时内核（OS 层） | 全局进程表 `pt`、PLAS / ATLAS 调度、亲和路由、Contiguous Swap | 动态 Agent 双重 HoL 阻塞、Join 长尾、PCIe Swap 碎片 | 零重写托底任意黑盒 Python / MetaGPT / DSPy 负载 |
+| **Parrot** (OSDI '24) | 应用-引擎协同数据流层（编译器层） | `Semantic Variable`、Semantic Fork、两阶段注意力、DAG 融合流水线 | 窄 API 导致的 HBM 带宽冗余、RTT 气泡与目标盲区 | 直接作为 DSPy / MetaGPT 显式计算图的高性能执行后端 |
+| **MetaGPT** (`2308.00352`) | 多智能体工程框架（选读） | SOP 编码角色装配线、结构化中间契约产物 | 自由对话多代理级联幻觉与逻辑不一致 | 产生长共享前缀扇出风暴与刚性 Fork-Join 关键路径 |
+| **DSPy** (`2310.03714`) | 声明式流水线编译框架（选读） | `Signature` + 参数化 `Module` + Teleprompter 编译器 | 硬编码 Prompt 脆弱性与跨模型迁移失效 | 输出标准化模块 DAG 并产生批量提示编译评估负载 |
+
+---
+
+## 五、贯通实战：将 CS349D-MiniEngine（Milestone 3）演进为 Agentic Serving 引擎
+
+课程将 **[Milestone 3](../milestone3-chunked-radix/)**（Chunked Prefill + Radix Prefix Cache + Bonus Retraction）的截止时间正好设在 Lecture 15 当天。对照 `CS349D-miniengine` 仓库源码，单机教学引擎已具备演进为 Mini-Autellix / Mini-Parrot 的全部核心积木：
+
+| 源码模块（`miniengine/`） | Milestone 3 现有实现 | 升级为 Agentic Serving 引擎的工程改造 |
+| :--- | :--- | :--- |
+| **`core.py`** | `Request` 仅维护 `request_id`、`input_ids`、`output_ids`、`sampling_params`、`cache_hit_tokens` | 扩展 `program_id: str`、`parent_call_id: str \| None`（用于构建 DAG 边）及 `semantic_var_deps` 变量依赖句柄。 |
+| **`scheduler.py`** | `Scheduler._step_paged` 使用请求级 FCFS `self.waiting = deque()`；Bonus 实现解码期 OOM 驱逐重排 **Retraction** | 新增进程表 `process_table: dict[str, ProgramState]` 实时累计 `attained_service` / $A_{\text{crit}}$ 与等待时间 $w_i$；将 `deque` 替换为 PLAS/ATLAS 优先队列；复用 **Retraction**（或扩展连续暂存缓冲 Swap）实现短程序对长程序的低开销抢占。 |
+| **`radix_cache.py`** | `RadixCache`（`RadixNode`、`match_prefix`、`inc_lock_ref`、`dec_lock_ref`、`insert_and_return`、`evict`）提供页对齐前缀树与 LRU 驱逐 | （1）在 `insert_and_return` 中支持动态生成的中间输出前缀原子注册（实现 `Semantic Fork`）；（2）在 `evict()` 中对处于**工具等待休眠期**的低 $a_i$ 活跃程序节点赋予 TTL 宽限保护，防止前缀刚释放锁就被后台长程序驱逐。 |
+| **`server.py`** | 标准无状态 `/v1/chat/completions` HTTP/SSE 接口与 `/cache_stats` 观测端点 | 解析并透传 `X-Program-Id` / `X-Parent-Call-Id` HTTP Header；新增 `/v1/dag_submit` 异步变量图提交端点，并结合 FlashInfer Cascade 内核打通两阶段共享注意力。 |
+
+<div class="intuition-box">
+
+<div class="box-label">工程衔接 · 从单机 RadixCache 到全栈 Agent 基础设施</div>
+
+在 Milestone 3 之后，沿着 CS349D 课程脉络可以清晰看到单机引擎向生产集群的三条延展线：向 **L14 Preble** 延展，通过暴露 `/cache_stats` 构建多实例全局前缀树路由器；向 **L15 Autellix / Parrot** 延展，打通程序进程表与两阶段共享注意力；向 **[Lecture 16](../lec16-memory/)**（Agent 长期记忆与压缩）及 **[Lecture 18](../lec18-multitenancy/)**（多租户 GPU 显存气球 `kvcached` 与 TPC 隔离）延展，解决跨会话超长上下文驻留与多租户防 Sybil 公平调度。
+
 </div>
 
 ---
 
-## <span class="step-badge">Step 4</span>上层范式与 MiniEngine M3 实战衔接：MetaGPT、DSPy 与代码改造路径
+## 六、定量推导与工程自测演练
 
-### 4.1 MetaGPT 与 DSPy 如何塑造底层推理负载特征？
+{% details 演练 1：串行 PLAS 抗跨步队头阻塞与并行 ATLAS 关键路径定量计算 %}
 
-两篇选读论文解释了为何现代 AI 服务必须同时具备 Autellix 的“透明图调度”与 Parrot 的“显式数据流编译”能力：
+**题目**：
 
-- **MetaGPT (`arXiv:2308.00352`) — SOP 装配线与 Fan-Out / Join 负载**：
-  针对自由对话式多代理易产生“级联幻觉”的缺陷，MetaGPT 将软件工程标准化作业流程（SOP）固化为 `产品经理 → 架构师 → 项目经理 → 工程师 → QA` 装配线，强制角色间通过 PRD、系统接口图、代码文件与测试报告等结构化产物交叉验证。在系统层，这直接制造了两类极端负载：**（1）长前缀扇出风暴**（多个工程师并行写模块时共享同一份数千 Token 的 PRD 与架构接口前缀，完美契合 Parrot Semantic Fork 与两阶段注意力）；**（2）刚性同步 Join 屏障**（所有并行编码子模块必须全部通过才进入集成 QA，极度敏感于 Autellix ATLAS 关键路径对齐）。
-- **DSPy (`arXiv:2310.03714`) — 声明式计算图与编译器协同服务**：
-  DSPy 用声明式 `Signature`（输入输出契约）和参数化 `Module`（CoT/ReAct/RAG）取代脆弱的硬编码提示词字符串，并引入编译器（Teleprompter）自动引导示范样例或微调模型权重以最大化端到端评估指标（在 GPT-3.5 与 `llama2-13b-chat` 上较标准 Few-Shot 分别提升超 25% 与 65%）。从系统工程视角看，DSPy 让“逻辑流水线 DAG”首次独立于具体模型与提示文本：**Parrot** 可直接充当 DSPy 图的执行后端，**LLMSELECTOR（L14）** 可作为其异构模型选型编译 Pass，而 DSPy 编译期在验证集上批量并发评测数十组共享任务文档与少量不同 Few-Shot 样例的候选流水线，正是典型的**批量提示优化（Batch Prompt Optimization）前缀共享突发负载**。
+1. **串行步对比（FCFS vs. PLAS）**：单台 GPU 串行处理来自并发程序的调用步骤。系统内已有 $M = 5$ 个长 Agent 程序 $P_{L,1 \dots 5}$ 在队列中按序等待执行第 1 步（每个长程序共需 10 步，每步 GPU 耗时 $2\text{ s}$，队列中 $P_{L,1}$ 于 $t = 0$ 启动）。在 $t = 0.1\text{ s}$ 时，一个短 Agent 程序 $P_S$ 到达，共需 2 步、每步 GPU 耗时 $1\text{ s}$（忽略工具延迟，每步结束立即提交下一步，步骤边界可发生程序级优先级切换）。分别计算 **请求级 FCFS** 与 **Autellix PLAS** 下 $P_S$ 的端到端程序完成时间（PCT）。
+2. **并行 DAG 关键路径（ATLAS）**：一个代码修复 Agent DAG 包含 6 个节点：入口 `plan`（$2\text{ s}$）并发扇出三条分支——分支 1 为 `branch_1`（$3\text{ s}$）接续 `verify_1`（$4\text{ s}$）；分支 2 为 `branch_2`（$8\text{ s}$）；分支 3 为 `branch_3`（$1\text{ s}$）接续 `verify_3`（$2\text{ s}$）；最终汇总节点 `merge` 依赖 `verify_1`、`branch_2`、`verify_3` 全部完成。
+   - 计算 `merge` 就绪时 ATLAS 赋予它的前驱关键路径累计服务时间 $A_{\text{crit}}^{\text{pred}}(\text{merge})$，并对比误用“整图总耗时求和”得到的虚高数值；
+   - 若请求级 FCFS 将 `branch_2` 错误排到长任务之后额外延误 $12\text{ s}$，`merge` 的就绪时刻会恶化多少？
 
-### 4.2 将 CS349D-MiniEngine（Milestone 3）演进为 Mini-Autellix / Mini-Parrot
+**完整解答**：
 
-结合与 Lecture 15 同步交付的 **CS349D-MiniEngine Milestone 3** 仓库架构，你可以用极少的代码改动将单机教学引擎升级为支持 Agentic 工作流的系统原型：
+1. **FCFS vs. PLAS 逐步时间线推演**：
+   - **请求级 FCFS**：
+     - $t \in [0, 10]\text{ s}$：依次执行 $P_{L,1 \dots 5}$ 的第 1 步（共 $5 \times 2 = 10\text{ s}$），每完成一步其第 2 步立刻排入队尾；
+     - $t \in [10, 11]\text{ s}$：执行 $P_S$ 第 1 步（$1\text{ s}$），结束后 $P_S$ 第 2 步被追加到全部 5 个长程序第 2 步之后；
+     - $t \in [11, 21]\text{ s}$：依次执行 $P_{L,1 \dots 5}$ 的第 2 步（$10\text{ s}$）；
+     - $t \in [21, 22]\text{ s}$：执行 $P_S$ 第 2 步并完工。
+     - 因此：
 
-| MiniEngine 模块 | Milestone 3 现状 | 升级为 Agentic Serving 引擎的具体工程改造 |
-| :--- | :--- | :--- |
-| **`core.py`** | `Request` 仅含 `req_id`、`prompt_tokens`、`sampling_params` | 扩展 `program_id: str`、`parent_call_id: str \| None` 与 `semantic_var_deps` 依赖句柄。 |
-| **`scheduler.py`** | `self.waiting = deque()` 请求级 FCFS；Bonus 实现 `Retraction` | 维护 `process_table[program_id]` 累计 `attained_service`（或 `A_crit`），将 `deque` 替换为 PLAS/ATLAS 优先堆；复用 `Retraction`（或加连续 Swap 缓冲）实现短程序对长程序的抢占。 |
-| **`radix_cache.py`** | 单机 `RadixCache` 锁定共享前缀物理页与 LRU 驱逐 | 对齐 `Semantic Fork` 动态输出前缀的原子注册；在 `evict()` 中对处于短暂工具等待中的活跃 `program_id` 赋予宽限保护，防止工具刚返回前缀已被驱逐。 |
-| **`server.py`** | 无状态 `/v1/chat/completions` 单请求入口 | 透传 `X-Program-Id` / `X-Parent-Call-Id` HTTP Header，或新增 `/v1/dag_submit` 异步变量图批提交端点并启用 Two-Phase / Cascade Attention 内核。 |
+$$\text{PCT}_{\text{FCFS}}(P_S) = 22.0 - 0.1 = 21.9\text{ s}$$
+
+   - **Autellix PLAS**：
+     - **情形 A（最坏同起点：$P_{L,2 \dots 5}$ 与 $P_S$ 均处于 $a = 0$，按先到先排）**：$t \in [0, 10]\text{ s}$ 期间 $P_{L,1 \dots 5}$ 完成第 1 步，累计服务全部升至 $a(P_{L,i}) = 2\text{ s}$；$t \in [10, 11]\text{ s}$ 时 $P_S$（$a = 0$）执行第 1 步，结束后 $a(P_S) = 1\text{ s} < 2\text{ s}$！因此在 $t = 11\text{ s}$ 调度点，$P_S$ 严格优先于全部 $a = 2\text{ s}$ 的长程序直接连跑第 2 步，于 $t = 12\text{ s}$ 完工，$\text{PCT} = 11.9\text{ s}$（直接砍去整轮 $10\text{ s}$ 跨步重排税）。
+     - **情形 B（典型稳态：$P_{L,1 \dots 5}$ 已运行过前序步骤，$a(P_{L,i}) \ge 2\text{ s}$）**：$t = 2\text{ s}$ 当前步边界一到，$a(P_S) = 0$ 立即抢占最高队列并在 $t \in [2, 3]\text{ s}$ 完成第 1 步；此时 $a(P_S) = 1\text{ s} < a(P_{L,i})$，继续保持最高优先级在 $t \in [3, 4]\text{ s}$ 完成第 2 步，端到端完成时间骤降至：
+
+$$\text{PCT}_{\text{PLAS}}(P_S) = 4.0 - 0.1 = 3.9\text{ s} \quad (\text{较 FCFS 降低 } 5.6\times)$$
+
+2. **ATLAS 关键路径计算**：
+   - 按递推式 $A_{\text{crit}}(v) = s(v) + \max_{u \in \text{pred}(v)} A_{\text{crit}}(u)$ 逐层求解：
+     - `plan`: $2\text{ s}$；
+     - 分支 1：`branch_1` $= 2 + 3 = 5\text{ s}$ $\to$ `verify_1` $= 5 + 4 = 9\text{ s}$；
+     - 分支 2：`branch_2` $= 2 + 8 = 10\text{ s}$；
+     - 分支 3：`branch_3` $= 2 + 1 = 3\text{ s}$ $\to$ `verify_3` $= 3 + 2 = 5\text{ s}$。
+   - `merge` 就绪时的前驱关键路径值与错误总和对比：
+
+$$A_{\text{crit}}^{\text{pred}}(\text{merge}) = \max(9,\; 10,\; 5) = 10\text{ s}$$
+
+$$A_{\text{sum}}^{\text{wrong}}(\text{merge}) = 2 + 3 + 4 + 8 + 1 + 2 = 20\text{ s} \quad (\text{虚高 } 2.0\times\text{，导致宽 DAG 被错误降级})$$
+
+   - 因 `branch_2` 恰好位于唯一关键路径上，若被请求级 FCFS 额外延误 $12\text{ s}$，尽管分支 1 与分支 3 分别在 $t = 9\text{ s}$ 和 $t = 5\text{ s}$ 早已完工，`merge` 仍被迫从 $t = 10\text{ s}$ 推迟至 $t = 22\text{ s}$——**单条分支的 $12\text{ s}$ 队头阻塞 100% 传导为整张 DAG 的端到端尾延迟恶化**。
+
+{% enddetails %}
+
+{% details 演练 2：Parrot 两阶段共享注意力的 HBM 流量、延迟与 Roofline 算术强度跃迁 %}
+
+**题目**：某 DSPy / MetaGPT 并发工作流同时运行 $B = 64$ 个解码分支，共享上游生成的长度 $L_p = 12{,}288$ tokens 规范文档（通过 Semantic Fork 共享物理 KV 页），各分支私有后缀当前长度 $L_s = 192$ tokens。模型为 $L = 32$ 层 GQA（$H_q = 32,\; H_{\text{kv}} = 8,\; d_h = 128$，FP16 精度 $b_{\text{kv}} = 2\text{ Bytes}$），部署在单张 NVIDIA H100 SXM（HBM3 带宽 $3.35\text{ TB/s}$，FP16 Tensor Core 峰值 $989\text{ TFLOPS}$，Roofline 拐点 $I^*_{\text{hw}} \approx 295\text{ FLOPs/Byte}$）。
+
+1. 计算单 Token 全层 KV 体积 $S_{\text{kv}}$，对比常规 PagedAttention 与 Parrot 两阶段共享注意力在**单步 Decode** 中的 HBM 总读取量、理论带宽耗时与带宽加速比；
+2. 计算共享前缀段在常规执行 vs. Parrot 合并 Query 批处理下的算术强度（FLOPs/Byte），判断硬件瓶颈区切换。
+
+**完整解答**：
+
+1. **单 Token KV 体积与单步 HBM 流量账本**：
+   - 每层每 Token KV 字节数：$2 \times H_{\text{kv}} \times d_h \times b_{\text{kv}} = 2 \times 8 \times 128 \times 2 = 4{,}096\text{ Bytes} = 4\text{ KiB}$；
+   - 跨越 32 层：
+
+$$S_{\text{kv}} = 32 \times 4\text{ KiB} = 128\text{ KiB/token} = 131{,}072\text{ Bytes/token}$$
+
+   - **常规 PagedAttention 单步 HBM 读量与理论带宽耗时**：
+
+$$\text{Bytes}_{\text{naive}} = 64 \times (12{,}288 + 192) \times 128\text{ KiB} = 102{,}236{,}160\text{ KiB} = 97.5\text{ GiB} \approx 104.69\text{ GB}$$
+
+$$T_{\text{HBM}}^{\text{naive}} = \frac{104.69\text{ GB}}{3{,}350\text{ GB/s}} \approx 31.25\text{ ms/step}$$
+
+   - **Parrot 两阶段共享注意力单步 HBM 读量与理论带宽耗时**：
+
+$$\text{Bytes}_{\text{two-phase}} = (12{,}288 + 64 \times 192) \times 128\text{ KiB} = 24{,}576 \times 128\text{ KiB} = 3.0\text{ GiB} \approx 3.22\text{ GB}$$
+
+$$T_{\text{HBM}}^{\text{two-phase}} = \frac{3.22\text{ GB}}{3{,}350\text{ GB/s}} \approx 0.96\text{ ms/step}$$
+
+   - **HBM 带宽加速比**：
+
+$$\text{Speedup}_{\text{BW}} = \frac{97.5\text{ GiB}}{3.0\text{ GiB}} = 32.5\times$$
+
+2. **Roofline 算术强度跃迁**：
+   - GQA 分组比 $g = H_q / H_{\text{kv}} = 32 / 8 = 4$。
+   - **常规单请求遍历（$B_{\text{eff}} = 1$）**：Tensor Core 算力利用率上限仅 $4 / 295 \approx 1.36\%$，彻底被 HBM 带宽锁死：
+
+$$\text{AI}_{\text{naive}} = \frac{2 g}{b_{\text{kv}}} = \frac{2 \times 4}{2} = 4\text{ FLOPs/Byte} \ll 295\text{ FLOPs/Byte}$$
+
+   - **Parrot Phase 1 共享前缀合并（$B = 64$）**：算术强度跃升 $64\times$，使共享前缀段脱离极端 Memory-Bound，以接近 H100 Tensor Core 峰值算力的效率执行矩阵乘：
+
+$$\text{AI}_{\text{shared}} = \frac{2 B g}{b_{\text{kv}}} = 64 \times 4 = 256\text{ FLOPs/Byte} \approx 0.87 \, I^*_{\text{hw}}$$
+
+{% enddetails %}
+
+{% details 演练 3：Autellix Contiguous Swap 的 PCIe Gen5 延迟账本与 MiniEngine 工具休眠驱逐陷阱 %}
+
+**题目**：
+
+1. **PCIe Swap 延迟建模**：某低优先级长 Agent 占用 $16{,}384$ Token 的 KV Cache，在 PagedAttention 中按每块 16 Token 切分为 $N_{\text{blk}} = 1{,}024$ 个离散物理块；单 Token KV 体积 $S_{\text{kv}} = 128\text{ KB}$（十进制近似），单块 $2\text{ MB}$，总搬运体积 $V_{\text{kv}} = 2\text{ GB}$。在 PCIe Gen5 x16 平台上，大块连续 DMA 有效单向带宽 $BW_{\text{bulk}} = 50\text{ GB/s}$；若逐块发起 `cudaMemcpyAsync`，每次发射与同步固定延迟 $t_{\text{launch}} = 80\ \mu\text{s}$，小块碎片有效带宽降至 $BW_{\text{frag}} = 25\text{ GB/s}$；GPU 片内 HBM 带宽 $BW_{\text{HBM}} = 3{,}000\text{ GB/s}$。定量对比“逐块异步 Swap”与“Autellix 片内 Gather + 单次 Bulk DMA Swap”的端到端耗时。
+2. **MiniEngine Milestone 3 改造陷阱**：将 `scheduler.py` 的 `self.waiting` 改造为按程序 `attained_service` 排序的 PLAS 最小堆后，若沿用原版 `radix_cache.py` 的纯 LRU `evict()`，在高负载多工具调用场景下会出现什么隐蔽性能退化？如何修复？
+
+**完整解答**：
+
+1. **Swap 端到端耗时定量对比**：
+   - **传统逐块 `cudaMemcpyAsync`**：等效 PCIe 带宽仅 $\frac{2\text{ GB}}{0.16192\text{ s}} \approx 12.35\text{ GB/s}$（不足物理极限的 $25\%$）：
+
+$$T_{\text{frag}} = 1{,}024 \times 80\ \mu\text{s} + \frac{2\text{ GB}}{25\text{ GB/s}} = 81.92\text{ ms} + 80.00\text{ ms} = 161.92\text{ ms}$$
+
+   - **Autellix 片内 Gather + 单次 Bulk DMA**：
+     - GPU 显存内 Gather（读离散块 $2\text{ GB}$ + 写连续缓冲 $2\text{ GB}$，共 $4\text{ GB}$ HBM 流量，单次核发射约 $5\ \mu\text{s}$）：$\frac{4\text{ GB}}{3{,}000\text{ GB/s}} + 0.005\text{ ms} \approx 1.34\text{ ms}$；
+     - 单次 $2\text{ GB}$ 连续 PCIe DMA：$\frac{2\text{ GB}}{50\text{ GB/s}} + 0.08\text{ ms} = 40.08\text{ ms}$；
+     - 合计（若物理块更小，例如 $B_{\text{size}} = 256\text{ KB}\text{–}512\text{ KB}$ 对应 $N_{\text{blk}} = 4{,}096\text{–}8{,}192$，发射税进一步主导，提速比直接落入论文实测的 **3×–7×** 区间）：
+
+$$T_{\text{contig}} = 1.34 + 40.08 = 41.42\text{ ms} \quad \implies \quad \text{提速比} = \frac{161.92}{41.42} \approx 3.91\times$$
+
+2. **工具休眠期提前驱逐陷阱（Premature Prefix Thrashing）与修复**：
+   - **根因**：高优先级短 Agent $P_S$ 完成第 1 步后进入 $300\text{ ms}$ 的本地代码沙箱调用。此时第 1 步的 `Request` 已退出 `scheduler.running` 并调用 `dec_lock_ref` 释放锁，其前缀节点在 `RadixCache` 中变为 `ref_count == 0` 的可驱逐页。如果后台低优先级长程序 $P_L$ 在 GPU 上连续生成新 Token 撑满 `KVMemoryPool`，触发 `cache.evict()` 时，纯 LRU 策略会抢在 $P_S$ 工具返回前把 $P_S$ 的历史前缀驱逐掉——结果 $P_S$ 第 2 步虽享受到 PLAS 优先插队，却因前缀缓存丢失被迫全量重算 Prefill！
+   - **修复方案**：在 `RadixNode` 中挂载活跃会话标签 `owner_program_id` 与工具等待租约时间戳 `grace_until`；在 `evict()` 选择牺牲页时，对处于工具等待宽限期内且累计服务 $a_i$ 较小的活跃程序前缀节点降低驱逐优先级（优先驱逐已结束会话或高 $a_i$ 长程序的无引用页，必要时先将低优先级长程序整块 Swap 至 CPU DRAM），使**缓存留存优先级**与**计算调度优先级**同向对齐。
+
+{% enddetails %}
+
+{% details 演练 4：DFR 假设失效反例（IFR 批处理）与多租户 Sybil 逃逸攻击防御 %}
+
+**题目**：
+
+1. **DFR 失效定量验证**：假设某离线数据清洗流水线提交的所有 Agent 程序，其总 GPU 服务时间严格服从区间 $[0, T]$ 上的均匀分布 $S \sim \text{Uniform}(0, T)$。请推导其失效率 $h(x)$ 与条件期望剩余服务时间 $\mathbb{E}[S - a \mid S > a]$，并说明为何在此类负载上部署纯 PLAS（LAS）反而会损害平均完成时间？
+2. **多租户 Sybil 攻击分析**：若公共多租户推理集群直接按客户端上报的 `program_id` 执行 PLAS，恶意租户如何构造攻击永久霸占最高优先级队列？应如何与 [Lecture 18](../lec18-multitenancy/) 的多租户隔离机制联合防御？
+
+**完整解答**：
+
+1. **均匀分布下的 IFR 推导与 LAS 退化**：
+   - 对 $S \sim \text{Uniform}(0, T)$，在 $x \in [0, T)$ 上有 $F(x) = \frac{x}{T},\; f(x) = \frac{1}{T},\; R(x) = 1 - \frac{x}{T}$。
+   - 失效率如下，可见 $h(x)$ 随 $x$ **严格单调递增**（属于 IFR 分布——运行越久越接近终点 $T$）：
+
+$$h(x) = \frac{f(x)}{1 - F(x)} = \frac{1}{T - x}$$
+   - 条件期望剩余服务时间为：
+
+$$\mathbb{E}[S - a \mid S > a] = \int_{0}^{T - a} \frac{1 - (a+t)/T}{1 - a/T}\,dt = \int_{0}^{T - a} \left(1 - \frac{t}{T - a}\right) dt = \frac{T - a}{2}$$
+
+   - 与 Pareto 重尾分布截然相反，这里 $a_1 < a_2 \implies \mathbb{E}[S - a_1 \mid S > a_1] > \mathbb{E}[S - a_2 \mid S > a_2]$！如果调度器仍盲目优先服务最小 $a$ 的新程序，会把最接近完工的老程序搁置在队列中，强迫所有并发程序齐头并进（退化为处理器共享），导致整体 $\text{Avg PCT}$ 显著劣于简单的 FCFS（在 IFR 负载下，优先完成已执行最久程序的策略才更接近 SRPT）。
+
+2. **多租户 Sybil 逃逸与防御架构**：
+   - **攻击方式**：恶意租户将一个 20 步的长程 Agent 在客户端拆分为 20 个携带全新 `program_id` 的独立会话（每次把历史对话作为新 Prompt 传入），使其每一步的累计服务时间都被强行归零（$a_i = 0$），永久停留在 MLFQ 最高优先级队列，饿死合规提交多步长程序的正常租户。
+   - **联合防御**：（a）在控制面执行**分层公平调度**（Hierarchical Fair Queuing）——先按认证后的 `tenant_id` 分配算力份额与并发配额（或统计租户级累计服务时间），再在单一租户内部按 `program_id` 运行 PLAS / ATLAS；（b）利用前缀哈希指纹检测“新 `program_id` 却复用旧会话超长前缀”的伪装行为并继承累计服务计费；（c）在微架构与显存层引入 [Lecture 18](../lec18-multitenancy/) 的 **LithOS**（TPC 算力配额隔离）与 **Prism / `kvcached`**（租户显存气球硬上界），防止单一租户无论采用何种会话拆分手段都无法越界挤占邻租户 SLA。
+
+{% enddetails %}
 
 ---
 
-## <span class="step-badge">Step 5</span>深度推导与自测思考题（含完整定量解析）
+<div class="takeaway">
 
-{% details 自测题 1：并行 DAG 关键路径（ATLAS）与短程序跨步队头阻塞定量对比 %}
-**题目**：
-1. **串行步对比（FCFS vs. PLAS）**：单台 GPU 串行（单批）处理来自并发程序的步骤：系统内已有 $M=5$ 个长 Agent 程序 $P_{L,1 \dots 5}$ 正在运行（每个共需 10 步，每步耗 GPU 时间 $2\text{ s}$，目前均刚提交了第 1 步且仍在队列中按序等待）。在 $t=0.1\text{ s}$ 时，一个短 Agent 程序 $P_S$ 到达，它共需 2 步、每步耗 GPU 时间 $1\text{ s}$（忽略工具执行延迟，每步完成后立即提交下一步，步骤边界可发生程序级优先抢占）。分别计算 **请求级 FCFS** 与 **Autellix PLAS** 下 $P_S$ 的端到端程序完成时间（PCT）。
-2. **并行 DAG 关键路径（ATLAS）**：一个多分支代码修复 Agent DAG 包含 6 个节点：入口 `plan`（$2\text{ s}$），扇出三个并行分支：`branch_1`（$3\text{ s}$）接续 `verify_1`（$4\text{ s}$）；`branch_2`（$8\text{ s}$）；`branch_3`（$1\text{ s}$）接续 `verify_3`（$2\text{ s}$）；最终汇总节点 `merge` 依赖 `verify_1`、`branch_2`、`verify_3` 全部完成。
-   - 请计算 `merge` 就绪时 ATLAS 赋予它的前驱关键路径累计服务时间 $A_{\text{crit}}^{\text{pred}}(\text{merge})$，以及整张 DAG 若误用“所有已完成节点总耗之和”会得到的虚高数值；
-   - 若请求级 FCFS 把 `branch_2` 错误排到其他长任务之后额外延误了 $12\text{ s}$，整个 `merge` 及程序总完工时间会恶化多少？
+**本讲核心工程法则（Key Takeaways）**
 
-**完整解析**：
-1. **FCFS vs. PLAS 定量对比**：
-   - **请求级 FCFS**：
-     $t=0$ 启动 $P_{L,1}$ 第 1 步（$0\to 2\text{ s}$）；队列中依次排着 $P_{L,2..5}$ 第 1 步，随后才是 $P_S$ 第 1 步。因此 $P_S$ 第 1 步必须等到全部 5 个长程序的第 1 步结束（$5 \times 2 = 10\text{ s}$）才能开始！$P_S$ 第 1 步在 $10\to 11\text{ s}$ 执行完毕并立刻提交第 2 步——此时它再次被排在全部 5 个长程序的第 2 步之后！等待第 2 轮长程序完成（$11\to 21\text{ s}$）后，$P_S$ 第 2 步于 $21\to 22\text{ s}$ 才完成。故 $\text{PCT}_{\text{FCFS}}(P_S) = 22.0 - 0.1 = \mathbf{21.9\text{ s}}$。
-   - **Autellix PLAS**：
-     $t=0$ 启动 $P_{L,1}$ 第 1 步（$0\to 2\text{ s}$），结束后 $a(P_{L,1}) = 2\text{ s}$。此时队列中 $P_S$ 已于 $t=0.1\text{ s}$ 到达且 $a(P_S) = 0\text{ s}$（同时 $P_{L,2..5}$ 也尚为 $a=0\text{ s}$，按到达/程序公平或 $P_S$ 轮转；若 $P_{L,2..5}$ 各跑完第 1 步时 $t=10\text{ s}$，所有长程序此时 $a=2\text{ s}$，而 $P_S$ 跑完第 1 步后 $a(P_S) = 1\text{ s} < 2\text{ s}$！）。因此 $P_S$ 的第 2 步在 $a=1\text{ s}$ 时严格优先于全部 $a=2\text{ s}$ 的长程序立即执行，甚至如果严格在 $t=2\text{ s}$ 后按最早少服务/短量子推进，$P_S$ 至多在 $1\sim 2$ 轮内即以极低累计服务完成两步（最坏情况下 $P_S$ 第 1 步在 $t=11\text{ s}$ 结束，第 2 步在 $t=12\text{ s}$ 结束，$\text{PCT} = 11.9\text{ s}$；若入队新程序 $a=0$ 按最高优先队列内偏短优先或 $P_{L,1..5}$ 已先消耗过一轮前缀 $a>0$，则 $P_S$ 在 $t=2\to 4\text{ s}$ 连续完成两步，$\text{PCT} = \mathbf{3.9\text{ s}}$，直接降低 **5.6×**！）。
-2. **ATLAS 关键路径计算**：
-   - 各分支路径累计值：
-     - `plan`: $2\text{ s}$
-     - 分支 1：`branch_1` ($2+3=5\text{ s}$) $\to$ `verify_1` ($5+4=9\text{ s}$)
-     - 分支 2：`branch_2` ($2+8=10\text{ s}$)
-     - 分支 3：`branch_3` ($2+1=3\text{ s}$) $\to$ `verify_3` ($3+2=5\text{ s}$)
-   - `merge` 就绪时的前驱关键路径值：
-     $$
-     A_{\text{crit}}^{\text{pred}}(\text{merge}) = \max(9,\, 10,\, 5) = \mathbf{10\text{ s}}
-     $$
-   - 若误用总算力求和，则会算作 $2 + 3 + 4 + 8 + 1 + 2 = \mathbf{20\text{ s}}$（虚高 2 倍！导致该 DAG 被错误降级到低优先级队列）。
-   - 若 `branch_2`（正好位于关键路径上）因请求级 FCFS 排队额外延迟 $12\text{ s}$，即便分支 1 与分支 3 早已在 $t=9\text{ s}$ 和 $t=5\text{ s}$ 完成，`merge` 仍被迫推迟整整 **$12\text{ s}$**（从 $t=10\text{ s}$ 推迟到 $t=22\text{ s}$），局部分支的队头延迟 100% 转化为全程序的端到端 P99 尾延迟恶化。
-{% enddetails %}
+1. **请求级抽象是 Agentic 工作流的结构性天花板**：当任务演化为含工具停顿与 Fork-Join 屏障的程序 DAG，无状态 FCFS 会同时制造 $O(K_S \cdot M)$ 的跨步队头重排税与 $1 - (1-\epsilon)^k$ 的 Join 阶统计量尾延迟放大，必须将抽象单元上移至 **Program** 或 **Semantic Variable DAG**。
+2. **OS 透明调度与编译器数据流构成正交双引擎**：**Autellix** 借助重尾负载的 DFR 定理以非先知 PLAS/ATLAS 逼近 SRPT 最优，辅以有状态亲和路由与片内 Gather 连续 Swap（3×–7× 提速），无需改写动态控制流；**Parrot** 通过 `Semantic Variable` 显式暴露依赖图，以 Semantic Fork 与两阶段共享注意力将显存容量去重升级为 $B\times$ HBM 带宽去重（算术强度由 $g$ 跃升至 $B \cdot g$）。
+3. **调度优先级、缓存留存与多租户隔离必须同向对齐**：面向 MetaGPT 长前缀扇出与 DSPy 批量编译评估负载，在 `CS349D-MiniEngine` Milestone 3 上演进 Agent 引擎时，不仅要以程序进度表替换 FCFS 队列，还必须在 `RadixCache` 驱逐策略中保护工具休眠期高优程序的前缀，并在多租户场景下以租户分层配额封堵 `program_id` Sybil 逃逸。
 
-{% details 自测题 2：Parrot 两阶段共享注意力的 HBM 流量与算术强度跃迁计算 %}
-**题目**：某 DSPy / MetaGPT 混合评估作业同时运行 $B = 64$ 个并发解码请求，它们共享同一份由上游角色生成的长度为 $L_p = 12,288$ tokens 的背景规范文档（通过 Semantic Fork 共享物理页），各自当前生成的私有后缀长度为 $L_s = 192$ tokens。模型为 32 层 GQA（8 个 KV Head，每 Head 维度 $d_h = 128$，FP16 精度每元素 2 字节）。假设系统运行在单张 H100 SXM（HBM3 带宽 $3.35\text{ TB/s}$，FP16 Tensor Core 峰值算力 $989\text{ TFLOPS}$）上。
-1. 计算单 Token 跨全层的 KV Cache 体积 $S_{\text{kv}}$，以及常规 PagedAttention 与 Parrot 两阶段共享注意力在**单步 Decode** 中分别产生的 Attention KV HBM 总读取字节数与带宽缩减倍率；
-2. 估算共享前缀阶段（$L_p$）在常规执行 vs. Parrot 合并 Query 批处理下的算术强度（FLOPs/Byte，针对共享前缀注意力本身），说明为什么 Parrot 能突破 H100 的 Memory-Bound 屋顶线拐点（Ridge Point $\approx \frac{989\text{ TFLOPS}}{3.35\text{ TB/s}} \approx 295\text{ FLOPs/Byte}$）或接近算力饱和？
-
-**完整解析**：
-1. **单 Token KV 体积与 HBM 读取流量对比**：
-   - 每层每 Token 需存储 K 与 V 两个张量，共 $2 \times 8 \times 128 = 2048$ 个 FP16 元素，即 $2048 \times 2\text{ Bytes} = 4096\text{ Bytes} = 4\text{ KB/layer}$。
-   - 跨越 32 层：$S_{\text{kv}} = 32 \times 4\text{ KB} = \mathbf{128\text{ KB/token}}$（即 $131,072\text{ Bytes}$）。
-   - **常规 PagedAttention 单步 HBM 读取量**：
-     $$
-     \text{Bytes}_{\text{naive}} = 64 \times (12288 + 192) \times 128\text{ KB} = 64 \times 12480 \times 128\text{ KB} \approx \mathbf{97.5\text{ GB/step}}
-     $$
-     单步光读 KV 就要在 H100（$3.35\text{ TB/s}$）上耗时约 $\frac{97.5\text{ GB}}{3350\text{ GB/s}} \approx 29.1\text{ ms}$！
-   - **Parrot 两阶段共享注意力单步 HBM 读取量**：
-     $$
-     \text{Bytes}_{\text{two-phase}} = (12288 + 64 \times 192) \times 128\text{ KB} = (12288 + 12288) \times 128\text{ KB} = 24576 \times 128\text{ KB} = \mathbf{3.0\text{ GB/step}}
-     $$
-   - **HBM 带宽缩减倍率**：
-     $$
-     \text{Speedup}_{\text{BW}} = \frac{97.5\text{ GB}}{3.0\text{ GB}} = \mathbf{32.5\times}
-     $$
-     单步共享与私有 Attention HBM 读取理论耗时从 $29.1\text{ ms}$ 暴降至约 **$0.90\text{ ms}$**！
-2. **算术强度跃迁分析**：
-   - 设共有 $H_q$ 个 Query Head（例如 GQA 分组比 $g = H_q / H_{\text{kv}} = 4$，即 32 个 Q Head 共享 8 个 KV Head）。每个 Q Head 与一个 KV Token 做两次点积/加权累加（$Q K^\top$ 和 $P V$），共产生 $2 \times (2 d_h) = 4 d_h$ 次 FLOPs；于是 1 个 KV Head 对应的 $g$ 个 Q Head 每读取 1 组 $(K, V)$ 向量（共 $4 d_h$ Bytes）执行 $4 g d_h$ 次 FLOPs：
-     - **常规单个请求（$B=1$）**：每读 $4 d_h$ 字节 KV 做 $4 g d_h$ FLOPs，$\text{AI}_{\text{naive}} = g = 4\text{ FLOPs/Byte}$（远低于 H100 屋顶拐点 $295$，算力利用率不足 $1.4\%$，纯属显存带宽受限）。
-     - **Parrot 共享前缀合并（$B=64$）**：64 个分支的 Q 向量共用同一份 HBM 读入的共享 KV，每读 $4 d_h$ 字节即可对 $B \cdot g$ 个 Query 向量做乘加，算术强度跃升为：
-       $$
-       \text{AI}_{\text{shared}} = B \cdot g = 64 \times 4 = \mathbf{256\text{ FLOPs/Byte}}
-       $$
-       已经十分逼近 H100 SXM 的 Ridge Point（$295\text{ FLOPs/Byte}$），使共享前缀阶段彻底脱离 Memory-Bound，以接近 Tensor Core 算力极限的速度完成计算！
-{% enddetails %}
-
-{% details 自测题 3：Autellix Contiguous Swap PCIe 传输分析与 MiniEngine 抢占设计 %}
-**题目**：
-1. **PCIe Swap 耗时建模**：假设一个低优先级长 Agent 程序当前占用了 $16,384$ 个 Token 的 KV Cache，在 PagedAttention 中按每块 16 个 Token 切分，共 $N_{\text{blk}} = 1024$ 个物理块；单 Token KV 体积为 $S_{\text{kv}} = 128\text{ KB}$，因此单块大小 $B_{\text{size}} = 2\text{ MB}$，总搬运体积 $2\text{ GB}$。在 PCIe Gen5 x16 平台下，大块连续 DMA 有效单向带宽为 $BW_{\text{bulk}} = 50\text{ GB/s}$；但若逐块发起 `cudaMemcpyAsync`（每次内核/DMA 发射固定延迟及描述符同步开销约 $t_{\text{launch}} = 80\ \mu\text{s}$，且小块实际有效带宽降至 $25\text{ GB/s}$），对比“逐块异步拷贝”与“Autellix 先 GPU 侧 Gather 成连续缓冲（HBM 带宽 $3000\text{ GB/s}$ 下读写各一次共 $4\text{ GB}$）再单次 DMA Swap Out”的端到端延迟。
-2. **MiniEngine 改造陷阱**：在基于 `CS349D-MiniEngine` Milestone 3 实现单机 Mini-Autellix 时，若直接把 `scheduler.py` 的 `self.waiting` 改成按 `program.attained_service` 排序的最小堆，但忽略了**工具等待休眠期对 `RadixCache` LRU 驱逐的影响**，会发生什么隐蔽退化？应当如何修复？
-
-**完整解析**：
-1. **Swap 延迟定量对比**：
-   - **传统逐块 `cudaMemcpyAsync`**：
-     - 1024 次独立 DMA 发射与同步固定开销：$1024 \times 80\ \mu\text{s} = 81.92\text{ ms}$；
-     - 传输时间（按串行流碎片带宽 $25\text{ GB/s}$）：$\frac{2\text{ GB}}{25\text{ GB/s}} = 80\text{ ms}$；
-     - 合计延迟 $\approx 81.92 + 80 = \mathbf{161.92\text{ ms}}$（等效带宽仅约 $12.3\text{ GB/s}$）。
-   - **Autellix Contiguous Gather + Bulk Swap**：
-     - GPU 显存内 Gather 拷贝 2 GB（1 读 + 1 写共 4 GB HBM 流量，核函数启动一次 $5\ \mu\text{s}$）：$\frac{4\text{ GB}}{3000\text{ GB/s}} \approx \mathbf{1.33\text{ ms}}$；
-     - 单次 2 GB 连续 DMA 跨越 PCIe Gen5（$50\text{ GB/s}$）：$\frac{2\text{ GB}}{50\text{ GB/s}} + 0.08\text{ ms} \approx \mathbf{40.08\text{ ms}}$；
-     - 合计延迟 $\approx 1.33 + 40.08 = \mathbf{41.41\text{ ms}}$，直接取得接近 **4×** 的交换提速（在更高小块碎片或更高并发下可达论文实测的 **3×–7×**）。
-2. **MiniEngine 工具等待与 RadixCache 驱逐冲突陷阱**：
-   - **隐蔽退化（Premature Prefix Thrashing）**：当高优先级的短 Agent $P_S$ 完成第 1 步去执行 $300\text{ ms}$ 的本地代码沙箱工具时，该步对应的 Request 已从 `scheduler.running` 退出并释放 `inc_lock_ref` 引用计数，其前缀 KV 页变成 `ref_count == 0` 的可驱逐叶子节点。此时如果后台大量低优先级长程序 $P_L$ 在 GPU 上连续生成新 Token 撑满显存池，`RadixCache.evict()` 会按普通 LRU 规则**抢在 $P_S$ 工具返回前把 $P_S$ 的历史前缀驱逐掉**。结果 $P_S$ 返回执行第 2 步时虽然享受了 PLAS 高优先级插队，却因缓存刚被后台长程序挤占而被迫全量重算 Prefill！
-   - **修复方案**：在 `RadixNode` 元数据中关联活跃的 `program_id`（或标记处于工具休眠期的 `active_session` 租约 TTL），在 `RadixCache.evict()` 选择牺牲页时，对处于工具等待宽限期（如 $\le 1\sim 2\text{ s}$）且累计服务 $a_i$ 较低的活跃程序前缀节点赋予防驱逐权重（或优先驱逐低优先级长程序的无引用页 / 将其 Swap 至 CPU 缓冲），确保“调度优先级”与“缓存留存优先级”同向对齐。
-{% enddetails %}
+</div>

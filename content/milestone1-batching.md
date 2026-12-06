@@ -1,78 +1,250 @@
-本节对应 Stanford CS349D **Lecture 04（PA 课程实验第 1 讲）**与 **MiniEngine Milestone 1** 官方实战指南，完整覆盖 GCP GPU 虚拟机（T4 / L4）环境搭建、MiniEngine 基础代码库（`core.py`、`sampler.py`、`scheduler.py`、`server.py`、`__main__.py`、`engine.py`、`model.py`）全模块架构与核心源码、基准评测工具（`bench_serving.py`、`bench_accuracy.py`）规格，以及 **Milestone 1：右填充批处理前向（Batched Forward Pass）与迭代级连续批处理（Iteration-Level Continuous Batching）** 的完整任务说明与验收标准。
+本节对应 Stanford CS349D（Spring 2026，*AI Inference Infrastructure*）的 **Lecture 04**（Wed Apr 8：Programming Assignment Meeting 1）与 **MiniEngine Milestone 1**（截止日期：Mon Apr 20，与 [Lecture 07：投机解码](../lec07-speculative-decoding/) 同步）。在理论层面，本里程碑将 [Lecture 05：批处理与迭代级调度](../lec05-batching/) 中的 Roofline 算术强度分析与 Orca 迭代级调度思想直接落地为可运行的推理引擎代码；在工程层面，完整覆盖 **Milestone 1** 任务说明书（`milestones/milestone1.md`）、GCP GPU 虚拟机（NVIDIA T4 / L4）部署指南（`setup-vm/README.md`）、`CS349D-MiniEngine` 全模块源码（`__init__.py`、`__main__.py`、`core.py`、`sampler.py`、`scheduler.py`、`server.py`、`model.py`、`engine.py`、`kv_memory_pool.py`）以及吞吐/精度基准测试套件（`bench_serving.py`、`bench_accuracy.py`）。
 
 ---
 
-## 1. GCP GPU 虚拟机（T4 / L4）环境部署（`setup-vm/README.md`）
+## 1. Milestone 1 任务说明书与系统性能建模（`milestones/milestone1.md`）
 
-在进入代码修改与性能基准测试之前，需要在 Google Cloud Platform（GCP）上申请教育算力抵扣券并配置带 GPU 的虚拟机实例。
+### 1.1 任务目标（Objective）与内存假设边界
 
-### 第一步：申请 GCP 教育优惠券（Claim your GCP Education Credits）
+Milestone 1 的核心目标是将基线（Baseline）的朴素调度器分两阶段升级：
 
-前往优惠券申请页面，填写你的姓名与学校邮箱：
+1. **批处理前向传播**（Batched Forward Pass）：从**一次仅处理单个请求**改造为**在单次 GPU 前向传播中同时批处理多个请求**；
+2. **迭代级（连续）批处理**（Iteration-Level / Continuous Batching）：进一步消除静态批处理的整批等待约束，使新到达的请求无需等待当前运行批次全部排空即可在单步粒度动态加入运行批次。
 
-- **优惠券申请链接**：`https://gcp.secure.force.com/GCPEDU?cid=uux3Hqhg5gw72jUo2afeGBrKmtVmmk9Pko70Zpjren3HkwerIBnW%2FVP4av8adauz/`
+**内存管理边界**：在 Milestone 1 中，所有显存分配均保持**按需动态分配**（on-the-fly）——暂不引入预分配内存池或分页（Paging）机制。KV Cache 仍是由 PyTorch 默认 CUDA 缓存分配器管理的**逐请求连续张量**（contiguous per-request tensors）。显存池化与分页注意力属于 [Milestone 2：分页 KV Cache 与 CUDA Graph](../milestone2-paged-kv/) 的范畴。
+
+### 1.2 背景（Background）与硬件 Roofline 定量建模
+
+基线调度器采取最朴素的串行策略：从等待队列中挑选 1 条请求，完成其 Prefill，再将其 Decode 至生成结束，最后才取下一条请求。在此模式下，GPU 绝大部分时间处于算力闲置状态，因为解码阶段的每次前向传播本质上只是单序列的**矩阵–向量乘法**（GEMV，Matrix-Vector Product）。现代 GPU 的 Tensor Core 专为大规模**矩阵–矩阵乘法**（GEMM，Matrix-Matrix Multiplication）设计；将多条请求合并到单次前向传播中，会把细长的矩阵–向量算子转化为厚实的矩阵–矩阵算子，从而显著抬升硬件算力利用率。
+
+结合课程推荐基准模型 **Qwen3-4B**（$N_{\text{layers}} = 36$、$d_{\text{model}} = 2560$、$d_{\text{ffn}} = 9728$、$H_q = 32$、$H_{\text{kv}} = 8$、$d_h = 128$、BF16 参数量约 $4\text{B}$，权重显存 $2P \approx 8.0\text{ GB}$）与课程 GCP 实验卡（NVIDIA T4 / L4），可以对 Milestone 1 的加速上限做精确的一阶 Roofline 推导：
+
+1. **硬件屋顶线拐点**（Ridge Point）：
+
+$$I_{\text{ridge}} = \frac{F_{\text{peak}}}{B_{\text{mem}}}$$
+
+- **NVIDIA L4**（$24\text{ GB}$ GDDR6，带宽 $B_{\text{mem}} = 300\text{ GB/s}$，BF16 Tensor Core 峰值 $F_{\text{peak}} \approx 121\text{ TFLOPS}$）：$I_{\text{ridge}}^{\text{L4}} \approx 403\text{ FLOPs/Byte}$。
+- **NVIDIA T4**（$16\text{ GB}$ GDDR6，带宽 $B_{\text{mem}} = 300\text{ GB/s}$，FP16 Tensor Core 峰值 $F_{\text{peak}} \approx 65\text{ TFLOPS}$）：$I_{\text{ridge}}^{\text{T4}} \approx 217\text{ FLOPs/Byte}$。
+
+2. **单步解码的权重共享与 KV Cache 访存开销**：在批大小为 $B$、采用右填充对齐到批内最大历史长度 $L_{\max} = \max_{1 \le i \le B} L_i$ 的情况下，单 Token 全 36 层的 KV Cache 体积（BF16 / FP16，$b_{\text{kv}} = 2\text{ B}$）为：
+
+$$\text{Bytes}_{\text{kv/tok}} = 2 \cdot N_{\text{layers}} \cdot H_{\text{kv}} \cdot d_h \cdot b_{\text{kv}} = 2 \times 36 \times 8 \times 128 \times 2\text{ B} = 147{,}456\text{ B} = 144\text{ KiB/token}$$
+
+一次批处理 Decode 前向的线性层算术强度 $I_{\text{linear}}(B) \approx B\text{ FLOPs/Byte}$。在 $B = 16 \ll I_{\text{ridge}}$ 时，系统仍完全处于**显存带宽受限区**，单步理论延迟由显存搬运总量决定：
+
+$$T_{\text{step}}(B, L_{\max}) \approx \frac{\overbrace{2P}^{\text{模型权重（跨请求共享）}} + \overbrace{B \cdot L_{\max} \cdot \text{Bytes}_{\text{kv/tok}}}^{\text{填充后全批 KV 读取}} + \overbrace{\Delta_{\text{pad/cat}}(B, L_{\max})}^{\text{M1 填充/拼接额外拷贝}}}{B_{\text{mem}}}$$
+
+以 `bench_serving.py` 验证配置（`--input-len 512 --output-len 256`，单请求最大上下文 $L_{\max} \approx 768$）为例：
+- 当 $B = 1$ 时，单步访存约 $8.0\text{ GB} + 0.11\text{ GB} = 8.11\text{ GB}$，每步仅产出 1 个 Token；
+- 当 $B = 16$ 时，权重仍只读取一次（$8.0\text{ GB}$），全批 KV 读取约 $16 \times 768 \times 144\text{ KiB} \approx 1.77\text{ GB}$，但 Milestone 1 在每步需要执行逐层 `F.pad`、`torch.cat` 堆叠、模型内再次 `torch.cat` 追加新 Token、前向后再切片 `torch.cat` 提取真实 KV，以及 16 次独立的逐请求采样（含 `.item()` GPU–CPU 同步）。叠加 Python 调度与张量分配开销后，最终在 `concurrency = 16` 处录得的端到端吞吐加速比落在 **5–7×** 区间，与模型预期吻合。
+
+### 1.3 Part A：带填充的批处理前向传播（Batched Forward Pass）
+
+#### 需要修改的三处核心模块
+
+1. **Scheduler**（`miniengine/scheduler.py`）：不再把单条请求从头跑到尾，而是从等待队列 `waiting` 中准入最多 `max_running` 条请求，对每条请求分别执行 Prefill（仍逐条执行），随后在单次批处理前向传播中**同时对所有正在运行的请求执行 Decode**。
+2. **Engine**（`miniengine/engine.py`）：新增 `batched_decode(requests)` 方法，依次完成：
+   - 堆叠每条请求上一步生成的最后一个 Token，得到形状 `(batch, 1)` 的 `input_ids`；
+   - 将各请求的 KV Cache 填充对齐至当前批内的最大缓存长度 `max_cache_len`；
+   - 构造注意力掩码（Attention Mask）以屏蔽填充位置；
+   - 执行一次批处理模型前向传播；
+   - 提取每条请求真实的 KV Cache（真实历史前缀 + 新生成的 Token）并采样下一个 Token。
+3. **Model**（`miniengine/model.py`）：将可选参数 `attention_mask` 沿着 `Attention → TransformerBlock → TransformerModel → CausalLM` 调用链透传。当提供了 `attention_mask` 时，传入 `F.scaled_dot_product_attention(attn_mask=...)`；当为 `None` 时，回退至原有的 `is_causal` 逻辑。
+
+#### 四项关键技术细节
+
+**1. 填充几何与注意力掩码构造（Padding）**
+
+假设当前批次包含 3 条请求，各自历史缓存长度为 $L = [100, 200, 150]$，则 $L_{\max} = 200$。在序列维（`dim=2`）右侧将所有 KV Cache 零填充至 `200`。进入 `Attention.forward` 后，模型把本步新计算的 1 个 Token 的 K/V 追加到末尾，总 KV 长度变为 $L_{\max} + 1 = 201$。因此注意力掩码张量的形状必须是 `(batch, 1, 1, 201)`（广播至全部 `num_heads` 个查询头与 `q_len = 1`），精确掩盖每条请求从自身真实长度 $L_i$ 到 $L_{\max}$ 之间的填充空洞：
+
+$$M_{i, 0, 0, j} = \begin{cases} 0, & 0 \le j < L_i \quad \text{（真实历史 KV）} \\ -\infty, & L_i \le j < L_{\max} \quad \text{（右填充空洞，必须屏蔽）} \\ 0, & j = L_{\max} \quad \text{（本步新拼接 Token，必须可见）} \end{cases}$$
+
+其张量内存排布与掩码对应关系如下：
+
+```text
+索引位置 j:      0 ........... 99 | 100 ......... 149 | 150 ......... 199 |  200 (new)
+                 ──────────────────┼───────────────────┼───────────────────┼────────────
+Req 0 (L=100):  [  真实历史 KV (0)  ][   零填充 (-inf)   ][   零填充 (-inf)   ][ 新 KV (0) ]
+Req 1 (L=200):  [            真实历史 KV (0)                                ][ 新 KV (0) ]
+Req 2 (L=150):  [        真实历史 KV (0)                ][   零填充 (-inf)   ][ 新 KV (0) ]
+                                                                             ▲
+                                              拼接新 Token 后处于索引 -1（即 200），掩码为 0
+```
+
+**2. RoPE 位置编码正确性（RoPE Correctness）**
+
+每条请求的 `position_ids` 必须是其**自身的真实缓存长度** $L_i$（上例中为 `[[100], [200], [150]]`），**绝不能**填成统一填充后的 `max_cache_len`（`200`）。原因在于：
+- 历史缓存中位置 $p \in [0, L_i)$ 的键向量 $k_p$ 在此前生成时已经施加了正确的旋转矩阵 $R_{\Theta, p}$；
+- 当本步查询向量使用真实位置 $L_i$ 施加旋转矩阵 $R_{\Theta, L_i}$ 时，二者内积满足 RoPE 相对位置不变性：
+
+$$\left(R_{\Theta, L_i} \mathbf{q}_{L_i}\right)^\top \left(R_{\Theta, p} \mathbf{k}_p\right) = \mathbf{q}_{L_i}^\top R_{\Theta, p - L_i} \mathbf{k}_p$$
+
+- 填充区间 $j \in [L_i, L_{\max})$ 的注意力分数在 Softmax 前被加上 $-\infty$，归一化权重严格为 $0$，因此填充槽位里的数值与位置编码完全不参与加权求和。
+
+**3. 前向传播后的 KV 提取（KV Extraction After Forward）**
+
+模型前向返回的 `new_kv_caches` 每层张量形状为 `(batch, kv_heads, max_cache_len + 1, head_dim)`，中间夹杂了零填充片段。对于真实历史长度为 $L_i$ 的第 $i$ 条请求，必须沿序列维截取两段并重新拼接：
+- 真实历史部分：`k_full[:, :, :L_i, :]`（长度为 $L_i$）
+- 本步新增 Token：`k_full[:, :, -1:, :]`（长度为 $1$）
+
+拼接后的张量长度为 $L_i + 1$，彻底剥离中间空洞并写回 `req.kv_cache`。若忘记剥离，空洞会被永久保留进下一步的 `cache_len` 中，导致后续所有步的 RoPE 位置与注意力计算全部错位。
+
+**4. Prefill 保持非批处理（Prefill Stays Unbatched）**
+
+不同请求的 Prompt 长度差异极大，若在无分页内存池的前提下做批处理 Prefill，需要构造复杂的二维变长因果+填充掩码，并在短 Prompt 上浪费大量矩阵乘法算力。另一方面，单条 Prompt 自身已具备 $S \gg 1$ 个 Token，单次 Prefill 本身就是高算术强度的 GEMM 且属于每条请求的一次性开销；而真正决定服务吞吐上限的是反复执行数百步的 Decode 阶段。因此 Milestone 1 保持 Prefill 逐条执行，将批处理精力聚焦在 Decode 阶段（变长无填充的 Packed Batched Prefill 将在 [Milestone 2](../milestone2-paged-kv/) 中随 FlashAttention Varlen / FlashInfer 引入）。
+
+#### 预期性能提升（Expected Improvement）
+
+在并发度 `concurrency = 16` 时，批处理 Decode 应当比基线快 **5–7×**，因为模型中所有线性层（QKV 投影、O 投影、SwiGLU MLP）现在每次处理的是 `(16, ...)` 批量矩阵，而非 16 次独立的 `(1, ...)` 向量调用。
+
+### 1.4 Part B：迭代级连续批处理（Continuous Batching / Iteration-Level Batching）
+
+#### 调度器 `step()` 两阶段改造
+
+将调度器的单步迭代函数 `step()`（在代码库中对应 `_step_batched()`）重构为两阶段循环：
+
+1. **Phase 1（准入与 Prefill）**：在 `len(self.running) + len(to_prefill) < self.max_running` 约束下，从 `waiting` 队首准入新请求并逐条执行 `prefill()`。若首 Token 尚未触发终止条件，将其追加进 `self.running`；
+2. **Phase 2（全量 Batched Decode）**：对**所有**正在运行的请求（包含刚刚在 Phase 1 完成 Prefill 的新请求）执行单次 `batched_decode()` 前向传播；
+3. **即时退役与槽位释放**：凡是在本步达到 `max_new_tokens` 或生成停止符（Stop Token）的请求，立即从 `self.running` 移除并释放其 KV Cache；空出的并发槽位在**紧接着的下一次 `step()`** 立即可被等待队列中的新请求填补。
+
+这意味着运行批次的成员构成在**每一次迭代**都会动态演化——新请求刚结束 Prefill 就能在同一 `step()` 内无缝合流进 Decode 批次，已完成请求的槽位也在下一 `step()` 瞬间释放，没有任何请求需要等待整批排空。
+
+#### 为什么迭代级批处理至关重要
+
+对比**静态批处理**（Static Batching）与**迭代级连续批处理**（Continuous Batching）在变长生成负载下的时间线：
+
+```text
+【静态批处理 Static Batching：整批被最长请求锁死】
+Slot 0 (Req A, out=4):  [P][D][D][D][─────── 空置气泡 Bubble ───────]  │ 直到全批结束才接新请求
+Slot 1 (Req B, out=10): [P][D][D][D][D][D][D][D][D][D]                │
+Slot 2 (Req C, out=6):  [P][D][D][D][D][D][─── 空置气泡 Bubble ───]    │
+Slot 3 (Req D, out=3):  [P][D][D][───────── 空置气泡 Bubble ─────────] │
+
+【迭代级连续批处理 Continuous Batching：槽位在下一 step() 立即重填】
+Slot 0: [P_A][D][D][D] │ [P_E][D][D][D][D][D] │ [P_H][D]...
+Slot 1: [P_B][D][D][D][D][D][D][D][D][D]      │ [P_I][D]...
+Slot 2: [P_C][D][D][D][D][D] │ [P_G][D][D][D][D]...
+Slot 3: [P_D][D][D]    │ [P_F][D][D][D][D][D][D][D]...
+```
+
+若以 $O_i$ 表示批次内第 $i$ 条请求的输出长度，静态批处理的理论槽位浪费比例（Bubble Ratio）为：
+
+$$\text{Bubble}_{\text{static}} = 1 - \frac{\frac{1}{B}\sum_{i=1}^{B} O_i}{\max_{1 \le i \le B} O_i}$$
+
+在 `bench_serving.py` 默认配置 `--randomness 0.5`（输出长度在 $[O/2, O]$ 均匀分布）、$B = 16$ 时，样本均值为 $0.75 O$，最大值期望为 $\left(0.5 + 0.5 \cdot \frac{B}{B+1}\right) O \approx 0.971 O$，静态批处理将白白浪费约 **$22.7\%$** 的有效槽位；若 `--randomness 0.0`（$[1, O]$ 均匀分布），空置率更是攀升至 **$47\%$** 左右。迭代级批处理直接带来三大核心收益：
+
+- **降低首字延迟（TTFT，Time-to-First-Token）**：新到达请求无需等待旧批最长请求结束，排队时间大幅缩短；
+- **消除 GPU 空闲时间（GPU Idle Time）**：只要等待队列仍有请求，运行批次始终贴近 `max_running` 满载；
+- **压低尾延迟（Tail Latency）**：短生成请求完成后立即返回流式终帧并释放槽位，不再被同批长生成请求“绑架”。
+
+> **细微行为与后续演进注记**：在 Milestone 1 的 `_step_batched()` 中，新准入请求在 Phase 1 完成 Prefill 产出第 1 个 Token 后，会直接进入同一轮 `step()` 的 Phase 2，因此它在单次 `step()` 内会连续产出第 1 和第 2 个 Token。此外，当突发多个长 Prompt 同时到达时，Phase 1 逐条串行 Prefill 仍会拉长存量 Decode 请求的该步间隔（即 **Prefill–Decode 干扰**），这一结构性瓶颈将在 [Lecture 06：PD 分离与混批](../lec06-disaggregation/) 和 [Milestone 3：分块 Prefill 与 Radix 前缀缓存](../milestone3-chunked-radix/) 中通过 Chunked Prefill 解决。
+
+### 1.5 验证命令、验收指标与修改文件清单（Validation & Files to Modify）
+
+使用配套的服务基准测试脚本验证加速效果（同时应搭配 `bench_accuracy.py` 做精度回归）：
+
+```bash
+# Start the server
+python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507 --dtype bfloat16
+
+# Run benchmark
+python -m benchmark.bench_serving --input-len 512 --output-len 256 --concurrencies 1,4,8,16
+```
+
+> **模式标志提醒**：在课程完整参考代码中，`--mode` 默认值为 `paged`（Milestone 2）；进行 Milestone 1 基线与连续批处理对比实验时，需分别显式传入 `--mode baseline` 与 `--mode batched`。若实验机为 NVIDIA T4（Turing 架构，无原生 BF16 Tensor Core），应改用 `--dtype float16`。
+
+**与 Baseline 对比的核心验收指标**：
+
+| 指标（Metric） | 观测重点与验收标准（Where to look） |
+| :--- | :--- |
+| **Generation throughput (tok/s)** | 应随并发度显著扩展，在 `conc=16` 时达到基线的 **5–7×** |
+| **TTFT p50** | 应与基线持平或略优（连续批处理显著减少队头等待） |
+| **Completion latency p50** | 在较高并发下应大幅下降 |
+
+**Milestone 1 需修改的文件清单**：
+
+| 文件（File） | 修改内容（Changes） |
+| :--- | :--- |
+| `miniengine/model.py` | 为 `Attention`、`TransformerBlock`、`TransformerModel`、`CausalLM` 的 `forward` 方法添加 `attention_mask` 参数 |
+| `miniengine/engine.py` | 新增 `batched_decode()` 方法 |
+| `miniengine/scheduler.py` | 重写 `step()`（即实现 `_step_batched()`）以支持批处理与迭代级连续批处理 |
+
+---
+
+## 2. GCP GPU 虚拟机环境配置指南（`setup-vm/README.md`）
+
+开始基准评测与代码改造前，需按官方 `setup-vm/README.md` 流程在 Google Cloud Platform（GCP）上申请课程教育算力额度并创建 GPU 虚拟机实例。
+
+### Step 1：申请 GCP 教育算力额度（Claim your GCP Education Credits）
+
+访问教育优惠券申请页面，填写姓名与学校邮箱以获取抵扣码：
+
+- **优惠券申请链接**：https://gcp.secure.force.com/GCPEDU?cid=uux3Hqhg5gw72jUo2afeGBrKmtVmmk9Pko70Zpjren3HkwerIBnW%2FVP4av8adauz/
 
 ![优惠券申请表单：填写姓名与学校邮箱以领取 GCP 教育抵扣券](/assets/images/01-coupon-request.png)
 
-### 第二步：兑换教育额度（Apply the Credits）
+### Step 2：兑换教育额度（Apply the Credits）
 
-前往 GCP 教育额度兑换页面，输入收到的优惠券代码：
+前往 GCP 教育额度兑换页面，填入邮件收到的优惠券代码完成账单绑定：
 
-- **额度兑换页面**：`https://console.cloud.google.com/education`
+- **额度兑换页面**：https://console.cloud.google.com/education
 
 ![GCP 教育额度兑换界面：输入收到的 Coupon Code 完成绑定](/assets/images/02-credit-application.png)
 
-### 第三步：创建带 GPU 的虚拟机实例（Create a VM with GPU）
+### Step 3：创建 GPU 虚拟机实例（Create a VM with GPU）
 
-按如下推荐配置创建 Compute Engine 虚拟机实例：
+在 Compute Engine 中按以下规格创建虚拟机实例：
 
-- **区域（Region）**：`us-central1`（其他支持目标 GPU 的区域亦可）
-- **可用区（Zone）**：任意（any）
-- **GPU 型号（GPU type）**：NVIDIA T4 或 **NVIDIA L4**（后续里程碑统一以 L4 24 GB 作为评测基准）
-- **GPU 数量（Number of GPUs）**：`1`
-- **机器类型（Machine type）**：推荐 `highmem` 实例（主机内存 **> 20 GB**），以满足模型权重加载时的内存开销需求
-- **供货模式（Provisioning model）**：建议选择 **Spot（抢占式）** 以获得更高的 GPU 可用性与更低费率
-- **磁盘（Disk）**：推荐 **100 GB** 存储空间（用于存放模型权重分片、数据集与虚拟环境）
-- **镜像（Image）**：推荐使用 **Deep Learning VM Image** 以简化 CUDA 与驱动配置
+- **区域**（Region）：`us-central1`（其他支持目标 GPU 的区域同样可行）
+- **可用区**（Zone）：任意（any）
+- **GPU 型号**（GPU type）：NVIDIA T4 或 **NVIDIA L4**
+- **GPU 数量**（Number of GPUs）：`1`
+- **机器类型**（Machine type）：推荐选择 `highmem` 实例（宿主机内存 **> 20 GB**），避免模型权重加载与分词/数据集缓存引发主机 OOM
+- **供货模式**（Provision）：选择 **Spot**（抢占式实例）以获得更好的 GPU 库存可用性与更低成本
+- **磁盘**（Disk）：推荐 **100 GB** 存储空间（存放 HuggingFace 模型权重分片、WildChat/MMLU 数据集与 Python 环境）
+- **系统镜像**（Image）：推荐 **Deep Learning VM Image**（预装 NVIDIA 驱动、CUDA 工具链与常用科学计算库，大幅简化环境初始化）
 
-> **配额提示（Note）**：新项目可能需要先申请提升 GPU 配额（`GPUs (all regions)`：`0/0 → 1`）。该配额申请通常会自动审批，耗时仅需数分钟。
+> **GPU 配额提示（Note）**：新建 GCP 项目默认 GPU 配额可能为 `0`，需要先在 IAM & Admin → Quotas 中申请提升 `GPUs (all regions)` 配额（`0/0 → 1`）。该申请通常由系统自动审批，仅需数分钟即可生效。
 
-![VM 配置界面：选择 NVIDIA T4 / L4 GPU、1 块 GPU 及 Spot 实例配置](/assets/images/03-vm-configuration.png)
+![VM 配置界面：选择 NVIDIA T4 / L4 GPU、1 块 GPU 与 Spot 供货模式](/assets/images/03-vm-configuration.png)
 
 ![VM 存储与系统镜像配置：选择 Deep Learning 镜像与 100 GB 启动盘](/assets/images/04-vm-image.png)
 
+| GPU 型号 | 架构与算力代际 | 显存容量与带宽 | 数据精度支持 | 课程里程碑适配建议 |
+| :--- | :--- | :--- | :--- | :--- |
+| **NVIDIA T4** | Turing（SM 7.5） | $16\text{ GB}$ GDDR6 / $300\text{ GB/s}$ | FP16 Tensor Core（无原生 BF16） | 可完成 Milestone 1（须传 `--dtype float16`）；M2 的 FlashAttention-2 需要 SM 8.0+ |
+| **NVIDIA L4** | Ada Lovelace（SM 8.9） | $24\text{ GB}$ GDDR6 / $300\text{ GB/s}$ | 原生 BF16 / FP16 / FP8 | **全里程碑官方基准卡**，完整支持 `--dtype bfloat16`、FlashAttention-2 与 FlashInfer |
+
 ---
 
-## 2. MiniEngine 代码库总览与快速上手（`README.md` & `pyproject.toml`）
+## 3. MiniEngine 架构总览、依赖与快速启动（`README.md` & `pyproject.toml`）
 
-**MiniEngine** 是一个面向教学的极简 LLM 服务引擎，灵感来源于 [mini-sglang](https://github.com/sgl-project/mini-sglang)。引擎对外提供兼容 OpenAI 的 HTTP API，其架构设计使**调度器（Scheduler）**成为贯穿系列实验的核心优化目标。
+**MiniEngine** 是一个面向教学的极简 LLM 推理服务引擎，设计灵感源自 [mini-sglang](https://github.com/sgl-project/mini-sglang)。引擎对外暴露兼容 OpenAI 规范的 HTTP API，并刻意将**调度器**（Scheduler）解耦为贯穿四个里程碑的核心优化靶点。
 
-### 2.1 系统架构与模块分工
+### 3.1 系统架构与模块分工
 
 ```text
 ┌──────────┐     ┌─────────────┐     ┌───────────┐
-│  Client  │────▶│ HTTP Server │────▶│ Scheduler │
-│(curl/py) │◀────│  (FastAPI)  │◀────│  (Thread) │
+│  Client   │────▶│  HTTP Server │────▶│ Scheduler  │
+│ (curl/py) │◀────│  (FastAPI)   │◀────│  (Thread)  │
 └──────────┘     └─────────────┘     └─────┬─────┘
                                            │
                                      ┌─────▼─────┐
-                                     │   Engine  │
-                                     │(HF Model) │
+                                     │   Engine   │
+                                     │ (HF Model) │
                                      └───────────┘
 ```
 
-| 模块 | 文件路径 | 核心职责 |
+| 模块 | 文件路径 | 职责说明 |
 | :--- | :--- | :--- |
 | **core** | `miniengine/core.py` | 核心数据结构：`Request`、`SamplingParams`、`TokenOutput`、`RequestStatus` |
 | **model** | `miniengine/model.py` | 纯 PyTorch 裸写的 Qwen3 模型（GQA + QK-Norm + RoPE + SwiGLU），直接加载 HuggingFace safetensors 权重 |
-| **engine** | `miniengine/engine.py` | 封装 `model.CausalLM`——负责分词、Prefill、单请求与批处理 Decode |
-| **sampler** | `miniengine/sampler.py` | GPU 端采样：Top-k / Top-p（Nucleus）/ Temperature / Repetition Penalty |
+| **engine** | `miniengine/engine.py` | 封装 `model.CausalLM`——负责分词、Prefill、单请求 Decode 与批处理 Decode（以及后续 M2 的分页推理与 CUDA Graph） |
+| **sampler** | `miniengine/sampler.py` | Top-k / Top-p / Temperature / Repetition Penalty 采样 |
 | **scheduler** | `miniengine/scheduler.py` | 请求调度主循环（**核心优化靶点**） |
-| **server** | `miniengine/server.py` | 兼容 OpenAI API 的 FastAPI 服务器，支持 SSE 流式输出 |
+| **server** | `miniengine/server.py` | 兼容 OpenAI API 的 FastAPI 服务器，支持 SSE 流式推送 |
 
-### 2.2 依赖规格（`pyproject.toml`）与快速启动
-
-`pyproject.toml` 定义了最低 Python 版本（`>=3.10`）、核心运行时依赖与可选基准测试依赖：
+### 3.2 项目依赖规格（`pyproject.toml`）
 
 ```toml
 [build-system]
@@ -103,18 +275,21 @@ bench = [
 
 [project.scripts]
 miniengine = "miniengine.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
 ```
 
-安装与快速冒烟测试命令：
+### 3.3 快速启动（Quick Start）
 
 ```bash
-# 以可编辑模式安装（修改源码即时生效）
+# Install
 pip install -e .
 
-# 启动服务（首次运行会自动从 HuggingFace 下载模型权重）
+# Launch (downloads model on first run)
 python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507
 
-# 使用 curl 发送流式对话请求进行测试
+# Test with curl
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
@@ -127,21 +302,63 @@ curl http://localhost:8000/v1/chat/completions \
 
 ---
 
-## 3. Starter Codebase 核心模块源码精解
+## 4. 全模块源码精解（一）：入口、数据结构、采样器、调度器与服务层
 
-为确保后续里程碑改造时做到“零盲区”，本节完整解析并保留 MiniEngine 核心模块的源码结构与关键实现。
+为使后续四个里程碑的迭代改造做到完全透明，本节与第 5、6 节完整保留并逐行解析 MiniEngine 的全部核心源码。
 
-### 3.1 包入口与 CLI 启动器（`__init__.py` & `__main__.py`）
+### 4.1 包入口与 CLI 启动装配（`__init__.py` & `__main__.py`）
 
-`miniengine/__init__.py` 声明版本号 `__version__ = "0.1.0"`。`miniengine/__main__.py` 负责解析命令行参数、实例化 `Engine` 与 `Scheduler`、绑定 `server` 模块全局对象，并在后台启动调度器线程后拉起 `uvicorn`：
+`miniengine/__init__.py` 仅定义包描述与版本号：
 
 ```python
+"""MiniEngine - A minimal LLM serving engine for educational purposes."""
+
+__version__ = "0.1.0"
+```
+
+`miniengine/__main__.py` 是命令行入口，统一承接 Milestone 1（`baseline` / `batched`）与 Milestone 2（`paged` / `torch_compile` / `cuda_graph`）的全部启动参数，并在启动 `uvicorn` HTTP 服务前完成 `Engine`、`Scheduler` 与 `server` 模块全局引用的装配及调度器后台线程的拉起：
+
+```python
+"""
+CLI entry point — launch the MiniEngine server.
+
+Usage:
+    # Milestone 1 baseline
+    python -m miniengine --model Qwen/Qwen3-8B --mode batched
+
+    # Milestone 2: paged + torch.compile
+    python -m miniengine --model Qwen/Qwen3-8B \
+        --mode paged --mem-fraction-static 0.85 \
+        --page-size 32 --torch-compile
+
+    # Plus extra-credit CUDA graphs
+    python -m miniengine --model Qwen/Qwen3-8B \
+        --mode paged --mem-fraction-static 0.85 \
+        --page-size 32 --torch-compile \
+        --cuda-graph --cuda-graph-batch-sizes 1,2,4,8,16,32
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+
+import torch
+import uvicorn
+
+from miniengine.engine import Engine, ATTENTION_BACKENDS
+from miniengine.scheduler import Scheduler
+from miniengine import server as srv
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="miniengine",
         description="Minimal LLM serving engine",
     )
-    p.add_argument("--model", type=str, required=True, help="HuggingFace model id or local path")
+    p.add_argument(
+        "--model", type=str, required=True, help="HuggingFace model id or local path"
+    )
     p.add_argument("--host", type=str, default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument(
@@ -166,20 +383,165 @@ def parse_args() -> argparse.Namespace:
         "batched (iteration-level batching, milestone 1), "
         "or paged (paged KV + flash_attn varlen, milestone 2)",
     )
-    # 后续还包括 M2 分页内存池与 CUDA Graph 参数：
-    # --page-size (default 256), --attention-backend (default "flashinfer"),
-    # --flashinfer-workspace-mb (default 128), --mem-fraction-static,
-    # --kv-pool-gb, --activation-reserve-gb (default 4.0), --max-position (default 16384),
-    # --torch-compile, --cuda-graph, --cuda-graph-batch-sizes ("1,2,4,8,16,32"),
-    # --cuda-graph-max-pages (default 32)
+
+    # ── Milestone-2 paged-mode flags ───────────────────────────────────
+    p.add_argument(
+        "--page-size",
+        type=int,
+        default=256,
+        help="paged: tokens per KV page.  flashinfer (default backend) "
+        "works with any page size, including small ones (16, 32).  "
+        "flash_attn 2.x typically requires page_size %% 256 == 0.",
+    )
+    p.add_argument(
+        "--attention-backend",
+        type=str,
+        default="flashinfer",
+        choices=list(ATTENTION_BACKENDS),
+        help="paged: attention kernel backend.  flashinfer (default) "
+        "supports any page size and has a tensor-core decode kernel; "
+        "flash_attn varlen is battle-tested but requires "
+        "page_size %% 256 == 0 in standard builds.",
+    )
+    p.add_argument(
+        "--flashinfer-workspace-mb",
+        type=int,
+        default=128,
+        help="paged: scratch buffer size for flashinfer wrappers (MB)",
+    )
+    p.add_argument(
+        "--mem-fraction-static",
+        type=float,
+        default=None,
+        help="paged: fraction of total GPU memory pre-allocated for static "
+        "tensors (model weights + KV pool).  Pool capacity is derived from "
+        "this; e.g. 0.85 leaves ~15%% for activations.",
+    )
+    p.add_argument(
+        "--kv-pool-gb",
+        type=float,
+        default=None,
+        help="paged: explicit KV-pool size in GB (overrides --mem-fraction-static)",
+    )
+    p.add_argument(
+        "--activation-reserve-gb",
+        type=float,
+        default=4.0,
+        help="paged: fallback VRAM held back from the pool for forward "
+        "activations when neither --mem-fraction-static nor --kv-pool-gb "
+        "is set",
+    )
+    p.add_argument(
+        "--max-position",
+        type=int,
+        default=16384,
+        help="paged: max RoPE position; cos/sin tables are sized at engine init",
+    )
+
+    # ── Milestone-2 accelerator flags (additive) ───────────────────────
+    p.add_argument(
+        "--torch-compile",
+        action="store_true",
+        help="Enable torch.compile on per-layer MLP and RMSNorm sub-modules",
+    )
+    p.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Capture decode CUDA graphs at fixed batch sizes (requires --mode paged)",
+    )
+    p.add_argument(
+        "--cuda-graph-batch-sizes",
+        default="1,2,4,8,16,32",
+        help="paged: comma-separated bucket batch sizes to capture",
+    )
+    p.add_argument(
+        "--cuda-graph-max-pages",
+        type=int,
+        default=32,
+        help="paged: max KV pages per sequence the captured graph supports",
+    )
     return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-8s %(name)s  %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logger = logging.getLogger("miniengine")
+
+    dtype = getattr(torch, args.dtype)
+    logger.info(
+        "Initializing engine  model=%s  dtype=%s  mode=%s",
+        args.model,
+        args.dtype,
+        args.mode,
+    )
+
+    bs_list = (
+        [int(x) for x in args.cuda_graph_batch_sizes.split(",") if x.strip()]
+        if args.cuda_graph
+        else None
+    )
+
+    engine = Engine(
+        model_path=args.model,
+        dtype=dtype,
+        device=args.device,
+        mode=args.mode,
+        torch_compile=args.torch_compile,
+        cuda_graph=args.cuda_graph,
+        page_size=args.page_size,
+        mem_fraction_static=args.mem_fraction_static,
+        kv_pool_gb=args.kv_pool_gb,
+        activation_reserve_gb=args.activation_reserve_gb,
+        max_position=args.max_position,
+        cuda_graph_batch_sizes=bs_list,
+        cuda_graph_max_pages=args.cuda_graph_max_pages,
+        attention_backend=args.attention_backend,
+        flashinfer_workspace_mb=args.flashinfer_workspace_mb,
+    )
+    sched = Scheduler(engine=engine, max_running=args.max_running, mode=args.mode)
+
+    # Wire up the server module globals
+    srv.engine = engine
+    srv.scheduler = sched
+    srv.model_id = args.model
+
+    # Start scheduler background thread
+    sched.start()
+
+    logger.info("Starting server on %s:%d", args.host, args.port)
+    try:
+        uvicorn.run(srv.app, host=args.host, port=args.port, log_level="info")
+    finally:
+        sched.stop()
+
+
+if __name__ == "__main__":
+    main()
 ```
 
-### 3.2 核心数据结构（`miniengine/core.py`）
+### 4.2 核心数据结构（`miniengine/core.py`）
 
-所有请求在系统中的流转路径为：`Client request → Server → Scheduler → Engine → Scheduler → Server → Client response`。`core.py` 完整源码如下：
+全系统数据流严格遵循：`Client request → Server → Scheduler → Engine → Scheduler → Server → Client response`。`core.py` 定义了跨层共享的不可变/可变状态模型，其设计刻意保持对底层 KV 存储模式（连续张量 vs. 分页表）无感知——在分页模式下，页表状态留在 `Engine._paged_state` 内部，确保 `Request` 接口跨里程碑稳定。
 
 ```python
+"""
+Core data structures for the serving engine.
+
+These structures flow through the entire system:
+  Client request → Server → Scheduler → Engine → Scheduler → Server → Client response
+
+Key types:
+  - SamplingParams: controls token generation (temperature, top_k, top_p, etc.)
+  - Request: tracks the full lifecycle of a single generation request
+  - TokenOutput: a single streamed token delivered to the client
+"""
+
 import queue
 import time
 from dataclasses import dataclass, field
@@ -190,8 +552,8 @@ from typing import Any
 class RequestStatus(Enum):
     """Lifecycle states for a generation request."""
 
-    WAITING = auto()   # Queued, not yet scheduled
-    RUNNING = auto()   # Actively being prefilled or decoded
+    WAITING = auto()  # Queued, not yet scheduled
+    RUNNING = auto()  # Actively being prefilled or decoded
     FINISHED = auto()  # Generation complete
 
 
@@ -230,8 +592,14 @@ class Request:
     # Streaming output channel — scheduler pushes, server consumes
     token_queue: queue.Queue = field(default_factory=queue.Queue)
 
-    # Milestone 3 perf counters (set by scheduler; read by server)
+    # ── Milestone 3 perf counters (set by scheduler; read by server) ───
+    # Number of prompt tokens served from the radix prefix cache.  Stays
+    # 0 when the cache is disabled or the lookup missed.  Surfaced in
+    # the response's ``usage`` block so clients can record per-request
+    # cache effectiveness.
     cache_hit_tokens: int = 0
+
+    # ── Derived properties ─────────────────────────────────────────────
 
     @property
     def num_input_tokens(self) -> int:
@@ -255,11 +623,25 @@ class TokenOutput:
     finished: bool
 ```
 
-### 3.3 GPU 端 Token 采样器（`miniengine/sampler.py`）
+### 4.3 GPU 端 Token 采样器（`miniengine/sampler.py`）
 
-`sampler.py` 接收形状为 `(1, vocab_size)` 的末位置 logits 张量，依次执行重复惩罚（Repetition Penalty）、贪婪解码（`temperature == 0`）、温度缩放、Top-k 截断、Top-p（Nucleus）核过滤以及多项式采样（`torch.multinomial`），最终通过 `.item()` 返回单个 Python `int`：
+`sampler.py` 接收形状为 `(1, vocab_size)` 的 GPU logits 张量，串联执行五道变换并返回单个 Python `int`：
+
+1. **重复惩罚**（Repetition Penalty，当 `penalty != 1.0`）：对已在 `output_ids` 中出现过的 Token 得分 $s_v$ 执行分段压缩——正得分除以 $p$，负得分乘以 $p$（$s'_v = s_v / p$ 若 $s_v > 0$，否则 $s'_v = s_v \cdot p$），保证正负值均向概率下降方向移动；
+2. **贪婪解码**（`temperature == 0`）：直接 `argmax` 返回确定性最高分 Token（基准测试 `bench_serving.py` 与 `bench_accuracy.py` 均使用 `temperature=0`）；
+3. **温度缩放**：$z_v \leftarrow z_v / T$；
+4. **Top-$k$ 过滤**：保留前 $k$ 大 logit，其余置 $-\infty$；
+5. **Top-$p$（Nucleus）核过滤**：降序排序后，使用「扣除当前项的累计概率」`cumulative_probs - probs >= top_p` 构造掩码，确保即便排名第一的 Token 概率本身已超过 `top_p`，也至少保留 1 个有效候选，杜绝全 $-\infty$ 引发的 `NaN`。
 
 ```python
+"""
+Token sampling utilities.
+
+Supports greedy, temperature scaling, top-k, top-p (nucleus), and
+repetition penalty.  All functions operate on a (batch=1, vocab) logits
+tensor on GPU and return a single Python int token id.
+"""
+
 import torch
 from miniengine.core import SamplingParams
 
@@ -285,24 +667,41 @@ def sample_token(
     params: SamplingParams,
     output_ids: list[int] | None = None,
 ) -> int:
+    """
+    Sample one token from logits using the given SamplingParams.
+
+    Args:
+        logits: shape (1, vocab_size), raw model output on the last position
+        params: sampling configuration
+        output_ids: previously generated tokens (for repetition penalty)
+
+    Returns:
+        A single token id (int).
+    """
     logits = logits.clone()
 
+    # Repetition penalty
     if output_ids:
         logits = apply_repetition_penalty(logits, output_ids, params.repetition_penalty)
 
+    # Greedy
     if params.temperature == 0:
         return logits.argmax(dim=-1).item()
 
+    # Temperature scaling
     logits = logits / params.temperature
 
+    # Top-k filtering
     if params.top_k > 0:
         k = min(params.top_k, logits.size(-1))
         threshold = torch.topk(logits, k, dim=-1).values[..., -1, None]
         logits = logits.masked_fill(logits < threshold, float("-inf"))
 
+    # Top-p (nucleus) filtering
     if 0 < params.top_p < 1.0:
         sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
         cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+        # Mask tokens with cumulative prob above top_p (keep at least one)
         mask = cumulative_probs - torch.softmax(sorted_logits, dim=-1) >= params.top_p
         sorted_logits = sorted_logits.masked_fill(mask, float("-inf"))
         logits = sorted_logits.scatter(-1, sorted_indices, sorted_logits)
@@ -311,14 +710,130 @@ def sample_token(
     return torch.multinomial(probs, num_samples=1).item()
 ```
 
-### 3.4 调度器骨架与 M1 调度循环（`miniengine/scheduler.py`）
+> **同步开销观察**：`sample_token` 末尾的 `.item()` 会触发一次 GPU→CPU 隐式设备同步。在 Milestone 1 中，`batched_decode` 在 Python `for` 循环中逐条请求调用 `sample_token`，每步产生 $B$ 次小规模核函数与同步点。在 `conc=16` 下相对 36 层大权重读取耗时仍属次要，但这也是生产级引擎（如 vLLM、SGLang）引入批量向量化采样与异步 Overlap 调度的直接动因。
 
-`Scheduler` 运行在独立的后台守护线程（`_loop`）中，空闲时以 `5 ms`（`time.sleep(0.005)`）休眠避免忙等；通过 `threading.Lock` 保护与 HTTP 服务线程共享的 `waiting` 双端队列。
+### 4.4 请求调度器与两阶段连续批处理（`miniengine/scheduler.py`）
 
-- **`_step_baseline()`**：最朴素的基线实现——每次仅从 `waiting` 队首弹出 **1 条**请求，执行 `prefill(req)`，然后在内部 `while` 循环中逐 token 调用 `decode_step(req)` 直至结束，再返回。
-- **`_step_batched()`**：Milestone 1 的目标实现——分为 Phase 1（准入并逐条 Prefill）与 Phase 2（对全部 `running` 请求执行单次 `batched_decode`），实现迭代级连续批处理。
+`Scheduler` 运行在独立的后台守护线程（`daemon=True`）中，通过 `threading.Lock` 与 FastAPI 协程线程安全共享 `self.waiting` 双端队列。关键并发设计在于**细粒度加锁**：`self._lock` 只保护 `waiting` 的 `append` / `popleft` 微秒级临界区，绝不包裹耗时的 `prefill()` 与 `batched_decode()`，从而保证 HTTP 接收请求与 SSE 推送完全不被 GPU 前向阻塞。空闲时以 `5 ms`（`time.sleep(0.005)`）休眠避免 CPU 忙等。
 
 ```python
+"""
+Request scheduler — the core orchestrator of the serving engine.
+
+The scheduler sits between the HTTP server and the model engine:
+
+    Server  ──add_request()──▶  Scheduler  ──prefill/decode──▶  Engine
+      ▲                            │
+      └─── token_queue (stream) ◄──┘
+
+It runs in a background thread, repeatedly calling step() which:
+  1. Admits waiting requests and prefills them  (WAITING → RUNNING)
+  2. Runs one decode step on every running request
+  3. Retires finished requests                    (RUNNING → FINISHED)
+
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+
+from miniengine.core import Request, RequestStatus, TokenOutput
+from miniengine.engine import Engine
+
+logger = logging.getLogger(__name__)
+
+
+class Scheduler:
+    """
+    FCFS scheduler with two modes:
+
+      baseline : process one request to completion before the next.
+      batched  : iteration-level batching — admit + prefill many requests,
+                 then advance all running requests by one token in a
+                 single batched forward pass.  New requests can join the
+                 batch the same step they finish prefill.
+
+    Public API (thread-safe):
+        add_request(req)   — enqueue a new request
+        start()            — launch the background scheduling loop
+        stop()             — gracefully shut down
+    """
+
+    def __init__(self, engine: Engine, max_running: int = 16, mode: str = "paged"):
+        self.engine = engine
+        self.max_running = max_running
+        self.mode = mode
+
+        # Queues
+        self.waiting: deque[Request] = deque()
+        self.running: list[Request] = []
+
+        # Thread control
+        self._lock = threading.Lock()
+        self._running_flag = False
+        self._thread: threading.Thread | None = None
+
+        # Stats
+        self.total_finished: int = 0
+        self.total_generated_tokens: int = 0
+
+    # ── Public API (thread-safe) ────────────────────────────────────────
+
+    def add_request(self, request: Request) -> None:
+        """Enqueue a request for scheduling."""
+        with self._lock:
+            self.waiting.append(request)
+            logger.info(
+                "Enqueued request %s  (prompt_len=%d, waiting=%d)",
+                request.request_id,
+                request.num_input_tokens,
+                len(self.waiting),
+            )
+
+    def start(self) -> None:
+        """Start the scheduler loop in a background daemon thread."""
+        self._running_flag = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        logger.info("Scheduler started")
+
+    def stop(self) -> None:
+        """Signal the scheduler to stop and wait for the thread to join."""
+        self._running_flag = False
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        logger.info("Scheduler stopped")
+
+    # ── Main loop ───────────────────────────────────────────────────────
+
+    def _loop(self) -> None:
+        while self._running_flag:
+            has_work = bool(self.waiting) or bool(self.running)
+            if not has_work:
+                time.sleep(0.005)  # idle sleep to avoid busy-waiting
+                continue
+            try:
+                self.step()
+            except Exception:
+                logger.exception("Scheduler step failed")
+
+    # ── Scheduling step ─────────────────────────────────────────────────
+
+    def step(self) -> list[Request]:
+        """
+        One scheduling iteration.  Behaviour depends on self.mode.
+
+        Returns list of requests that finished in this step.
+        """
+        if self.mode == "baseline":
+            return self._step_baseline()
+        if self.mode == "paged":
+            return self._step_paged()
+        return self._step_batched()
+
     def _step_baseline(self) -> list[Request]:
         """One request to completion per step. Maximally naive."""
         finished: list[Request] = []
@@ -350,7 +865,7 @@ def sample_token(
         """
         finished: list[Request] = []
 
-        # Phase 1: admit + prefill
+        # ── Phase 1: admit + prefill ────────────────────────────────────
         with self._lock:
             to_prefill: list[Request] = []
             while (
@@ -368,7 +883,7 @@ def sample_token(
             else:
                 self.running.append(req)
 
-        # Phase 2: batched decode
+        # ── Phase 2: batched decode ─────────────────────────────────────
         if self.running:
             token_ids = self.engine.batched_decode(self.running)
             still_running: list[Request] = []
@@ -382,37 +897,518 @@ def sample_token(
             self.running = still_running
 
         return finished
+
+    def _step_paged(self) -> list[Request]:
+        """
+        Paged-mode step — same shape as ``_step_batched`` but:
+
+          - admission is gated by KV-pool page availability,
+          - prefill is varlen-batched (one packed forward for all admissions),
+          - decode is paged + flash_attn (with optional CUDA graph),
+          - finishing a request frees its KV pages via
+            ``engine.free_paged_state``.
+        """
+        finished: list[Request] = []
+        pool = self.engine.pool
+        assert pool is not None, "scheduler in paged mode but engine has no KV pool"
+
+        # ── Phase 1: admit + batched paged prefill ──────────────────────
+        with self._lock:
+            to_prefill: list[Request] = []
+            while (
+                self.waiting
+                and len(self.running) + len(to_prefill) < self.max_running
+            ):
+                req = self.waiting[0]
+                if pool.num_free < pool.pages_needed(len(req.input_ids)):
+                    break  # can't fit; wait for pages to free
+                to_prefill.append(self.waiting.popleft())
+
+        if to_prefill:
+            for req in to_prefill:
+                req.status = RequestStatus.RUNNING
+            for req, token_id in zip(
+                to_prefill, self.engine.paged_batched_prefill(to_prefill)
+            ):
+                req.output_ids.append(token_id)
+                self._stream_token(req, token_id)
+                if self._check_finished(req, token_id):
+                    self._finish_request(req, finished)
+                else:
+                    self.running.append(req)
+
+        # ── Phase 2: paged batched decode ───────────────────────────────
+        if self.running:
+            token_ids = self.engine.paged_batched_decode(self.running)
+            still_running: list[Request] = []
+            for req, token_id in zip(self.running, token_ids):
+                req.output_ids.append(token_id)
+                self._stream_token(req, token_id)
+                if self._check_finished(req, token_id):
+                    self._finish_request(req, finished)
+                else:
+                    still_running.append(req)
+            self.running = still_running
+
+        return finished
+
+    # ── Helpers ─────────────────────────────────────────────────────────
+
+    def _check_finished(self, req: Request, token_id: int) -> bool:
+        """Decide whether a request should stop generating."""
+        if req.is_finished:
+            return True
+        if self.engine.is_stop_token(token_id):
+            return True
+        return False
+
+    def _stream_token(self, req: Request, token_id: int) -> None:
+        """Push a generated token into the request's streaming queue."""
+        text = self.engine.decode_token(token_id)
+        req.token_queue.put(
+            TokenOutput(token_id=token_id, token_text=text, finished=False)
+        )
+
+    def _finish_request(self, req: Request, finished_list: list[Request]) -> None:
+        """Mark a request as finished and free its resources."""
+        req.status = RequestStatus.FINISHED
+        req.kv_cache = None  # release GPU memory (baseline / batched modes)
+        if self.mode == "paged":
+            self.engine.free_paged_state(req)
+        req.token_queue.put(TokenOutput(token_id=-1, token_text="", finished=True))
+        finished_list.append(req)
+
+        self.total_finished += 1
+        self.total_generated_tokens += req.num_output_tokens
+        logger.info(
+            "Finished request %s  (output_len=%d, running=%d, waiting=%d)",
+            req.request_id,
+            req.num_output_tokens,
+            len(self.running),
+            len(self.waiting),
+        )
 ```
 
-当请求结束时，`_finish_request()` 将状态置为 `RequestStatus.FINISHED`，清空 `req.kv_cache = None` 释放 GPU 显存（在 `paged` 模式下则调用 `self.engine.free_paged_state(req)`），并向 `req.token_queue` 放入结束哨兵 `TokenOutput(token_id=-1, token_text="", finished=True)`。
+### 4.5 OpenAI 兼容 HTTP 服务层（`miniengine/server.py`）
 
-### 3.5 HTTP 服务层（`miniengine/server.py`）
+`server.py` 刻意保持极薄，仅完成 HTTP JSON/SSE 协议与内部 `Request` 对象的双向转换，暴露四个端点：
 
-`server.py` 刻意保持极薄，仅负责 HTTP 协议与内部 `Request` 对象的双向转换，暴露四个端点：
+| HTTP 端点 | 作用 |
+| :--- | :--- |
+| `GET /health` | 存活性探针，返回 `{"status": "ok"}` |
+| `GET /v1/models` | 返回当前加载的 `model_id`（`bench_serving.py` 启动时自动探测此接口） |
+| `GET /cache_stats` | 返回 Milestone 3 Radix 前缀缓存实时命中与淘汰指标；未启用时返回 `{"enabled": False}` |
+| `POST /v1/chat/completions` | 套用 Chat Template 分词、封装 `Request` 入队，并按 `stream` 标志返回 SSE 流或完整 JSON |
 
-- `GET /health`：存活性检查，返回 `{"status": "ok"}`。
-- `GET /v1/models`：返回当前加载的 `model_id`。
-- `GET /cache_stats`：返回 Radix 前缀缓存实时统计（未启用时返回 `{"enabled": False}`）。
-- `POST /v1/chat/completions`：
-  1. 调用 `engine.tokenize_messages()` 套用 Chat Template 并编码为 `input_ids`。
-  2. 构造 `SamplingParams` 与 `Request`，调用 `scheduler.add_request(req)` 入队。
-  3. 若 `stream=True`，通过 `StreamingResponse(_stream_response(...), media_type="text/event-stream")` 以 SSE 逐 token 推送；内部借助 `await loop.run_in_executor(None, req.token_queue.get)` 在线程池中安全等待阻塞队列 `queue.Queue`，避免卡死 FastAPI 异步事件循环。在终帧附上 `usage`（含 `prompt_tokens`、`completion_tokens`、`total_tokens`、`cache_hit_tokens`）及 `data: [DONE]`。
-  4. 若 `stream=False`，收集全部输出后返回标准 `chat.completion` JSON 响应。
+由于 `Request.token_queue` 是标准库阻塞队列 `queue.Queue`（由同步后台线程写入），而 FastAPI 运行在单线程 `asyncio` 事件循环中，`_stream_response` 与 `_collect_full_response` 必须通过 `await loop.run_in_executor(None, req.token_queue.get)` 将阻塞读取卸载到默认线程池，防止卡死整个异步服务器：
 
-### 3.6 纯 PyTorch Qwen3 模型实现（`miniengine/model.py`）
+```python
+async def _stream_response(req: Request, model: str) -> AsyncGenerator[str, None]:
+    """Yield SSE chunks as tokens arrive from the scheduler.
 
-`model.py` 不依赖 `transformers` 的任何模型类（仅在 `ModelConfig.from_pretrained` 中读取 `AutoConfig`），直接使用 `nn.Module` 与 `nn.Linear` 构造与 HuggingFace safetensors 权重键名完全一致的 Qwen3 架构：
+    The final chunk includes ``usage`` with prefix-cache hit information
+    so clients can record cache effectiveness per request.
+    """
+    loop = asyncio.get_event_loop()
+    while True:
+        output: TokenOutput = await loop.run_in_executor(None, req.token_queue.get)
+        if output.finished:
+            chunk = _make_stream_chunk(
+                req.request_id,
+                model,
+                content="",
+                finish_reason="stop",
+                usage=_usage_from_request(req),
+            )
+            yield f"data: {json.dumps(chunk)}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+        chunk = _make_stream_chunk(req.request_id, model, content=output.token_text)
+        yield f"data: {json.dumps(chunk)}\n\n"
 
-- **默认配置（以 Qwen3-4B 为参考）**：`vocab_size=151936`、`hidden_size=2560`、`intermediate_size=9728`、`num_hidden_layers=36`、`num_attention_heads=32`、`num_key_value_heads=8`（4:1 GQA）、`head_dim=128`（显式指定，不等于 `hidden_size // num_heads = 80`）、`rms_norm_eps=1e-6`、`rope_theta=5_000_000.0`、`tie_word_embeddings=True`。
-- **零 CPU 拷贝加载（Meta Device + `assign=True`）**：`Engine.__init__` 在 `with torch.device("meta"):` 上下文中构建 `CausalLM`，随后 `load_weights()` 通过 `safetensors.torch.load_file(..., device=device)` 直接把分片权重加载到 GPU 并使用 `model.load_state_dict(..., assign=True)` 原地替换元张量；最后为非持久化 buffer `RotaryEmbedding.inv_freq` 重新物化 GPU 张量。
-- **`RMSNorm`**：在 `float32` 下计算 `x.pow(2).mean(-1, keepdim=True)` 与 `torch.rsqrt`，再转回 `input_dtype` 乘以 `self.weight`，避免 BF16 下精度坍塌。
-- **逐头 QK-Norm 与 RoPE**：`Attention.forward` 在线性投影并 reshape 为 `(batch, heads, seq_len, head_dim)` 后，先对 `q` 和 `k` 施加 `self.q_norm(q)` 与 `self.k_norm(k)`，再调用 `apply_rotary_emb(q, cos, sin)`（内部将 `cos`/`sin` 转回 `x.dtype` 防止 FP32 隐式提升）。
-- **GQA 展开与可选 `attention_mask`**：在非分页路径下，若传入 `kv_cache`，先沿 `dim=2` 拼接历史与当前 K/V，然后通过 `expand` + `reshape` 将 KV 头数从 `num_kv_heads` 扩展至 `num_heads`。若提供了 `attention_mask`，调用 `F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)`；否则根据 `is_causal = kv_cache is None and seq_len > 1` 回退至原生因果核。
-- **SwiGLU MLP**：`self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))`。
+
+async def _collect_full_response(req: Request) -> tuple[str, dict]:
+    """Block until the request finishes; return (text, usage dict)."""
+    loop = asyncio.get_event_loop()
+    parts: list[str] = []
+    while True:
+        output: TokenOutput = await loop.run_in_executor(None, req.token_queue.get)
+        if output.finished:
+            return "".join(parts), _usage_from_request(req)
+        parts.append(output.token_text)
+
+
+def _usage_from_request(req: Request) -> dict:
+    """Build the OpenAI-style ``usage`` block straight off the request.
+
+    ``cache_hit_tokens`` is our extension — number of prompt tokens
+    served from the radix prefix cache (page-aligned).
+    """
+    p = req.num_input_tokens
+    c = req.num_output_tokens
+    return {
+        "prompt_tokens": p,
+        "completion_tokens": c,
+        "total_tokens": p + c,
+        "cache_hit_tokens": req.cache_hit_tokens,
+    }
+```
+
+---
+
+## 5. 全模块源码精解（二）：纯 PyTorch Qwen3 模型（`miniengine/model.py`）
+
+`miniengine/model.py` 完全不依赖 HuggingFace `transformers` 的任何模型前向代码，仅用 `nn.Module` 与 `nn.Linear` 裸写 Qwen3 架构（权重层级命名与 HuggingFace Checkpoint 严格对齐，以便直接 `load_state_dict` 加载 safetensors）。以 **Qwen3-4B** 为参考，整体网络拓扑如下：
+
+```text
+Embedding(151936, 2560)
+36 × TransformerBlock:
+    RMSNorm → Attention(GQA 32:8 + QK-Norm + RoPE) → Residual
+    → RMSNorm → SwiGLU MLP(2560 → 9728 → 2560) → Residual
+RMSNorm
+LM Head (tied with Embedding)
+```
+
+### 5.1 模型配置与分页上下文数据类
+
+需要特别注意 Qwen3-4B 的两个架构细节：一是 `head_dim = 128` 显式配置，**不等于** `hidden_size // num_attention_heads`（$2560 / 32 = 80$），因此 `q_proj` 输出维度为 $32 \times 128 = 4096$、`o_proj` 输入维度亦为 $4096$；二是 `rope_theta = 5_000_000.0` 支持最高 256K 上下文窗口。
+
+```python
+@dataclass
+class FlashInferContext:
+    """Per-forward bundle threaded through the model for the flashinfer
+    paged backend.  Shared across all transformer layers in a forward —
+    metadata is identical for each layer, only the K/V tensors differ.
+
+    The wrapper itself (``BatchPrefillWithPagedKVCacheWrapper`` or
+    ``BatchDecodeWithPagedKVCacheWrapper``) has already had ``plan()``
+    called by the engine; layers just call ``run()`` with their layer's
+    K/V pool tensors.
+    """
+
+    wrapper: Any  # flashinfer Batch{Prefill,Decode}WithPagedKVCacheWrapper
+    # append_paged_kv_cache args — same for every layer in this forward
+    batch_indices: torch.Tensor   # (T,) int32  — request idx per token
+    positions: torch.Tensor       # (T,) int32  — slot offset within request
+    kv_indptr: torch.Tensor       # (B+1,) int32 — page-table prefix sums
+    kv_indices: torch.Tensor      # (total_pages,) int32 — flat page list
+    kv_last_page_len: torch.Tensor  # (B,) int32 — fill of last page
+
+
+@dataclass
+class ModelConfig:
+    """Model architecture config, loaded from HuggingFace config.json."""
+
+    vocab_size: int = 151936
+    hidden_size: int = 2560
+    intermediate_size: int = 9728
+    num_hidden_layers: int = 36
+    num_attention_heads: int = 32
+    num_key_value_heads: int = 8
+    head_dim: int = 128  # explicit, NOT hidden_size // num_heads
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 5_000_000.0
+    max_position_embeddings: int = 262144
+    tie_word_embeddings: bool = True
+
+    @classmethod
+    def from_pretrained(cls, model_path: str) -> ModelConfig:
+        from transformers import AutoConfig
+
+        hf = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+        return cls(
+            vocab_size=hf.vocab_size,
+            hidden_size=hf.hidden_size,
+            intermediate_size=hf.intermediate_size,
+            num_hidden_layers=hf.num_hidden_layers,
+            num_attention_heads=hf.num_attention_heads,
+            num_key_value_heads=hf.num_key_value_heads,
+            head_dim=getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads),
+            rms_norm_eps=hf.rms_norm_eps,
+            rope_theta=getattr(hf, "rope_theta", 10000.0),
+            max_position_embeddings=getattr(hf, "max_position_embeddings", 4096),
+            tie_word_embeddings=getattr(hf, "tie_word_embeddings", False),
+        )
+```
+
+### 5.2 `RMSNorm` 与 `RotaryEmbedding`（RoPE）
+
+`RMSNorm` 强制在 FP32 下计算均方根方差再转回输入精度，避免 BF16 仅有 7 位尾数导致的平方累加精度坍塌：
+
+$$\text{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\frac{1}{d}\sum_{j=1}^{d} x_j^2 + \epsilon}} \odot \mathbf{w}$$
+
+`RotaryEmbedding` 同时提供两套前向接口：
+- **懒加载动态扩容 `forward()`**（Milestone 1 `baseline` / `batched` 使用）：先调用 `position_ids.max().item()` 检查最大位置，按需倍增缓存 `cos`/`sin` 表，避免初始化时为 256K 长度预先浪费显存；
+- **零分配纯 GPU 索引 `preallocate()` + `forward_indexed()`**（Milestone 2 `paged` 使用）：彻底消除 `.item()` 同步，满足 `torch.compile` 与 CUDA Graph 捕获对无主机同步的硬约束。
+
+此外，`apply_rotary_emb` 显式执行 `.to(x.dtype)`，防止 FP32 的 `cos`/`sin` 表把 BF16 的 `q`/`k` 隐式类型提升为 FP32。
+
+```python
+class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Variance in fp32 — bf16 mean-of-squares loses too much precision.
+        input_dtype = x.dtype
+        x = x.to(torch.float32)
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * x.to(input_dtype)
+
+
+class RotaryEmbedding(nn.Module):
+    """
+    Rotary Position Embedding (RoPE).
+
+    Precomputes and caches cos/sin tables, indexed by position_ids at
+    forward time.  The cache grows on-demand so we never allocate for the
+    full 256K context upfront.
+    """
+
+    def __init__(self, head_dim: int, theta: float = 10000.0):
+        super().__init__()
+        self.head_dim = head_dim
+        self.theta = theta
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._cos: torch.Tensor | None = None
+        self._sin: torch.Tensor | None = None
+        self._cached_len: int = 0
+
+    @torch.no_grad()
+    def forward(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            position_ids: (batch, seq_len) integer positions.
+
+        Returns:
+            cos, sin each of shape (batch, 1, seq_len, head_dim) —
+            broadcastable over the head dimension.
+        """
+        max_pos = int(position_ids.max().item()) + 1
+
+        if self._cos is None or max_pos > self._cached_len:
+            length = max(max_pos, self._cached_len * 2, 256)
+            t = torch.arange(
+                length, device=self.inv_freq.device, dtype=self.inv_freq.dtype
+            )
+            freqs = torch.outer(t, self.inv_freq)  # (length, head_dim/2)
+            emb = torch.cat([freqs, freqs], dim=-1)  # (length, head_dim)
+            self._cos = emb.cos()
+            self._sin = emb.sin()
+            self._cached_len = length
+
+        # Index into cache: (batch, seq_len, head_dim) → add head dim
+        cos = self._cos[position_ids].unsqueeze(2)  # (batch, seq_len, 1, head_dim)
+        sin = self._sin[position_ids].unsqueeze(2)
+        return cos, sin
+
+    @torch.no_grad()
+    def preallocate(self, max_pos: int, device, dtype) -> None:
+        """Pre-grow cos/sin tables to cover positions up to ``max_pos``.
+
+        Called once by paged mode at engine init so the steady-state
+        forward path stays allocation-free and synchronisation-free
+        (no ``.item()`` on `position_ids`).  That makes the path safe
+        for ``torch.compile`` and CUDA-graph capture.
+        """
+        if (
+            self._cos is not None
+            and self._cached_len >= max_pos
+            and self._cos.device == torch.device(device)
+        ):
+            return
+        length = max(max_pos, self._cached_len * 2, 256)
+        t = torch.arange(length, device=device, dtype=dtype)
+        freqs = torch.outer(t, self.inv_freq.to(device=device, dtype=dtype))
+        emb = torch.cat([freqs, freqs], dim=-1)
+        self._cos = emb.cos()
+        self._sin = emb.sin()
+        self._cached_len = length
+
+    @torch.no_grad()
+    def forward_indexed(
+        self, position_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure-GPU gather variant of forward(); requires ``preallocate``.
+
+        Shape returned matches the lazy ``forward`` path *minus* the
+        head-broadcast dim — the paged attention call inserts that
+        explicitly so the trace stays graph-capture friendly.
+        """
+        return self._cos[position_ids], self._sin[position_ids]
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    """Rotate the second half of the last dimension."""
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat([-x2, x1], dim=-1)
+
+
+def apply_rotary_emb(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """
+    Apply RoPE to x.
+
+    x:   (batch, num_heads, seq_len, head_dim)
+    cos: (batch, seq_len, 1, head_dim)  — broadcast over heads
+    sin: same shape as cos
+    """
+    # Cast cos/sin to x.dtype — fp32 cos/sin would silently promote q/k.
+    cos = cos.transpose(1, 2).to(x.dtype)
+    sin = sin.transpose(1, 2).to(x.dtype)
+    return x * cos + _rotate_half(x) * sin
+```
+
+### 5.3 `Attention` 模块：QK-Norm、GQA 与 Milestone 1 的 `attention_mask` 改造
+
+`Attention.forward` 是 Milestone 1 在模型层面的核心改动位置：
+
+- **Qwen3 逐头 QK-Norm**：投影并转置为 `(batch, heads, seq_len, head_dim)` 后，先分别对 `q` 与 `k` 施加 `self.q_norm`、`self.k_norm`，再施加 RoPE；
+- **非分页路径（Milestone 1）**：当传入 `kv_cache` 时，沿序列维 `dim=2` 追加当前步的新 `k`、`v` 并记为 `new_kv`（注意此时仍是未展开 GQA 的 `num_kv_heads` 形状，不额外占显存）；随后通过 `expand` + `reshape` 将 KV 头展开至 `num_heads`；最后判断 `if attention_mask is not None:`——在批处理 Decode 时使用显式浮点掩码 `attn_mask=attention_mask`，在单请求 Prefill 或无掩码单请求 Decode 时回退至 `is_causal = kv_cache is None and seq_len > 1`；
+- **分页路径（Milestone 2 前瞻挂钩）**：当传入 `kv_pool` 时，走 `flashinfer`（`append_paged_kv_cache` + `wrapper.run`）或 `flash_attn_varlen_func`（`index_copy_` + `block_table`），与 Milestone 1 的 `kv_cache` 路径完全正交。
 
 ```python
 class Attention(nn.Module):
-    # ... 省略 __init__ 与 paged 分支 ...
+    """
+    Multi-head attention with Grouped Query Attention (GQA), QK-Norm,
+    and Rotary Position Embeddings.
+
+    Q projects to  num_attention_heads  × head_dim
+    K projects to  num_key_value_heads  × head_dim
+    V projects to  num_key_value_heads  × head_dim
+    O projects back to hidden_size
+    """
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        self.num_kv_groups = self.num_heads // self.num_kv_heads
+
+        self.q_proj = nn.Linear(
+            config.hidden_size, self.num_heads * self.head_dim, bias=False
+        )
+        self.k_proj = nn.Linear(
+            config.hidden_size, self.num_kv_heads * self.head_dim, bias=False
+        )
+        self.v_proj = nn.Linear(
+            config.hidden_size, self.num_kv_heads * self.head_dim, bias=False
+        )
+        self.o_proj = nn.Linear(
+            self.num_heads * self.head_dim, config.hidden_size, bias=False
+        )
+
+        # Qwen3: RMSNorm on Q and K after projection (per-head)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        # ── paged-mode kwargs (all optional, additive) ─────────────────
+        kv_pool: tuple[torch.Tensor, torch.Tensor] | None = None,
+        # flash_attn paged-varlen path
+        slot_mapping: torch.Tensor | None = None,
+        cu_seqlens_q: torch.Tensor | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_q: int | None = None,
+        max_seqlen_k: int | None = None,
+        block_table: torch.Tensor | None = None,
+        # flashinfer paged path (single bundled context, see engine.py)
+        fi_ctx: "FlashInferContext | None" = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        bsz, seq_len, _ = hidden.shape
+
+        # Project Q, K, V and reshape to (batch, heads, seq_len, head_dim)
+        q = (
+            self.q_proj(hidden)
+            .view(bsz, seq_len, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        k = (
+            self.k_proj(hidden)
+            .view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.v_proj(hidden)
+            .view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+
+        # QK-Norm
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+
+        # RoPE
+        q = apply_rotary_emb(q, cos, sin)
+        k = apply_rotary_emb(k, cos, sin)
+
+        # ── Paged paths (flash_attn or flashinfer) ─────────────────────
+        if kv_pool is not None:
+            # q/k/v are (1, num_heads, T, head_dim) with bsz == 1; both
+            # backends want (T, num_heads, head_dim).
+            T = seq_len
+            q_v = q[0].transpose(0, 1).contiguous()
+            k_v = k[0].transpose(0, 1).contiguous()
+            v_v = v[0].transpose(0, 1).contiguous()
+            k_pool, v_pool = kv_pool
+
+            if fi_ctx is not None:
+                # flashinfer path: append_paged_kv_cache scatters K/V into
+                # the pool by (batch_indices, positions); the wrapper's
+                # ``run`` then reads back via the planned page table.
+                from flashinfer import append_paged_kv_cache
+
+                append_paged_kv_cache(
+                    k_v,
+                    v_v,
+                    batch_indices=fi_ctx.batch_indices,
+                    positions=fi_ctx.positions,
+                    paged_kv_cache=(k_pool, v_pool),
+                    kv_indices=fi_ctx.kv_indices,
+                    kv_indptr=fi_ctx.kv_indptr,
+                    kv_last_page_len=fi_ctx.kv_last_page_len,
+                    kv_layout="NHD",
+                )
+                out = fi_ctx.wrapper.run(q_v, (k_pool, v_pool))
+            else:
+                # flash_attn varlen path
+                from flash_attn import flash_attn_varlen_func
+
+                # Scatter freshly computed K/V into pool slots; the kernel
+                # reads them back via block_table.
+                k_pool.view(-1, self.num_kv_heads, self.head_dim).index_copy_(
+                    0, slot_mapping, k_v
+                )
+                v_pool.view(-1, self.num_kv_heads, self.head_dim).index_copy_(
+                    0, slot_mapping, v_v
+                )
+
+                out = flash_attn_varlen_func(
+                    q_v,
+                    k_pool,
+                    v_pool,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=max_seqlen_k,
+                    causal=True,
+                    block_table=block_table,
+                )  # (T, num_heads, head_dim)
+            return self.o_proj(out.reshape(1, T, -1)), None
+
         # Append to KV cache
         if kv_cache is not None:
             k = torch.cat([kv_cache[0], k], dim=2)
@@ -439,13 +1435,356 @@ class Attention(nn.Module):
         return self.o_proj(out), new_kv
 ```
 
-### 3.7 执行引擎与 Batched Decode（`miniengine/engine.py`）
+### 5.4 `MLP`、`TransformerBlock`、`TransformerModel` 与 `CausalLM`
 
-`Engine` 封装了分词（`tokenize_messages` 会尝试对 Qwen3 传入 `enable_thinking=False`）、停止符集合构建（`eos_token_id`、`pad_token_id`、`<|im_end|>`、`<|endoftext|>`、`<|end|>`）、单请求 `prefill` / `decode_step` 以及 Milestone 1 核心方法 `batched_decode`：
+`attention_mask` 自顶向下穿过 `CausalLM → TransformerModel → TransformerBlock → Attention`。在 `CausalLM` 中，若 `tie_word_embeddings=True`（如 Qwen3-4B），直接复用 `embed_tokens.weight` 计算 `F.linear(hidden, weight)` 节省约 $151{,}936 \times 2560 \times 2\text{ B} \approx 778\text{ MB}$ 显存；可选的 `logits_indices` 供分页批处理 Prefill 在进 LM Head 前先按各序列末位置 gather 隐状态，避免物化 `(1, total_tokens, 151936)` 巨型临时张量。
+
+```python
+class MLP(nn.Module):
+    """SwiGLU feed-forward: down(silu(gate(x)) * up(x))."""
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.gate_proj = nn.Linear(
+            config.hidden_size, config.intermediate_size, bias=False
+        )
+        self.up_proj = nn.Linear(
+            config.hidden_size, config.intermediate_size, bias=False
+        )
+        self.down_proj = nn.Linear(
+            config.intermediate_size, config.hidden_size, bias=False
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class TransformerBlock(nn.Module):
+    """Pre-norm transformer layer: LN → Attn → residual → LN → MLP → residual."""
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.self_attn = Attention(config)
+        self.mlp = MLP(config)
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        **paged_kwargs,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        residual = hidden
+        hidden = self.input_layernorm(hidden)
+        hidden, new_kv = self.self_attn(
+            hidden, cos, sin, kv_cache, attention_mask, **paged_kwargs
+        )
+        hidden = residual + hidden
+
+        residual = hidden
+        hidden = self.post_attention_layernorm(hidden)
+        hidden = self.mlp(hidden)
+        hidden = residual + hidden
+
+        return hidden, new_kv
+
+
+class TransformerModel(nn.Module):
+    """The core transformer: embedding → N layers → final norm."""
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [TransformerBlock(config) for _ in range(config.num_hidden_layers)]
+        )
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.rotary_emb = RotaryEmbedding(config.head_dim, theta=config.rope_theta)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        # ── paged-mode kwargs (all optional, additive) ─────────────────
+        kv_pool_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        # flash_attn paged-varlen metadata
+        slot_mapping: torch.Tensor | None = None,
+        cu_seqlens_q: torch.Tensor | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_q: int | None = None,
+        max_seqlen_k: int | None = None,
+        block_table: torch.Tensor | None = None,
+        # flashinfer paged metadata (single bundled context)
+        fi_ctx: FlashInferContext | None = None,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor] | None]]:
+        hidden = self.embed_tokens(input_ids)
+        # Paged mode uses ``forward_indexed`` (no ``.item()`` sync); the
+        # other modes use the lazy-grow ``forward``.  ``preallocate``
+        # must already have been called by the engine for paged mode.
+        if kv_pool_caches is not None:
+            cos, sin = self.rotary_emb.forward_indexed(position_ids)
+            cos = cos.unsqueeze(2)  # add the head broadcast dim
+            sin = sin.unsqueeze(2)
+        else:
+            cos, sin = self.rotary_emb(position_ids)
+
+        new_kv_caches: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+        for i, layer in enumerate(self.layers):
+            kv = kv_caches[i] if kv_caches is not None else None
+            pool = kv_pool_caches[i] if kv_pool_caches is not None else None
+            hidden, new_kv = layer(
+                hidden,
+                cos,
+                sin,
+                kv,
+                attention_mask,
+                kv_pool=pool,
+                slot_mapping=slot_mapping,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                block_table=block_table,
+                fi_ctx=fi_ctx,
+            )
+            new_kv_caches.append(new_kv)
+
+        hidden = self.norm(hidden)
+        return hidden, new_kv_caches
+
+
+class CausalLM(nn.Module):
+    """
+    Complete causal language model: transformer + LM head.
+
+    The LM head may be tied with the embedding (Qwen3-4B) or separate.
+    """
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.config = config
+        self.model = TransformerModel(config)
+        if not config.tie_word_embeddings:
+            self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        logits_indices: torch.Tensor | None = None,
+        **paged_kwargs,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor] | None]]:
+        hidden, new_kv_caches = self.model(
+            input_ids, position_ids, kv_caches, attention_mask, **paged_kwargs
+        )
+        if logits_indices is not None:
+            # hidden: (1, T, hidden) — gather along the seq dim before lm_head.
+            hidden = hidden[0].index_select(0, logits_indices).unsqueeze(0)
+        if self.config.tie_word_embeddings:
+            logits = F.linear(hidden, self.model.embed_tokens.weight)
+        else:
+            logits = self.lm_head(hidden)
+        return logits, new_kv_caches
+```
+
+### 5.5 零 CPU 拷贝权重加载（`load_weights`）
+
+为适配 GCP 虚拟机有限的主机内存，`Engine.__init__` 先在 `with torch.device("meta"):` 下创建仅占元数据的空骨架，随后由 `load_weights()` 把 safetensors 分片直接载入 GPU 显存并以 `assign=True` 原地替换元张量，完全跳过 FP32 CPU 副本。最后必须显式重建非持久化 buffer `RotaryEmbedding.inv_freq`（因为 Checkpoint 不包含该键，替换后它仍留在 `meta` 设备上）。
+
+```python
+def load_weights(
+    model: CausalLM,
+    model_path: str,
+    dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+) -> None:
+    """
+    Load weights from HuggingFace safetensors into the model.
+
+    Handles both single-file and sharded checkpoints.  Weight names in the
+    checkpoint match our module hierarchy exactly (by design), so we can
+    use load_state_dict() directly.
+    """
+    from huggingface_hub import snapshot_download
+    from safetensors.torch import load_file
+
+    logger.info("Downloading / locating model files for %s …", model_path)
+    local_path = Path(
+        snapshot_download(
+            model_path,
+            allow_patterns=["*.safetensors", "*.json"],
+        )
+    )
+
+    # Gather all safetensor shard files
+    st_files = sorted(local_path.glob("model*.safetensors"))
+    if not st_files:
+        # Fallback: some repos use a single "model.safetensors"
+        st_files = sorted(local_path.glob("*.safetensors"))
+    if not st_files:
+        raise FileNotFoundError(f"No safetensors files in {local_path}")
+
+    logger.info("Loading %d safetensors shard(s) …", len(st_files))
+
+    # Load shards straight to the target device — avoids a full CPU copy.
+    state_dict: dict[str, torch.Tensor] = {}
+    for f in st_files:
+        for key, tensor in load_file(str(f), device=device).items():
+            state_dict[key] = tensor.to(dtype=dtype)
+
+    # Drop checkpoint keys the model doesn't expect.
+    model_keys = set(model.state_dict().keys())
+    extra = set(state_dict.keys()) - model_keys
+    for key in extra:
+        del state_dict[key]
+    if extra:
+        logger.info("Skipped %d unexpected checkpoint keys", len(extra))
+
+    if "lm_head.weight" in model_keys and "lm_head.weight" not in state_dict:
+        logger.info("Tying lm_head.weight to embed_tokens.weight")
+        state_dict["lm_head.weight"] = state_dict["model.embed_tokens.weight"]
+
+    # assign=True: replace meta tensors in-place rather than copy_ into them.
+    missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
+    del state_dict
+    if missing:
+        logger.warning("Missing keys after load: %s", missing)
+    if unexpected:
+        logger.warning("Unexpected keys after load: %s", unexpected)
+
+    # RoPE inv_freq is a non-persistent buffer (not in checkpoint), so it's
+    # still on the meta device after assign=True — materialize it now.
+    for module in model.modules():
+        if isinstance(module, RotaryEmbedding):
+            module.inv_freq = 1.0 / (
+                module.theta
+                ** (
+                    torch.arange(
+                        0, module.head_dim, 2, device=device, dtype=torch.float32
+                    )
+                    / module.head_dim
+                )
+            )
+    logger.info(
+        "Weights loaded — %d parameters on %s (%s)",
+        sum(p.numel() for p in model.parameters()),
+        device,
+        dtype,
+    )
+```
+
+---
+
+## 6. 全模块源码精解（三）：执行引擎与显存管理演进（`engine.py` & `kv_memory_pool.py`）
+
+### 6.1 `Engine` 初始化、停止符构建与分词接口
+
+`Engine` 充当调度器下层的黑盒执行引擎，统一封装了模型加载、分词（针对 Qwen3 自动尝试传入 `enable_thinking=False` 关闭默认长思维链输出）、多源停止符集合构建（`eos_token_id`、`pad_token_id`、`<|im_end|>`、`<|endoftext|>`、`<|end|>`）、单请求 `prefill()` / `decode_step()`、Milestone 1 核心 `batched_decode()`，以及 Milestone 2 分页路径的 `KVMemoryPool` 初始化、`torch.compile` 逐层编译与 `CudaGraphRunner` 捕获。
+
+```python
+    def tokenize_messages(self, messages: list[dict[str, str]]) -> list[int]:
+        """Apply the model's chat template and tokenize into ids."""
+        kwargs: dict[str, Any] = dict(
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        # Qwen3 models support enable_thinking; silently ignore if unsupported
+        try:
+            text = self.tokenizer.apply_chat_template(
+                messages, enable_thinking=False, **kwargs
+            )
+        except TypeError:
+            text = self.tokenizer.apply_chat_template(messages, **kwargs)
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    def decode_token(self, token_id: int) -> str:
+        """Decode a single token id back to a string."""
+        return self.tokenizer.decode([token_id], skip_special_tokens=True)
+
+    def is_stop_token(self, token_id: int) -> bool:
+        return token_id in self.stop_token_ids
+```
+
+### 6.2 `prefill`、`decode_step` 与 Milestone 1 核心 `batched_decode`
+
+以下为 `miniengine/engine.py` 中基线路径与 Milestone 1 批处理解码路径的完整源码：
 
 ```python
     @torch.inference_mode()
+    def prefill(self, request: Request) -> int:
+        """
+        Run the prefill phase for one request.
+
+        Processes the full prompt in a single forward pass, stores the
+        resulting KV cache on the request, and samples the first output
+        token.
+
+        Returns:
+            The first generated token id.
+        """
+        input_ids = torch.tensor(
+            [request.input_ids], dtype=torch.long, device=self.device
+        )
+        seq_len = input_ids.shape[1]
+        position_ids = torch.arange(seq_len, device=self.device).unsqueeze(0)
+
+        logits, kv_caches = self.model(input_ids, position_ids, kv_caches=None)
+        request.kv_cache = kv_caches
+
+        # Sample from the last position
+        return sample_token(
+            logits[:, -1, :], request.sampling_params, request.output_ids
+        )
+
+    @torch.inference_mode()
+    def decode_step(self, request: Request) -> int:
+        """
+        Run one decode step for a request that has already been prefilled.
+
+        Feeds the last generated token through the model together with the
+        cached KV values, updates the cache, and samples the next token.
+
+        Returns:
+            The next generated token id.
+        """
+        input_ids = torch.tensor(
+            [[request.output_ids[-1]]], dtype=torch.long, device=self.device
+        )
+        # Position = current KV cache length (= num tokens already processed)
+        cache_len = request.kv_cache[0][0].shape[2]  # layer 0, key tensor, seq dim
+        position_ids = torch.tensor([[cache_len]], device=self.device)
+
+        logits, kv_caches = self.model(
+            input_ids, position_ids, kv_caches=request.kv_cache
+        )
+        request.kv_cache = kv_caches
+
+        return sample_token(
+            logits[:, -1, :], request.sampling_params, request.output_ids
+        )
+
+    # ── Batched decode ──────────────────────────────────────────────────
+
+    @torch.inference_mode()
     def batched_decode(self, requests: list[Request]) -> list[int]:
+        """
+        Decode one token for each request in a single forward pass.
+
+        Pads per-request KV caches to the longest in the batch, builds a
+        float attention mask that ignores padding, runs the model once,
+        then extracts each request's actual KV (real prefix + new token)
+        and samples its next token.
+        """
         if not requests:
             return []
 
@@ -525,148 +1864,306 @@ class Attention(nn.Module):
         return token_ids
 ```
 
+下表追踪 `batched_decode` 每一步的精确张量形状与关键实现细节：
+
+| 执行步骤 | 张量名称 | 张量形状 | 关键实现约束 |
+| :--- | :--- | :--- | :--- |
+| 1. 末 Token 堆叠 | `input_ids` | `(B, 1)` | 取每条请求 `req.output_ids[-1]`（Prefill 已写入第 1 个 Token） |
+| 2. 位置编码索引 | `position_ids` | `(B, 1)` | 取各请求自身历史长度 `cl`（绝非 `max_cache_len`） |
+| 3. 逐层右填充 | `padded_kv_caches[l]` | `(B, H_kv, L_max, d_h)` | `F.pad(k, (0, 0, 0, pad_len))` 按最后一维倒序两两成对：`head_dim` 补 `(0, 0)`，`seq_len` 补 `(0, pad_len)` |
+| 4. 注意力掩码 | `attention_mask` | `(B, 1, 1, L_max + 1)` | dtype 须与模型 `self.dtype` 一致；仅区间 `[cl, L_max)` 置 `-inf`，末位 `L_max` 保持 `0` |
+| 5. 模型前向输出 | `logits` / `new_kv_caches[l]` | `(B, 1, V)` / `(B, H_kv, L_max + 1, d_h)` | 内部拼接新 K/V 后长度为 `L_max + 1` |
+| 6. 剥离空洞写回 | `req.kv_cache[l]` | `(1, H_kv, cl + 1, d_h)` | 拼接 `[:, :, :cl, :]` 与 `[:, :, -1:, :]`，禁止残留中间零填充 |
+
+### 6.3 M1 动态显存局限与分页池预演（`miniengine/kv_memory_pool.py`）
+
+尽管 Milestone 1 通过连续批处理将 `conc=16` 吞吐提升了 5–7×，但其基于按需分配与右填充的实现仍存在四重结构性瓶颈：
+
+1. **三倍瞬时 KV 显存峰值与冗余搬运**：每步 Decode 都要经历「旧逐请求张量 → `F.pad` + `torch.cat` 堆叠批张量 → 模型内 `torch.cat` 追加新 Token → 切片 `torch.cat` 还原逐请求张量」三次全量拷贝，导致每步产生高达 $3\times$ 的瞬时 KV 显存占用与大量无谓 HBM 读写；
+2. **CUDA Caching Allocator 外部碎片**：不同长度请求的变长张量每步都在重新申请与释放，高并发长序列下极易因显存碎片触发 OOM 或 allocator 垃圾回收停顿；
+3. **显式掩码迫使 SDPA 降级且计算填充区**：传入自定义浮点 `attn_mask` 会阻止 PyTorch SDPA 走最快的 FlashAttention 路径，同时填充空洞的零值依然参与显存读取与点积计算；
+4. **高层数双层 Python 循环发射开销**：$N_{\text{layers}} \times B$ 次独立的 `F.pad`/`torch.cat` 在 $N_{\text{layers}} = 36, B = 16$ 时每步产生上千次微小 CUDA Kernel 启动，拉高 CPU 调度占比。
+
+为此，`miniengine/kv_memory_pool.py` 实现了预分配的分页 KV 显存池 `KVMemoryPool`，并在 `engine.py` 中配合 `_PagedState`、`paged_batched_prefill`、`paged_batched_decode` 与 `CudaGraphRunner` 构成完整的 Milestone 2 架构。其核心设计有三点：
+- **页主序张量布局** `(num_pages, page_size, num_kv_heads, head_dim)`：直接匹配 `flash_attn_varlen_func` 与 `flashinfer`（`kv_layout="NHD"`）内核边界，无需任何转置；同时 `view(-1, num_kv_heads, head_dim)` 将前两维展平为全局槽位空间，可通过 `slot_mapping = page_idx * page_size + offset` 直接原地写入；
+- **保留零号草稿页**（`SCRATCH_PAGE = 0`）：永不分配给真实请求，专门吸收 CUDA Graph 欠满批次填充槽位的丢弃 K/V 写入，避免写越界或覆盖有效请求的 KV；
+- **预算推导容量**（`from_budget`）：根据 `--mem-fraction-static` 或 `--kv-pool-gb` 折算出的字节预算，按单页字节数 $2 \cdot N_{\text{layers}} \cdot H_{\text{kv}} \cdot \text{page\_size} \cdot d_h \cdot b_{\text{kv}}$ 整除得出池容量，且强制不低于 16 页。
+
+`miniengine/kv_memory_pool.py` 完整源码如下（分页模式调度、FlashInfer/FlashAttention 双后端对接与 CUDA Graph 捕获详见 [Milestone 2：分页 KV Cache 与 CUDA Graph](../milestone2-paged-kv/)）：
+
+```python
+"""Pre-allocated paged KV cache memory pool — Milestone 2, Part A.
+
+The pool owns a fixed amount of GPU memory, divided into equal-size
+**pages**.  Each page holds the KV state for `page_size` tokens for one
+layer.  Requests acquire pages as their KV grows and return them when
+they finish; the cache itself never reallocates.
+
+Storage layout
+--------------
+Per layer we keep two tensors
+
+    K, V  :  (num_pages, page_size, num_kv_heads, head_dim)
+
+i.e. page-major.  This shape was chosen because:
+
+* `flash_attn_varlen_func` (and `flash_attn_with_kvcache`) accepts a
+  *block table* whose entries are page indices into a tensor with this
+  exact layout (`(num_pages, page_size, num_kv_heads, head_dim)`),
+  so no reshape/transpose at the kernel boundary.
+* `view(-1, num_kv_heads, head_dim)` flattens the first two dims into a
+  global slot space, so a per-token `slot_mapping` (`page_idx * page_size
+  + offset`) writes directly into the right cell with `index_copy_`.
+
+Page 0 is reserved as a graph-padding scratch sink.  Under-full
+CUDA-graph batches address this page at distinct offsets so their
+throwaway K/V writes never clobber a real request's KV.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+
+class KVMemoryPool:
+    """Pre-allocated paged KV cache pool.
+
+    Args:
+        num_pages:    Total pages in the pool (capacity).  Page 0 is
+                      reserved as a CUDA-graph scratch sink, so the
+                      number of pages actually handed out is
+                      ``num_pages - 1``.
+        page_size:    Tokens per page.  Tunable knob — exposed as
+                      ``--page-size`` on the CLI.
+        num_layers:   Number of transformer layers.
+        num_kv_heads: KV heads per layer (GQA).
+        head_dim:     Per-head dimension.
+        dtype:        KV dtype (typically bfloat16).
+        device:       e.g. ``"cuda"``.
+    """
+
+    SCRATCH_PAGE = 0  # never handed out — graph padding writes here
+
+    def __init__(
+        self,
+        num_pages: int,
+        page_size: int,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        device: str,
+    ) -> None:
+        if num_pages < 2:
+            raise ValueError(
+                f"KV pool needs at least 2 pages (1 scratch + 1 usable), got {num_pages}"
+            )
+
+        self.num_pages = num_pages
+        self.page_size = page_size
+        self.num_layers = num_layers
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.dtype = dtype
+        self.device = device
+
+        shape = (num_pages, page_size, num_kv_heads, head_dim)
+        self.k_caches = [
+            torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)
+        ]
+        self.v_caches = [
+            torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)
+        ]
+
+        # Free list: every page except the reserved scratch page.
+        self._free: list[int] = list(range(1, num_pages))
+
+        elem = torch.tensor([], dtype=dtype).element_size()
+        bytes_total = (
+            2 * num_layers * num_pages * page_size * num_kv_heads * head_dim * elem
+        )
+        logger.info(
+            "KVMemoryPool: %d pages × %d tokens (%.2f GB total, %d usable pages)",
+            num_pages,
+            page_size,
+            bytes_total / 1e9,
+            len(self._free),
+        )
+
+    # ── Allocation API ─────────────────────────────────────────────────
+
+    def allocate(self, num_pages: int) -> list[int]:
+        """Reserve ``num_pages`` pages and return their indices.
+
+        Raises ``RuntimeError`` if the pool cannot satisfy the request.
+        """
+        if num_pages < 0:
+            raise ValueError(f"num_pages must be non-negative, got {num_pages}")
+        if num_pages == 0:
+            return []
+        if len(self._free) < num_pages:
+            raise RuntimeError(
+                f"KV pool exhausted: requested {num_pages}, "
+                f"have {len(self._free)} free pages"
+            )
+        out = self._free[:num_pages]
+        self._free = self._free[num_pages:]
+        return out
+
+    def free(self, page_indices: list[int]) -> None:
+        """Return the listed pages to the free pool."""
+        if not page_indices:
+            return
+        self._free.extend(page_indices)
+
+    def pages_needed(self, seq_len: int) -> int:
+        """How many pages are required to store ``seq_len`` tokens."""
+        if seq_len <= 0:
+            return 0
+        return math.ceil(seq_len / self.page_size)
+
+    # ── Introspection ──────────────────────────────────────────────────
+
+    @property
+    def num_free(self) -> int:
+        """Pages currently available for allocation (excludes scratch)."""
+        return len(self._free)
+
+    @property
+    def kv_caches(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Per-layer ``(K, V)`` cache tensors.
+
+        The attention path holds references to these and indexes into
+        them via per-request page tables.  The shape is stable for the
+        whole lifetime of the pool: no reallocation, no resizing, no
+        swapping the tensors out after construction.
+        """
+        return list(zip(self.k_caches, self.v_caches))
+
+    # ── Construction helpers ───────────────────────────────────────────
+
+    @classmethod
+    def from_budget(
+        cls,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+        page_size: int,
+        dtype: torch.dtype,
+        device: str,
+        bytes_budget: int,
+    ) -> "KVMemoryPool":
+        """Convenience: derive ``num_pages`` from a memory budget.
+
+        Picks the largest ``num_pages`` whose total K+V allocation fits
+        in ``bytes_budget``.  A floor of 16 pages is enforced so the
+        pool is always usable; if the budget is below that the caller
+        should bump it (or surface an OOM later).
+        """
+        elem = torch.tensor([], dtype=dtype).element_size()
+        bytes_per_page = (
+            2 * num_layers * num_kv_heads * page_size * head_dim * elem
+        )
+        num_pages = max(16, bytes_budget // bytes_per_page)
+        return cls(
+            num_pages=int(num_pages),
+            page_size=page_size,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            device=device,
+        )
+```
+
 ---
 
-## 4. 基准测试套件规格（`bench_serving.py` & `bench_accuracy.py`）
+## 7. 基准评测套件与工程排错清单（`benchmark/`）
 
-两套基准脚本均以异步 HTTP 客户端形式向**已启动的 MiniEngine 服务**发送请求，用于量化吞吐/延迟收益并校验精度零退化。
+仓库配套提供两套异步 HTTP 基准测试脚本，均面向**已经启动运行的 MiniEngine 服务**发压：一套用于量化服务吞吐与延迟（`bench_serving.py`），一套用于精度零退化回归（`bench_accuracy.py`）。
 
-### 4.1 服务吞吐与延迟基准（`benchmark/bench_serving.py`）
+### 7.1 服务吞吐与延迟基准（`benchmark/bench_serving.py`）
 
-从 [WildChat-1M](https://huggingface.co/datasets/allenai/WildChat-1M) 流式数据集采样真实用户 Prompt，并按指定分布截断或填充至目标输入长度，发送 `stream: true`、`temperature: 0` 请求。支持**闭环并发扫描**（固定异步 worker 池）与**开环泊松到达**（按指数分布间隔 $\text{Exp}(1/r)$ 发压，真实暴露排队延迟与过载行为）。
+`bench_serving.py` 从 [WildChat-1M](https://huggingface.co/datasets/allenai/WildChat-1M) 流式数据集中抽取真实用户 Prompt（过滤掉字符数不在 $(20, 50000)$ 之间的样本），经分词后按目标长度截断或重复追加 `" The quick brown fox jumps over the lazy dog."` 填充对齐，并以 `stream: true`、`temperature: 0` 发送请求。脚本支持两种发压模型：
+
+- **闭环并发扫描**（Closed-Loop，默认 `--concurrencies`）：固定大小异步 worker 池消费请求队列，适合测绘系统饱和吞吐随并发度的扩展曲线；
+- **开环泊松到达**（Open-Loop，`--request-rate` / `--request-rates`）：相邻请求间隔服从指数分布 $\Delta t \sim \text{Exp}(1 / r)$（平均到达率 $r\text{ req/s}$），在途并发不受客户端封顶，真实暴露排队延迟与系统过载拐点。
 
 ```bash
-# 默认配置：1024 输入 / 512 输出，randomness 0.5，扫描并发 1→32
+# Default: 1024 in / 512 out, randomness 0.5, sweep concurrency 1→32
 python -m benchmark.bench_serving
 
-# 自定义输入输出长度与长度随机度
+# Custom lengths and randomness
 python -m benchmark.bench_serving --input-len 512 --output-len 256 --randomness 0.5
 
-# 指定并发档位与每档总请求数
+# Specific concurrency levels
 python -m benchmark.bench_serving --concurrencies 1,4,16 --num-requests 50
 
-# 开环泊松到达模式：8 req/s 或速率扫描
+# Open-loop: 8 req/s Poisson arrivals, single rate or sweep
 python -m benchmark.bench_serving --request-rate 8 --num-requests 200
 python -m benchmark.bench_serving --request-rates 1,2,4,8 --num-requests 200
 ```
 
-**关键参数说明：**
+**关键参数说明**：
 
-| 参数 | 默认值 | 说明 |
+| 参数（Flag） | 默认值（Default） | 说明（Description） |
 | :--- | :--- | :--- |
-| `--base-url` | `http://localhost:8000` | 服务端地址 |
-| `--model` | 自动从 `/v1/models` 检测 | 用于加载分词器构造精确长度请求 |
+| `--base-url` | `http://localhost:8000` | 目标 MiniEngine 服务地址 |
+| `--model` | 自动调用 `/v1/models` 探测 | 用于加载对应分词器构造精确 Token 长度 |
 | `--input-len` | `1024` | 目标输入长度（tokens） |
 | `--output-len` | `512` | 目标输出长度（tokens） |
-| `--randomness` | `0.5` | 长度随机度：`1.0` = 全固定为目标长度；`0.0` = 在 `[1, target]` 均匀采样；`0.5` = 在 `[target/2, target]` 均匀采样 |
-| `--concurrencies` | `1,2,4,8,16,32` | 闭环并发扫描档位（设置 `--request-rate(s)` 时忽略） |
+| `--randomness` | `0.5` | 长度随机度：`1.0` = 全部使用精确目标长度；`0.0` = 在 `[1, target]` 均匀采样；`0.5` = 在 `[target/2, target]` 均匀采样 |
+| `--concurrencies` | `1,2,4,8,16,32` | 闭环并发扫描档位（指定 `--request-rate(s)` 时忽略） |
 | `--num-requests` | 闭环默认 `max(conc*2, 8)`；开环默认 `200` | 每档发送的总请求数 |
-| `--request-rate` / `--request-rates` | `None` | 开环泊松到达速率（req/s），两者互斥 |
-| `--seed` | `42` | 随机种子 |
+| `--request-rate` / `--request-rates` | `None` | 开环泊松到达速率（req/s），二者互斥 |
+| `--seed` | `42` | 随机数种子（固定 Prompt 与长度采样序列便于横向对比） |
 
-**每档输出指标：** `TTFT_p50` / `TTFT_p99`（首 token 延迟，ms）、`Compl_p50` / `Compl_p99`（端到端完成延迟，ms）、`TPOT_p50` / `TPOT_p99`（每输出 token 耗时，按 `(end - first_token) / (out_tokens - 1)` 计算，ms）、`GenTok/s`（生成吞吐 `total_out / total_time`）以及成功请求数 `OK`。
+**核心汇总指标定义**：
 
-### 4.2 精度回归门禁（`benchmark/bench_accuracy.py`）
+$$\text{TTFT}_i = t_{\text{first}, i} - t_{\text{start}, i}, \qquad \text{Completion}_i = t_{\text{end}, i} - t_{\text{start}, i}$$
 
-以 `temperature=0` 非流式请求评测 **MMLU**（多选题，默认 200 题、`max_tokens=32`）或 **GSM8K**（数学应用题，默认 100 题、`max_tokens=512`），验证批处理改造没有破坏数值与位置编码正确性：
+$$\text{TPOT}_i = \frac{t_{\text{end}, i} - t_{\text{first}, i}}{N_{\text{out}, i} - 1} \quad (N_{\text{out}, i} > 1), \qquad \text{GenTok/s} = \frac{\sum_{i} N_{\text{out}, i}}{\max_i t_{\text{end}, i} - \min_i t_{\text{start}, i}}$$
+
+脚本按每档输出 `TTFT_p50` / `TTFT_p99`（ms）、`Compl_p50` / `Compl_p99`（ms）、`TPOT_p50` / `TPOT_p99`（ms）、`GenTok/s` 以及成功请求数 `OK`。
+
+### 7.2 精度回归门禁（`benchmark/bench_accuracy.py`）
+
+任何批处理与注意力掩码改动都必须通过精度回归测试，确认没有引入位置编码错位或跨请求缓存串扰。`bench_accuracy.py` 以 `temperature=0`、`stream=False`、默认并发 `8` 评测 **MMLU**（多选题，默认 `max_tokens=32`，正则提取独立选项字母 `A`–`D`）或 **GSM8K**（数学应用题，默认 `max_tokens=512`，优先解析 `#### <number>`）：
 
 ```bash
-# MMLU — 200 题，输出极短，评测快
+# MMLU — 200 questions, fast (short outputs)
 python -m benchmark.bench_accuracy --dataset mmlu --num-samples 200
 
-# GSM8K — 100 道数学应用题
+# GSM8K — 100 math word problems
 python -m benchmark.bench_accuracy --dataset gsm8k --num-samples 100
 
-# 按学科过滤 MMLU
+# Filter MMLU by subject
 python -m benchmark.bench_accuracy --dataset mmlu --subjects abstract_algebra,anatomy
 ```
 
-关键参数：`--dataset`（`mmlu` / `gsm8k`）、`--num-samples`、`--max-tokens`、`--concurrency`（默认 `8`）、`--base-url`、`--subjects`。
+关键参数：`--dataset`（`mmlu` / `gsm8k`）、`--num-samples`（默认 `200`）、`--max-tokens`（默认 MMLU `32` / GSM8K `512`）、`--concurrency`（默认 `8`）、`--base-url`、`--subjects`。
+
+### 7.3 Milestone 1 常见工程缺陷排错清单
+
+实现 Part A 与 Part B 时，以下 6 类错误最为隐蔽，建议在跑通冒烟测试后逐项核查：
+
+| 常见故障现象 | 根因定位 | 正确写法与校验手段 |
+| :--- | :--- | :--- |
+| 批处理输出全 `NaN` 或乱码 | 掩码切片写成 `cl:` 而非 `cl:max_cache_len`，把索引 `max_cache_len` 处的新 Token 也遮成了 `-inf`（当 `cl == 0` 时整行全 `-inf`） | 严格限定 `attention_mask[i, 0, 0, cl:max_cache_len] = float("-inf")`，确认末位 `max_cache_len` 恒为 `0` |
+| 单请求正常、长短混批时短请求语义崩坏 | `position_ids` 错填成统一值 `max_cache_len` 而非各请求真实长度 `cl` | `position_ids = torch.tensor([[cl] for cl in cache_lens], ...)`；用不同 Prompt 长度并发对比单请求贪婪输出是否逐 Token 完全一致 |
+| 生成前几个 Token 正常、越往后越胡言乱语 | 前向后直接保存了带中间零填充的 `new_kv_caches`，导致下一步 `cache_len` 虚增且零向量混入历史 | 必须执行 `torch.cat([k_full[:, :, :cl, :], k_full[:, :, -1:, :]], dim=2)`，断言写回后长度为 `cl + 1` |
+| `F.pad` 报错维度不匹配或显存暴涨 | 误将 `F.pad` 参数按正序维度填写，把 `pad_len` 填到了 `head_dim` 上 | PyTorch `F.pad` 从最后一维倒序配对：对 `(1, kv_heads, seq_len, head_dim)` 传 `(0, 0, 0, pad_len)` |
+| SDPA 抛出 dtype 不匹配异常或性能骤降 | `attention_mask` 未指定 `dtype=self.dtype` 而默认创建为 FP32 | 与模型保持一致精度 `dtype=self.dtype`（BF16 / FP16） |
+| 长时间压测显存持续爬升直至 OOM | 请求结束时未将 `req.kv_cache = None`，已完成的 `Request` 若被引用链持有则 KV 张量无法回收 | 在 `_finish_request()` 中第一时间清空 `req.kv_cache = None` |
 
 ---
 
-## 5. Milestone 1 任务说明书（`milestones/milestone1.md`）
+## 本章衔接导读
 
-### 5.1 目标（Objective）
-
-将朴素调度器从**一次只处理单个请求**改造为**在单次 GPU 前向传播中批处理多个请求**，随后进一步升级为**迭代级（连续）批处理（Iteration-Level / Continuous Batching）**，使新到达的请求无需等待整批请求全部排空即可加入当前运行批次。
-
-在 Milestone 1 中，所有显存分配仍然按需动态进行（on-the-fly）——暂不引入内存池或分页机制。KV Cache 仍是由 PyTorch 默认 CUDA 分配器管理的逐请求连续张量。
-
-### 5.2 背景（Background）
-
-基线调度器（Baseline）采用最朴素的策略：挑选一个请求，完成其 Prefill，再将其 Decode 至结束，然后才处理下一个请求。在这种模式下，GPU 大部分时间处于空闲状态，因为每次前向传播本质上只是单序列的**矩阵-向量乘法（Matrix-Vector Product）**。
-
-现代 GPU 是为大规模**矩阵-矩阵乘法（Matrix-Matrix Multiplication）**设计的。将多个请求合并到单次前向传播中，会把细长的矩阵-向量算子转化为厚实的矩阵-矩阵算子，从而大幅提升硬件利用率。
-
-### 5.3 Part A：带填充的批处理前向传播（Batched Forward Pass）
-
-#### 需要修改的内容
-
-1. **Scheduler（`miniengine/scheduler.py`）**：不再把单个请求一直跑到结束，而是从等待队列 `waiting` 中准入最多 `max_running` 条请求，对每条请求分别执行 Prefill（仍逐条进行），随后在单次批处理前向传播中**同时对所有正在运行的请求执行 Decode**。
-2. **Engine（`miniengine/engine.py`）**：新增 `batched_decode(requests)` 方法，完成以下步骤：
-   - 堆叠每条请求上一步生成的最后一个 token → 形状 `(batch, 1)`
-   - 将各请求的 KV Cache 填充对齐到当前批内的最大缓存长度 `max_cache_len`
-   - 构造注意力掩码（Attention Mask）以屏蔽填充位置
-   - 执行一次批处理模型前向传播
-   - 提取每条请求真实的 KV Cache（真实历史部分 + 新生成的 token）并完成采样
-3. **Model（`miniengine/model.py`）**：将可选参数 `attention_mask` 沿着 `Attention → TransformerBlock → TransformerModel → CausalLM` 链路透传。当提供 `attention_mask` 时，将其传给 `F.scaled_dot_product_attention(attn_mask=...)`；当为 `None` 时，回退到原有的 `is_causal` 逻辑。
-
-#### 核心技术细节
-
-- **填充与掩码构造（Padding）**：假设一个批次内各请求的缓存长度为 `[100, 200, 150]`，需在序列维（dim=2）上将所有 KV Cache 填充到 `200`。模型内部拼接新 token 的 K/V 后，总 KV 长度为 `201`。注意力掩码形状为 `(batch, 1, 1, 201)`——需要掩盖每条请求**真实缓存末尾到索引 `200` 之间**的填充区间。
-- **RoPE 位置编码正确性（RoPE correctness）**：每条请求的 `position_ids` 必须是它**自身的真实缓存长度**（而非填充后的统一长度 `max_cache_len`）。旧缓存中的 K 向量在当初计算时就已经编码了正确的 RoPE；填充位置会被注意力掩码屏蔽，因此其 RoPE 值无关紧要。
-- **前向后的 KV 提取（KV extraction after forward）**：模型前向返回的 KV 张量形状为 `(batch, kv_heads, max_cache_len + 1, head_dim)`，中间夹着无效的填充片段。对于真实历史长度为 `L` 的第 `i` 条请求，必须截取 `[:, :, :L, :]`（旧历史）和 `[:, :, -1:, :]`（新 token）并拼接在一起，切勿把中间的零填充保留到下一步。
-- **Prefill 保持非批处理（Prefill stays unbatched）**：不同请求的 Prompt 长度差异很大，做批处理 Prefill 需要处理变长填充与复杂的因果掩码。解码阶段才是吞吐增益的主要来源——Prefill 只是每条请求一次性的开销。
-
-#### 预期性能提升
-
-在并发度 `concurrency = 16` 时，批处理 Decode 应比基线实现快 **5–7×**，因为各线性层（QKV 投影、MLP）现在处理的是 `(16, ...)` 的批量张量，而不是 16 次独立的 `(1, ...)` 调用。
-
-### 5.4 Part B：连续批处理 / 迭代级批处理（Continuous Batching）
-
-#### 需要修改的内容
-
-重写调度器的 `step()`（对应代码中的 `_step_batched()`），使其按以下两阶段运行：
-
-1. **Phase 1**：对所有新准入的请求逐条执行 Prefill（one by one）
-2. **Phase 2**：对**所有**正在运行的请求（包括刚刚在 Phase 1 完成 Prefill 的新请求）执行单次批处理 Decode（`batched_decode`）
-3. 凡是完成生成的请求立即从 `running` 中移除；其占用的并发槽位在**下一次 `step()`** 立即可供新请求使用。
-
-这意味着批次组成在**每一次迭代**都会动态变化——刚刚结束 Prefill 的请求在同一 `step()` 内就能直接加入 Decode 批次，而已完成请求的槽位也会在下一 `step()` 立刻释放给等待队列。任何请求都不再需要等待整批排空才能被准入。
-
-#### 为什么这很重要
-
-在静态批处理（Static Batching）下，如果一个包含 8 条请求的批次中有 1 条提前结束，它的槽位就会一直闲置，直到其余 7 条全部生成完毕。而在迭代级批处理下，等待队列中的新请求在紧接着的下一个 `step()` 就能填补空位，从而显著改善三大指标：
-
-- **首字延迟（TTFT, Time-to-first-token）**：新请求无需干等旧批排空，启动更快。
-- **GPU 空闲时间（GPU idle time）**：只要还有等待工作，批次就能持续保持满载。
-- **尾延迟（Tail latency）**：短请求不会被同批里的长生成请求“绑架”拖累。
-
-### 5.5 验证方法与验收指标（Validation & Files to Modify）
-
-使用服务基准脚本量化对比改动前后的提升：
-
-```bash
-# 启动服务器（在 L4/A100 等支持 BF16 的 GPU 上推荐 bfloat16；T4 上可用 float16）
-python -m miniengine --model Qwen/Qwen3-4B-Instruct-2507 --dtype bfloat16 --mode batched
-
-# 运行服务吞吐与延迟基准测试
-python -m benchmark.bench_serving --input-len 512 --output-len 256 --concurrencies 1,4,8,16
-```
-
-**需与 Baseline 对比的核心指标：**
-
-| 指标 | 预期变化与观测位置 |
-| :--- | :--- |
-| **Generation throughput (tok/s)** | 应随并发度显著扩展（在 `conc=16` 时达到 baseline 的 **5–7×**） |
-| **TTFT p50** | 应与 baseline 持平或略优（连续批处理下排队时间减少） |
-| **Completion latency p50** | 在较高并发下应大幅下降 |
-
-**需修改的文件清单：**
-
-| 文件 | 修改内容 |
-| :--- | :--- |
-| `miniengine/model.py` | 为 `Attention`、`TransformerBlock`、`TransformerModel`、`CausalLM` 的 `forward` 添加 `attention_mask` 参数 |
-| `miniengine/engine.py` | 新增 `batched_decode()` 方法 |
-| `miniengine/scheduler.py` | 重写 `step()`（实现 `_step_batched()`）以支持批处理与迭代级连续批处理 |
+- **向上追溯理论**：[Lecture 05：批处理与迭代级调度](../lec05-batching/) 完整推导了 Clipper 的 AIMD 自适应批处理与 Orca 的选择性批处理（Selective Batching）架构；[Lecture 03：现代推理服务引擎](../lec03-serving-engines/) 剖析了 PagedAttention 与 RadixAttention 的系统动机。
+- **向下进入演进**：完成 Milestone 1 后，即可在 [Milestone 2：分页 KV Cache 与 CUDA Graph](../milestone2-paged-kv/) 中用 `KVMemoryPool`、FlashInfer/FlashAttention Varlen 与 CUDA Graph 彻底消除本节遗留的右填充拷贝、显存碎片与 CPU 发射瓶颈。

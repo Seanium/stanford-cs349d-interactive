@@ -76,149 +76,278 @@
           <a href="../../lec09-context-management/">切换至完整精译版 →</a>
         </div>
       </header>
-      <article class="prose"><p>现代大语言模型推理已从单轮短问答全面演进为长文档理解、多轮 Agent 轨迹推演与大规模检索增强生成（RAG），输入上下文长度普遍跨越 $32\text{K}\text{–}1\text{M}$ tokens。在此范式下，<strong>KV Cache 取代模型权重成为集群中体积最大、生命周期最复杂的一等状态资产</strong>：单卡 HBM 仅 $24\text{–}192\text{ GiB}$，仅依赖单机 GPU 显存的前缀缓存（如 vLLM PagedAttention 或 SGLang RadixAttention）一旦遭遇工作集溢出，便会触发缓存淘汰雪崩并退化为昂贵的 $O(L^2)$ 重复 Prefill。Lecture 9（Context Management）系统回答了如何将 KV Cache 扩展至<strong>主机 DRAM、NVMe SSD 与跨节点 RDMA 存储池</strong>，并通过网络流式压缩与 GPU 辅助 I/O 突破带宽墙与存储墙。</p>
+      <article class="prose"><p>本讲对应 Stanford CS349D（Spring 2026）<strong>Lecture 09: Context Management</strong>（2026 年 4 月 27 日，Christos Kozyrakis 主讲），精研两篇必读论文——<a href="https://arxiv.org/abs/2407.00079">Mooncake</a>（USENIX FAST '25 Best Paper）与 <a href="https://arxiv.org/abs/2310.07240">CacheGen</a>（ACM SIGCOMM '24）——以及选读论文 <a href="https://arxiv.org/abs/2508.18572">Strata</a>（SGLang 生产实践），并直接落地至 <strong>CS349D-MiniEngine</strong> <a href="../milestone4-advanced/">Milestone 4 Track 1</a>（<code>HiCache</code>）。当长文档分析、多轮 Agent 轨迹推演与大规模 RAG 将输入长度推升至 $32\text{K}\text{–}1\text{M}$ tokens 时，<strong>KV Cache 取代模型权重成为集群中体积最大、生命周期最复杂的一等状态资产</strong>。本讲承接 <a href="../lec03-serving-engines/">Lecture 03</a> 的单机分页/前缀树缓存、<a href="../lec06-disaggregation/">Lecture 06</a> 的 PD 分离与 <a href="../lec08-sglang-guest/">Lecture 08</a> 的 SGLang 生产架构，自底向上打通“重算 vs. 拉取”带宽交叉定理、集群级 RDMA 分布式 KV 池、面向低速网络的熵压缩流式协议、单机 128B GPU 辅助 I/O 与多轮对话 LRU 悬崖消除。</p>
 <div class="guide-hero-grid">
-<div class="guide-card accent-blue"><div class="guide-card-title">底层物理边界：重算 vs 拉取</div>
-    KV 传输耗时呈 $O(L)$，而 Prefill 重算含 $O(L^2)$ 注意力项。只有当等效链路带宽 $r_{\text{comp}} B_{\text{link}}$ 跨过临界阈值（或 $L > L^*$），分层缓存才真正优于现场重算。</div>
-<div class="guide-card accent-green"><div class="guide-card-title">Mooncake（FAST '25 最佳论文）</div>
-    Moonshot AI (Kimi) 生产架构：复用集群闲置 CPU DRAM/SSD/RDMA 构建全局 KV 池，以 Conductor 协同命中与负载，并用 Early Rejection 根治过载雪崩。</div>
-<div class="guide-card accent-amber"><div class="guide-card-title">CacheGen（SIGCOMM '24）</div>
-    将 KV Cache 视为面向波动网络的流式张量资产，融合锚点差分编码、分层非对称量化与 GPU 算术编码，压缩体积 $3.5\times\text{–}4.3\times$。</div>
-<div class="guide-card accent-red"><div class="guide-card-title">Strata &amp; MiniEngine HiCache</div>
-    Strata 以布局解耦 + 128B GPU-Assisted I/O 消除分页 H2D 碎片并实现最高 $5\times$ TTFT 加速；直接映射至课程 Milestone 4 Track 1 的多轮悬崖实战。</div>
+  <div class="guide-card accent-blue">
+    <div class="guide-card-title">Part 1 · 带宽交叉第一性原理</div>
+    <p>展开因果 Prefill 的 $O(L + L^2)$ 精确算力账本，严格推导无条件胜出临界带宽 $B_{\text{crit}}^{(0)}$ 与交叉上下文长度 $L^*$。</p>
+  </div>
+  <div class="guide-card accent-green">
+    <div class="guide-card-title">Part 2 · Mooncake（FAST '25 最佳论文）</div>
+    <p>复用全集群闲置 DRAM/SSD/RDMA 构建全局 KV 池，以 CPP + 逐层异步传输、Conductor 路由与 Early Rejection 根治过载雪崩。</p>
+  </div>
+  <div class="guide-card accent-amber">
+    <div class="guide-card-title">Part 3 · CacheGen（SIGCOMM '24）</div>
+    <p>融合锚点差分方差缩减、分层非对称量化与 GPU 算术编码逼近香农熵，配合 ABR 控制器在波动以太网上压缩体积 $3.5\times\text{–}4.3\times$。</p>
+  </div>
+  <div class="guide-card accent-red">
+    <div class="guide-card-title">Part 4–5 · Strata 与 MiniEngine HiCache</div>
+    <p>以布局解耦与 128B GPU-Assisted I/O 根除分页 PCIe 碎片（TTFT 降 $5\times$），并推导 M4 Track 1 多轮 LRU 悬崖与五大并发陷阱。</p>
+  </div>
 </div>
 <hr>
-<h2 id="step-1-重算-vs-拉取带宽交叉定理bandwidth-crossover-theorem"><span class="step-badge">Step 1</span> “重算 vs 拉取”带宽交叉定理（Bandwidth Crossover Theorem）</h2>
-<p>在纯 GPU 引擎中，命中 HBM 中的 KV 页几乎零开销（只需追加页表索引）。然而，一旦将 KV Cache 卸载到本机 CPU DRAM、NVMe SSD 或远端服务器内存中，<strong>复用缓存的 I/O 延迟就不再为零</strong>。系统调度器必须在两条执行路径之间做出定量裁决：</p>
+<h2 id="part-1-长上下文三堵物理墙与重算-vs-拉取带宽交叉定理"><span class="step-badge">Part 1</span> 长上下文三堵物理墙与“重算 vs. 拉取”带宽交叉定理</h2>
+<h3 id="11-为什么单机-hbm-缓存会在长上下文负载下失效">1.1 为什么单机 HBM 缓存会在长上下文负载下失效？</h3>
+<p>在单卡显存容量严格受限（NVIDIA L4 为 $24\text{ GiB}$、H100 为 $80\text{ GiB}$、H200 为 $141\text{ GiB}$）的物理约束下，仅依赖单机 GPU HBM 的前缀缓存（如 vLLM PagedAttention 与单机版 SGLang RadixAttention）在面对长上下文多轮负载时必然撞上三堵相互交织的系统墙：</p>
+<ol>
+<li><strong>容量墙（Capacity Wall）</strong>：以主流 GQA 模型为例，<code>Llama-3-8B</code> 单 token 的 BF16 KV Cache 占 $128\text{ KiB}$，<code>Qwen3-8B</code> 占 $144\text{ KiB}$，<code>Llama-3-70B</code> 占 $320\text{ KiB}$。单条 $128\text{K}$ tokens 的上下文即吞掉 $16\text{–}40\text{ GiB}$ 显存；在多轮并发会话中，历史 KV 很快因工作集溢出而被 LRU 逐出，引发跨轮次命中率悬崖式坍塌并退化为昂贵的 $O(L^2)$ 重复 Prefill。</li>
+<li><strong>传输带宽墙（Bandwidth Wall）</strong>：命中 HBM 内的 KV 页几乎零延迟（仅追加页表索引）；但一旦把 KV Cache 卸载（Offload）至主机 CPU DRAM、本地 NVMe SSD 或远端服务器内存，复用缓存便伴随显著的 I/O 与互联延迟。系统必须在两条路径间做定量裁决：
 <ul>
-<li><strong>Fetch 路径</strong>：跨互联拉取已缓存的 KV 张量（必要时附带 GPU 端解压开销），时间复杂度为 $O(L)$；</li>
-<li><strong>Recompute 路径</strong>：仅发送体积可忽略的文本 token IDs（每 token 仅 $4\text{ B}$），在本地 GPU 上重新执行一次因果（Causal）Prefill，时间复杂度为 $O(L + L^2)$。</li>
+<li><strong>Fetch 路径</strong>：跨互联拉取已缓存的 KV 张量（可选附带 GPU 端解压），耗时随上下文长度 $L$ 呈 $O(L)$ 线性增长；</li>
+<li><strong>Recompute 路径</strong>：仅发送体积可忽略的原始文本 token IDs（每 token 仅 $4\text{ B}$），在本地 GPU 上重新执行因果（Causal）Prefill，耗时含 $O(L)$ 线性投影项与 $O(L^2)$ 注意力项。</li>
 </ul>
-<h3 id="推导一严格推导出临界带宽-btextcrit0-与交叉上下文长度-l">推导一：严格推导出临界带宽 $B_{\text{crit}}^{(0)}$ 与交叉上下文长度 $L^*$</h3>
-<p><strong>第一步：核算单 token KV 缓存体积 $m_{\text{KV}}$</strong>。设模型共有 $n_{\text{layers}}$ 个 Transformer 层，每层有 $n_{\text{kv\_heads}}$ 个 Key/Value 注意力头（在 GQA/MQA 下远小于查询头数 $n_q$），单头维度为 $d_{\text{head}}$，存储精度为 $b_{\text{dtype}}$ 字节（BF16/FP16 取 $2\text{ B}$，FP8 取 $1\text{ B}$）。每个 token 在所有层的 K 与 V 总字节数为：</p>
+</li>
+<li><strong>调度与过载雪崩（Scheduling &amp; Overload Collapse）</strong>：真实生产流量存在剧烈的前缀热度倾斜（Prefix Skew）与流量突发尖峰（Burstiness），且长 Prefill 会严重阻塞在线 Decode 的字间延迟（TBT）。在过载区间内，无准入控制的 FIFO 排队会让所有请求在耗尽 GPU Prefill 算力后因 TTFT 超时而沦为无效吞吐，导致系统 <strong>Goodput 骤降至零</strong>。</li>
+</ol>
+<p>Lecture 9 的三篇代表作分别占据集群级、网络传输级与单机分层 I/O 级三个正交系统层面：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">论文与出处</th>
+<th style="text-align:left">系统层次</th>
+<th style="text-align:left">攻克的核心瓶颈</th>
+<th style="text-align:left">核心架构原语</th>
+<th style="text-align:left">关键实测收益</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Mooncake</strong> (<code>arXiv:2407.00079</code>, FAST '25 Best Paper)</td>
+<td style="text-align:left">集群级分离式架构</td>
+<td style="text-align:left">集群 HBM 容量墙、P/D 阶段干扰、热点倾斜、高过载 Goodput 坍塌</td>
+<td style="text-align:left">全局 CPU DRAM/SSD/RDMA 分布式 KV 池、CPP + 逐层异步传输、Conductor、Early Rejection</td>
+<td style="text-align:left">仿真 Goodput 最高提升 <strong>+525%</strong>；Kimi 生产流量多承载 <strong>+75%</strong> 请求</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>CacheGen</strong> (<code>arXiv:2310.07240</code>, SIGCOMM '24)</td>
+<td style="text-align:left">网络传输级压缩流协议</td>
+<td style="text-align:left">10–100 Gbps 通用以太网/对象存储下原始 KV 传输慢于本地重算</td>
+<td style="text-align:left">锚点差分编码、分层自适应量化、GPU 并行算术编码、ABR 带宽自适应控制器</td>
+<td style="text-align:left">KV 体积缩减 <strong>3.5×–4.3×</strong>；上下文加载与处理总延迟降 <strong>3.2×–3.7×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Strata</strong> (<code>arXiv:2508.18572</code>, 2025, SGLang 生产实践)</td>
+<td style="text-align:left">单机分层 I/O 加速引擎</td>
+<td style="text-align:left">分页 KV 导致的 PCIe/SSD 碎片化（Loading-Bound）与延迟命中停顿</td>
+<td style="text-align:left">主机/GPU 布局解耦、128B 粒度 GPU-Assisted I/O 内核、缓存感知重叠调度</td>
+<td style="text-align:left">相比 vLLM+LMCache TTFT 降最高 <strong>5×</strong>；相比 TensorRT-LLM 提速 <strong>3.75×</strong></td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h3 id="12-推导一严格导出临界带宽-btextcrit0-与交叉上下文长度-l">1.2 推导一：严格导出临界带宽 $B_{\text{crit}}^{(0)}$ 与交叉上下文长度 $L^*$</h3>
+<p>为了定量判定任意存储介质与互联链路是否值得复用缓存，下面从硬件指令量与字节流第一性原理出发，逐项展开推导。</p>
+<p><strong>第一步：核算单 Token KV 缓存体积 $m_{\text{KV}}$</strong></p>
+<p>设 Transformer 模型共有 $n_{\text{layers}}$ 层，每层拥有 $n_{\text{kv\_heads}}$ 个 Key/Value 注意力头（在 GQA/MQA 下远小于查询头数 $n_q$），单头维度为 $d_{\text{head}}$，KV 存储精度为 $b_{\text{dtype}}$ 字节（BF16/FP16 取 $2\text{ B}$，FP8 取 $1\text{ B}$）。每个 token 在全模型 K 与 V 两个张量上的总字节数为：</p>
 <p>\[m_{\text{KV}} = 2 \cdot n_{\text{layers}} \cdot n_{\text{kv\_heads}} \cdot d_{\text{head}} \cdot b_{\text{dtype}}\]</p>
-<p>代入三款课程与工业界代表模型的真实结构参数：</p>
-<ul>
-<li><strong>Llama-3-8B</strong>（$n_{\text{layers}}=32, n_{\text{kv\_heads}}=8, d_{\text{head}}=128$, BF16）：$m_{\text{KV}} = 2 \times 32 \times 8 \times 128 \times 2 = 131{,}072\text{ B} = 128\text{ KiB/token}$；</li>
-<li><strong>Qwen3-8B</strong>（CS349D-MiniEngine 基准模型，$n_{\text{layers}}=36, n_{\text{kv\_heads}}=8, d_{\text{head}}=128$, BF16）：$m_{\text{KV}} = 2 \times 36 \times 8 \times 128 \times 2 = 147{,}456\text{ B} = 144\text{ KiB/token}$；</li>
-<li><strong>Llama-3-70B</strong>（$n_{\text{layers}}=80, n_{\text{kv\_heads}}=8, d_{\text{head}}=128$, BF16）：$m_{\text{KV}} = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680\text{ B} = 320\text{ KiB/token}$。</li>
-</ul>
-<p><strong>第二步：建立 Fetch 路径延迟模型 $T_{\text{fetch}}$</strong>。对于长度为 $L$ tokens 的命中前缀，原始 KV 体积为 $L \cdot m_{\text{KV}}$。若采用压缩率为 $r_{\text{comp}} \ge 1$ 的编码（原生 BF16 为 $r_{\text{comp}}=1$，CacheGen 可达 $3.5\text{–}4.3$），经有效带宽为 $B_{\text{link}}$ 的互联链路传输，并在 GPU 端以每 token $\tau_{\text{dec}}$ 秒的速率解压，加上固定控制面/内核启动延迟 $t_0$，则总拉取延迟为：</p>
-<p>\[T_{\text{fetch}}(L, B_{\text{link}}, r_{\text{comp}}) = t_0 + \left(\frac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}} + \tau_{\text{dec}}\right) \cdot L\]</p>
-<p><strong>第三步：建立因果 Prefill 重算延迟模型 $T_{\text{recompute}}$</strong>。在有效算力为 $F_{\text{eff}}$（FLOP/s，已计入 Tensor Core 实测 MFU 利用率）的 GPU 组上，对长度 $L$ 的前缀从头执行因果自回归前向（假设单向无历史缓存复用）：</p>
+<p>代入四类典型模型配置（BF16 精度）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">代表模型</th>
+<th style="text-align:left">$n_{\text{layers}}$</th>
+<th style="text-align:left">$n_{\text{kv\_heads}}$</th>
+<th style="text-align:left">$d_{\text{head}}$</th>
+<th style="text-align:left">单 Token KV 体积 $m_{\text{KV}}$</th>
+<th style="text-align:left">单条 $128\text{K}$ 上下文 KV 体积</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Llama-3-8B</strong>（GQA-4）</td>
+<td style="text-align:left">32</td>
+<td style="text-align:left">8</td>
+<td style="text-align:left">128</td>
+<td style="text-align:left">$131{,}072\text{ B} = 128\text{ KiB}$</td>
+<td style="text-align:left">$16.0\text{ GiB}$</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Qwen3-8B</strong>（MiniEngine 基准）</td>
+<td style="text-align:left">36</td>
+<td style="text-align:left">8</td>
+<td style="text-align:left">128</td>
+<td style="text-align:left">$147{,}456\text{ B} = 144\text{ KiB}$</td>
+<td style="text-align:left">$18.0\text{ GiB}$</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Llama-3-70B</strong>（GQA-8）</td>
+<td style="text-align:left">80</td>
+<td style="text-align:left">8</td>
+<td style="text-align:left">128</td>
+<td style="text-align:left">$327{,}680\text{ B} = 320\text{ KiB}$</td>
+<td style="text-align:left">$40.0\text{ GiB}$</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>同规模 8B MHA</strong>（无 GQA）</td>
+<td style="text-align:left">32</td>
+<td style="text-align:left">32</td>
+<td style="text-align:left">128</td>
+<td style="text-align:left">$524{,}288\text{ B} = 512\text{ KiB}$</td>
+<td style="text-align:left">$64.0\text{ GiB}$</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>第二步：建立 Fetch 路径延迟模型 $T_{\text{fetch}}$</strong></p>
+<p>对于长度为 $L$ tokens 的命中前缀，原始 KV 总字节数为 $L \cdot m_{\text{KV}}$。设编码压缩倍率为 $r_{\text{comp}} \ge 1$（原生 BF16 为 $r_{\text{comp}} = 1$，CacheGen 可达 $3.5\text{–}4.3$），互联链路的实测有效吞吐为 $B_{\text{link}}^{\text{eff}}$（Byte/s），GPU 端单 token 解压与反量化耗时为 $\tau_{\text{dec}}$（s/token，未压缩时 $\tau_{\text{dec}} = 0$），控制面索引与内核/DMA 启动固定开销为 $t_0$，则 Fetch 路径端到端延迟为：</p>
+<p>\[T_{\text{fetch}}(L, B_{\text{link}}^{\text{eff}}, r_{\text{comp}}) = t_0 + \left(\frac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}}\right) \cdot L\]</p>
+<p><strong>第三步：逐项展开因果 Prefill 重算 FLOPs 与延迟模型 $T_{\text{recompute}}$</strong></p>
+<p>在聚合有效 Prefill 算力为 $F_{\text{eff}}$（FLOP/s，已折算 Tensor Core 实测 MFU 利用率）的 GPU 组上，对长度 $L$ 的序列从头执行因果自回归前向（无历史 KV 复用），计算量由两项构成：</p>
 <ol>
-<li><strong>线性投影与 MLP 层（QKV/O 投影与 SwiGLU FFN）</strong>：标准矩阵乘 $y = xW$ 对每个参数贡献约 $2$ 次浮点运算（1 乘 + 1 加），$L$ 个 token 共需 $2 N_{\text{params}} L$ FLOPs（严格计为非嵌入参数量，对 8B+ 模型与总参数 $N_{\text{params}}$ 几乎一致）；</li>
-<li><strong>因果 Self-Attention 层（$QK^\top$ 与 $PV$）</strong>：每层 $QK^\top$ 完整矩阵为 $L \times L \times d_{\text{model}}$（乘加 $2 L^2 d_{\text{model}}$），因果下三角掩码使有效计算减半至 $L^2 d_{\text{model}}$；同理 $PV$ 加权求和亦占 $L^2 d_{\text{model}}$。汇总 $n_{\text{layers}}$ 层共需 $2 n_{\text{layers}} d_{\text{model}} L^2$ FLOPs。</li>
+<li><strong>线性投影与 FFN 层（Q/K/V/O 投影与 SwiGLU MLP）</strong>：标准矩阵乘 $Y = XW$ 对每个非嵌入参数贡献 $2$ 次浮点运算（1 次乘法 + 1 次累加）。对 $L$ 个 token 合计：
+\[\text{FLOPs}_{\text{lin}}(L) = 2 N_{\text{params}} \cdot L\]</li>
+<li><strong>因果自注意力层（$QK^\top$ 与 $PV$）</strong>：设模型隐藏维 $d_{\text{model}} = n_q \cdot d_{\text{head}}$。在单层内，第 $i$ 个位置（$1 \le i \le L$）的查询向量 $q_i \in \mathbb{R}^{d_{\text{model}}}$ 仅与前 $i$ 个键向量做点积并加权求和对应值向量，单位置乘加次数为 $2 i d_{\text{model}}$（$QK^\top$）$+ 2 i d_{\text{model}}$（$PV$）$= 4 i d_{\text{model}}$。对全序列 $i = 1, \dots, L$ 及全部 $n_{\text{layers}}$ 层求和：
+\[\text{FLOPs}_{\text{attn}}(L) = n_{\text{layers}} \sum_{i=1}^{L} 4 i d_{\text{model}} = 4 n_{\text{layers}} d_{\text{model}} \cdot \frac{L(L + 1)}{2} \approx 2 n_{\text{layers}} d_{\text{model}} \cdot L^2\]</li>
 </ol>
-<p>因此本地重算耗时为：</p>
+<p>合并线性项与二次项，得到本地重算延迟的精确表达式：</p>
 <p>\[T_{\text{recompute}}(L) = \frac{2 N_{\text{params}}}{F_{\text{eff}}} \cdot L + \frac{2 n_{\text{layers}} d_{\text{model}}}{F_{\text{eff}}} \cdot L^2\]</p>
-<div class="formula-card"><div class="box-label">核心定理 · Recompute vs Fetch 带宽交叉定理</div>
-<p>忽略微小固定启动开销 $t_0$，拉取已缓存 KV 严格快于从头重算（$T_{\text{fetch}} < T_{\text{recompute}}$）的充要条件为：</p>
-<p>\[\underbrace{\frac{2 N_{\text{params}}}{F_{\text{eff}}}}_{c_{\text{lin}}} + \underbrace{\frac{2 n_{\text{layers}} d_{\text{model}}}{F_{\text{eff}}}}_{c_{\text{quad}}} \cdot L \;>\; \frac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}} + \tau_{\text{dec}}\]</p>
-<p>由此立即得到决定分层存储架构生死的两项定量判据：</p>
+<div class="formula-card">
+<div class="box-label">Theorem 1 · Recompute vs. Fetch 带宽交叉定理（Bandwidth Crossover Theorem）</div>
+<p>定义线性计算斜率 $c_{\text{lin}} = \dfrac{2 N_{\text{params}}}{F_{\text{eff}}}$（s/token）与二次注意力斜率 $c_{\text{quad}} = \dfrac{2 n_{\text{layers}} d_{\text{model}}}{F_{\text{eff}}}$（$\text{s/token}^2$），并记单 token 等效拉取耗时为 $c_{\text{io}} = \dfrac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}}$。</p>
+<p>拉取已缓存 KV 严格快于现场重算（$T_{\text{fetch}}(L) < T_{\text{recompute}}(L)$）的充要条件为：</p>
+<p>\[c_{\text{quad}} L^2 + (c_{\text{lin}} - c_{\text{io}}) L - t_0 > 0\]</p>
+<p>两边同除 $L > 0$，等价于单 token 平均重算耗时大于平均拉取耗时：</p>
+<p>\[c_{\text{lin}} + c_{\text{quad}} L \;>\; \frac{t_0}{L} + \frac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}}\]</p>
+<p>由此立即导出决定分层存储架构可行性的三项定量判据：</p>
 <ol>
-<li><strong>全长度无条件胜出的临界带宽 $B_{\text{crit}}^{(0)}$</strong>（令 $L \to 0$ 且 $\tau_{\text{dec}} \approx 0$，即连线性计算项都慢于传输）：</li>
+<li><strong>一般交叉上下文长度 $L^*$（含固定启动开销 $t_0 \ge 0$）</strong>：取二次不等式正根，
+\[L^* = \frac{(c_{\text{io}} - c_{\text{lin}}) + \sqrt{(c_{\text{io}} - c_{\text{lin}})^2 + 4 c_{\text{quad}} t_0}}{2 c_{\text{quad}}}\]</li>
+<li><strong>忽略启动开销（$t_0 \to 0$）时的退化闭式解</strong>：
+\[L^* = \max\!\left(0,\; \frac{c_{\text{io}} - c_{\text{lin}}}{c_{\text{quad}}}\right) = \max\!\left(0,\; \frac{\dfrac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}} - c_{\text{lin}}}{c_{\text{quad}}}\right)\]</li>
+<li><strong>全长度无条件胜出的临界带宽 $B_{\text{crit}}^{(0)}$</strong>（令 $t_0 \to 0,\; \tau_{\text{dec}} \to 0$ 且要求 $L^* = 0$，即连线性投影都慢于传输）：
+\[B_{\text{crit}}^{(0)} = \frac{m_{\text{KV}}}{r_{\text{comp}} \cdot c_{\text{lin}}} = \frac{m_{\text{KV}} \cdot F_{\text{eff}}}{2 N_{\text{params}} \cdot r_{\text{comp}}}\]</li>
 </ol>
-<p>\[B_{\text{crit}}^{(0)} = \frac{m_{\text{KV}} \cdot F_{\text{eff}}}{2 N_{\text{params}} \cdot r_{\text{comp}}}\]</p>
-<ol start="2">
-<li><strong>当物理链路带宽受限（$B_{\text{link}} < B_{\text{crit}}^{(0)}$）时的交叉上下文长度 $L^*$</strong>（仅当命中前缀超过 $L^*$ 时拉取才反超重算）：</li>
-</ol>
-<p>\[L^* = \max\!\left(0,\; \frac{\dfrac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}} + \tau_{\text{dec}} - c_{\text{lin}}}{c_{\text{quad}}}\right)\]</p>
 </div>
-<h3 id="五级物理互联带宽横向对标以-llama-3-8b-h100-为基准">五级物理互联带宽横向对标（以 Llama-3-8B @ H100 为基准）</h3>
-<p>代入 Llama-3-8B（$N_{\text{params}} = 8\times 10^9, n_{\text{layers}}=32, d_{\text{model}}=4096, m_{\text{KV}}=131{,}072\text{ B}$）与单卡 H100 有效 Prefill 算力 $F_{\text{eff}} = 450\text{ TFLOP/s}$：</p>
+<hr>
+<h3 id="13-七级物理互联与介质横向对标llama-3-8b-h100-基准">1.3 七级物理互联与介质横向对标（Llama-3-8B @ H100 基准）</h3>
+<p>代入 <strong>Llama-3-8B</strong>（$N_{\text{params}} = 8\times 10^9,\; n_{\text{layers}}=32,\; d_{\text{model}}=4096,\; m_{\text{KV}}=131{,}072\text{ B}$）与单卡 H100 有效 Prefill 算力 $F_{\text{eff}} = 450\text{ TFLOP/s}$：</p>
 <ul>
-<li>线性重算斜率 $c_{\text{lin}} = \frac{2 \times 8\times 10^9}{450\times 10^{12}} = 35.56\ \mu\text{s/token}$；</li>
-<li>二次注意力斜率 $c_{\text{quad}} = \frac{2 \times 32 \times 4096}{450\times 10^{12}} = 5.825 \times 10^{-4}\ \mu\text{s/token}^2$；</li>
-<li>原生 BF16 无压缩临界带宽 $B_{\text{crit}}^{(0)} = \frac{131{,}072\text{ B}}{35.56\ \mu\text{s}} \approx 3.69\text{ GB/s}$。</li>
+<li>线性重算斜率：$c_{\text{lin}} = \dfrac{2 \times 8\times 10^9}{450\times 10^{12}} = 35.56\,\mu\text{s/token}$；</li>
+<li>二次注意力斜率：$c_{\text{quad}} = \dfrac{2 \times 32 \times 4096}{450\times 10^{12}} = 5.825 \times 10^{-4}\,\mu\text{s/token}^2$；</li>
+<li>原生 BF16 无压缩临界带宽：$B_{\text{crit}}^{(0)} = \dfrac{131{,}072\text{ B}}{35.56 \times 10^{-6}\text{ s}} \approx \mathbf{3.69\text{ GB/s}}$（同规模 8B MHA 下 $m_{\text{KV}} = 512\text{ KiB}$，临界带宽放大 $4\times$ 至 $\mathbf{14.75\text{ GB/s}}$）。</li>
 </ul>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th style="text-align:left">存储 / 互联层级</th>
-<th style="text-align:left">典型有效带宽 $B_{\text{link}}$</th>
-<th style="text-align:left">原生 BF16 ($r=1$) 单 token 传输耗时</th>
-<th style="text-align:left">8B GQA ($B_{\text{crit}}^{(0)}=3.69\text{ GB/s}$) 交叉判定</th>
-<th style="text-align:left">7B MHA ($m_{\text{KV}}=512\text{ KiB}$, $B_{\text{crit}}^{(0)}=14.7\text{ GB/s}$) 判定</th>
+<th style="text-align:left">典型有效带宽 $B_{\text{link}}^{\text{eff}}$</th>
+<th style="text-align:left">8B GQA 原生单 token 耗时</th>
+<th style="text-align:left">8B GQA（$B_{\text{crit}}^{(0)} = 3.69\text{ GB/s}$）交叉判定</th>
+<th style="text-align:left">8B MHA（$B_{\text{crit}}^{(0)} = 14.75\text{ GB/s}$）交叉判定</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align:left"><strong>NVLink 4.0（机内卡间）</strong></td>
-<td style="text-align:left">$\sim 450\text{ GB/s}$ 双向（单向 $900\text{ GB/s}$ 聚合）</td>
-<td style="text-align:left">$0.29\ \mu\text{s}$</td>
-<td style="text-align:left"><strong>绝对碾压重算</strong>（快 $>120\times$）</td>
-<td style="text-align:left">绝对碾压重算（快 $>30\times$）</td>
+<td style="text-align:left">$\sim 450\text{ GB/s}$ 单向（$900\text{ GB/s}$ 双向聚合）</td>
+<td style="text-align:left">$0.29\,\mu\text{s}$</td>
+<td style="text-align:left">全长度绝对碾压重算（快 $>120\times$）</td>
+<td style="text-align:left">全长度绝对碾压重算（快 $>30\times$）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>400Gb / 200Gb IB/RoCE RDMA</strong></td>
 <td style="text-align:left">$45 / 25\text{ GB/s}$</td>
-<td style="text-align:left">$2.91 / 5.24\ \mu\text{s}$</td>
-<td style="text-align:left"><strong>全长度优于重算</strong>（Mooncake 基石）</td>
-<td style="text-align:left">400Gb 全长度胜出；200Gb 亦全长度胜出</td>
+<td style="text-align:left">$2.91 / 5.24\,\mu\text{s}$</td>
+<td style="text-align:left">全长度优于重算（Mooncake 跨机基石）</td>
+<td style="text-align:left">全长度优于重算（快 $1.7\times\text{–}3.1\times$）</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>PCIe Gen5 x16 (CPU DRAM)</strong></td>
+<td style="text-align:left"><strong>PCIe Gen5 x16（CPU DRAM）</strong></td>
 <td style="text-align:left">$\sim 50\text{ GB/s}$</td>
-<td style="text-align:left">$2.62\ \mu\text{s}$</td>
-<td style="text-align:left"><strong>全长度优于重算</strong>（快 $>13\times$）</td>
-<td style="text-align:left">全长度优于重算（快 $>3\times$）</td>
+<td style="text-align:left">$2.62\,\mu\text{s}$</td>
+<td style="text-align:left">全长度优于重算（快 $>13\times$）</td>
+<td style="text-align:left">全长度优于重算（快 $>3.4\times$）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>PCIe Gen4 x16（如 L4 Host）</strong></td>
 <td style="text-align:left">$\sim 22\text{ GB/s}$</td>
-<td style="text-align:left">$5.96\ \mu\text{s}$</td>
-<td style="text-align:left">全长度优于重算，但受限于分段拷贝发射开销</td>
-<td style="text-align:left">优于重算，要求高对齐拷贝</td>
+<td style="text-align:left">$5.96\,\mu\text{s}$</td>
+<td style="text-align:left">全长度优于重算，但受分段拷贝发射开销制约</td>
+<td style="text-align:left">优于重算，要求连续大块高对齐拷贝</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>本地 NVMe SSD（顺序大块读）</strong></td>
 <td style="text-align:left">$\sim 7\text{ GB/s}$</td>
-<td style="text-align:left">$18.7\ \mu\text{s}$</td>
-<td style="text-align:left">优于重算，但必须彻底消除随机小页 I/O 碎片</td>
-<td style="text-align:left">需 $L > 180\text{K}$ 或压缩才能胜出</td>
+<td style="text-align:left">$18.7\,\mu\text{s}$</td>
+<td style="text-align:left">优于重算，但必须彻底消除随机小页碎片</td>
+<td style="text-align:left">需 $L > 67.5\text{K}$ 或压缩才能反超重算</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>16Gb / 10Gb 以太网或碎片化 SSD</strong></td>
+<td style="text-align:left"><strong>16Gb / 10Gb 以太网或碎片 SSD</strong></td>
 <td style="text-align:left">$2.0 / 1.25\text{ GB/s}$</td>
-<td style="text-align:left">$65.5 / 104.9\ \mu\text{s}$</td>
-<td style="text-align:left"><strong>$L^* \approx 51.4\text{K} / 119.0\text{K}$</strong>：短于此长度拉取反慢于重算！</td>
-<td style="text-align:left">严重慢于重算，原生 BF16 几乎不可用</td>
+<td style="text-align:left">$65.5 / 104.9\,\mu\text{s}$</td>
+<td style="text-align:left">$L^* \approx 51.5\text{K} / 119.0\text{K}$：短于此值拉取反慢</td>
+<td style="text-align:left">$L^* \approx 389\text{K} / 659\text{K}$：原生 BF16 几乎不可用</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>10Gb 网络 + CacheGen ($r=4\times$)</strong></td>
+<td style="text-align:left"><strong>10Gb 网络 + CacheGen（$r=4\times$）</strong></td>
 <td style="text-align:left">等效 $5.0\text{ GB/s}$</td>
-<td style="text-align:left">$26.2\ \mu\text{s}$ (+解码)</td>
-<td style="text-align:left"><strong>若 $\tau_{\text{dec}} < 9\ \mu\text{s}$，则 $L^* \to 0$ 全长度反超重算</strong></td>
-<td style="text-align:left">$L^*$ 从数十万大幅左移至可用区间</td>
+<td style="text-align:left">$26.2\,\mu\text{s}$ (+解码)</td>
+<td style="text-align:left">若 $\tau_{\text{dec}} < 9.3\,\mu\text{s}$，则 $L^* \to 0$ 全长度胜出</td>
+<td style="text-align:left">$L^*$ 从 $659\text{K}$ 大幅左移至 $\sim 133\text{K}$</td>
 </tr>
 </tbody>
 </table></div>
 <div data-widget="cs349d-hicache-tier"></div>
-<div class="callout"><p><strong>系统直觉：三篇论文恰好对应公式中的三个优化杠杆</strong></p>
-<p>把交叉不等式再看一遍：$\;c_{\text{lin}} + c_{\text{quad}} L \;>\; \frac{t_0}{L} + \frac{m_{\text{KV}}}{r_{\text{comp}} B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}}$。Lecture 9 的三篇代表作各占一根杠杆：</p>
+<div class="intuition-box">
+<div class="box-label">Hands-On Guide · 交互面板实验步骤与三根系统杠杆映射</div>
+<p><strong>在上方交互组件中依次执行三组参数扫描，直接观察不同物理区间的相变</strong>：</p>
+<ol>
+<li><strong>短上下文线性区 vs. 长上下文二次区（固定压缩 <code>1×</code>，将 $L$ 从 <code>4 K</code> 拖至 <code>32 K</code> 再拖至 <code>128 K</code>）</strong>：
 <ul>
-<li><strong>Mooncake</strong> 提升集群级的 $B_{\text{link}}$（通过 RDMA Direct 把全集群闲置 DRAM/SSD 连成 $25\text{–}50\text{ GB/s}$ 级分布式池）并在调度端比较“排队 + RDMA”与重算；</li>
-<li><strong>CacheGen</strong> 放大分子分母中的压缩率 $r_{\text{comp}}$（$3.5\times\text{–}4.3\times$），让 $10\text{–}25\text{ Gbps}$ 通用以太网也能强行跨过 $B_{\text{crit}}^{(0)}$；</li>
-<li><strong>Strata</strong> 消除软件栈造成的 $t_0$ 暴涨与 $B_{\text{link}}^{\text{eff}} \ll B_{\text{link}}^{\text{peak}}$ 带宽坍塌，把分页 H2D/SSD 的实测有效带宽拉回物理上限。</li>
+<li>在 <code>L = 4 K</code> 时，重算耗时 <code>155 ms</code> 中有 $93.7\%$ 来自线性投影，NVMe SSD 顺序读取 <code>71 ms</code> 仅比重算快 $2.2\times$——一旦软件栈分页碎片导致 SSD 有效带宽折损 $3\times$，读取立即输给重算；</li>
+<li>拉到 <code>L = 128 K</code> 时，KV 体积线性增长 $32\times$ 至 <code>16.00 GB</code>（PCIe5 <code>320 ms</code>、RDMA <code>640 ms</code>、SSD <code>2286 ms</code>），而 H100 重算因 $O(L^2)$ 注意力项主导暴增 $94\times$ 至 <code>14668 ms</code>，分层拉取的优势随 $L$ 急剧拉大。</li>
 </ul>
+</li>
+<li><strong>压缩倍率的线性杠杆（固定 <code>L = 128 K</code>，将压缩倍率从 <code>1×</code> 调至 <code>4×</code>）</strong>：
+<ul>
+<li>传输体积从 <code>16.00 GB</code> 降至 <code>4.00 GB</code>，NVMe SSD 耗时从 <code>2286 ms</code> 压低至 <code>571 ms</code>，跨机 RDMA 降至 <code>160 ms</code>，使低速介质获得接近上一层硬件总线的延迟表现。</li>
+</ul>
+</li>
+<li><strong>重读交叉不等式，定位三篇论文的正交杠杆</strong>：
+\[c_{\text{lin}} + c_{\text{quad}} L \;>\; \frac{t_0}{L} + \frac{m_{\text{KV}}}{r_{\text{comp}} \cdot B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}}\]
+<ul>
+<li><strong>Mooncake</strong> 放大集群级物理带宽 $B_{\text{link}}$（借 RDMA Direct 将全集群闲置 DRAM/SSD 聚合成 $25\text{–}50\text{ GB/s}$ 分布式池），并在调度端纳入排队延迟 $T_{\text{queue}}$；</li>
+<li><strong>CacheGen</strong> 放大压缩率 $r_{\text{comp}}$（$3.5\times\text{–}4.3\times$）同时压低 GPU 解码开销 $\tau_{\text{dec}}$，使 $10\text{–}25\text{ Gbps}$ 通用以太网强行跨过 $B_{\text{crit}}^{(0)}$；</li>
+<li><strong>Strata</strong> 消除软件栈导致的 $t_0$ 膨胀与 $B_{\text{link}}^{\text{eff}} \ll B_{\text{link}}^{\text{peak}}$ 带宽坍塌，将分页 H2D 与 SSD 的有效吞吐拉回硬件物理上限。</li>
+</ul>
+</li>
+</ol>
 </div>
 <hr>
-<h2 id="step-2-mooncake以-kvcache-为中心的分离式架构fast-25-最佳论文"><span class="step-badge">Step 2</span> Mooncake：以 KVCache 为中心的分离式架构（FAST '25 最佳论文）</h2>
-<p>在 Kimi 等真实超长上下文生产集群中，GPU 节点往往配置了数 TB 的闲置 CPU DRAM、高速 NVMe SSD 与 200/400 Gbps RDMA 网卡。Mooncake（<code>arXiv:2407.00079</code>）颠覆了“以计算节点为中心、KV 仅作本地附属缓存”的传统范式，重构出<strong>以 KVCache 为中心的分离式架构（KVCache-centric Disaggregated Architecture）</strong>。</p>
-<h3 id="mooncake-全局织网fabric硬件与调度拓扑">Mooncake 全局织网（Fabric）硬件与调度拓扑</h3>
+<h2 id="part-2-mooncake以-kvcache-为中心的分离式架构fast-25-最佳论文"><span class="step-badge">Part 2</span> Mooncake：以 KVCache 为中心的分离式架构（FAST '25 最佳论文）</h2>
+<p><strong>必读论文</strong>：Ruoyu Qin, Zheming Li, Weiran He, Mingxing Zhang, Yongwei Wu, Weimin Zheng, Xinran Xu（Moonshot AI / Kimi &amp; 清华大学），<em>Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving</em>，USENIX FAST 2025 Best Paper（<a href="https://arxiv.org/abs/2407.00079"><code>arXiv:2407.00079</code></a>）。</p>
+<h3 id="21-kimi-真实生产工作负载的四项结构性特征">2.1 Kimi 真实生产工作负载的四项结构性特征</h3>
+<p>Mooncake 的架构反演自超长上下文生产服务 <strong>Kimi</strong> 的线上观测数据，揭示了四个被传统短问答基准掩盖的系统约束：</p>
+<ol>
+<li><strong>极端输入/输出长度非对称与高前缀复用</strong>：长 PDF 解析、整库代码审计与多轮对话导致输入长度 $L_{\text{in}}$ 常达数万至数十万 tokens，远超单轮生成长度 $L_{\text{out}}$；同一文档或历史会话前缀在短窗口内高频复用。</li>
+<li><strong>严格的双向 SLO 与 Goodput 定义</strong>：在线服务必须同时满足首字延迟 $\text{TTFT} \le \text{SLO}_{\text{TTFT}}$ 与字间生成延迟 $\text{TBT} \le \text{SLO}_{\text{TBT}}$；任一指标违约，该请求消耗的全部算力对 <strong>Goodput（合规有效吞吐）</strong> 的贡献即归零。</li>
+<li><strong>GPU 服务器内大规模闲置的非 GPU 资源</strong>：8×H800/H100 推理节点普遍标配数 TB <strong>CPU DRAM</strong>、大容量 <strong>NVMe SSD</strong> 与 <strong>200/400 Gbps RDMA 网卡</strong>。在“以计算节点为中心”的传统架构中，这些硬件资源长期处于极低利用率。</li>
+<li><strong>热点倾斜与高过载 Goodput 坍塌</strong>：热门文档与公共系统提示词造成严重的节点负载倾斜；当突发流量超过系统 SLO 承载极限时，传统“来者不拒、全部排队”的队列策略会引发全系统违约雪崩。</li>
+</ol>
+<h3 id="22-全局架构拓扑以-kvcache-为中心的-pd-分离集群">2.2 全局架构拓扑：以 KVCache 为中心的 PD 分离集群</h3>
+<p>Mooncake 将传统“计算节点附带本地缓存”的拓扑倒转，把全集群闲置 CPU DRAM、NVMe SSD 与 RDMA 织网抽象为统一的 <strong>Mooncake Store</strong> 全局存储平面，并在其上建立物理分离的 Prefill 与 Decode 池：</p>
 <pre><code class="hljs language-text">                       ┌────────────────────────────────────────────────────────┐
                        │                 Conductor（全局调度大脑）                 │
                        │  • 全局 KV Block 位置元数据表（Prefix Hash → Node/Tier）  │
-                       │  • 实时队列水位与 TTFT/TBT 预测器                        │
-                       │  • Overload-Aware 路由 + 热点异步复制触发                │
+                       │  • 实时队列水位与 TTFT / TBT 预测器                      │
+                       │  • Overload-Aware 协同路由 + 热点异步复制触发            │
                        │  • Prediction-based Early Rejection（入口早期拒绝）     │
                        └───────────┬───────────────────────────────┬────────────┘
                                    │ 控制面路由决策                  │
                  ┌─────────────────▼───────────┐     ┌─────────────▼─────────────────┐
                  │      Prefill 节点池 (P)      │     │       Decode 节点池 (D)        │
                  │  • 超长 prompt: CPP 分块流水 │     │  • 专注 Memory-Bandwidth-Bound │
-                 │  • 计算第 l 层同时异步流式发送 │     │  • 稳定 TBT SLO，免受长 P 阻塞  │
+                 │  • 算完第 l 层即后台流式发送  │     │  • 稳态 TBT SLO，免受长 P 阻塞 │
                  │    Layer-wise Prefill Xfer ─┼─────┼─▶ 异步接收 KV 并直接进入 Decode│
                  └──────────────▲──────────────┘     └───────────────▲───────────────┘
                                 │ 零拷贝 RDMA Direct (IB / RoCEv2)     │
@@ -227,161 +356,315 @@
                  └──────────────▲────────────────────────────────────▲───────────────┘
                                 │                                    │
        ┌────────────────────────┴────────────────────────────────────┴────────────────────────┐
-       │                 全局分布式 KVCache 存储池（Mooncake Store · 按定长 Block 寻址）         │
+       │                 全局分布式 KVCache 存储池（Mooncake Store · 定长 Block 寻址）          │
        │  [ Node 1 CPU DRAM + SSD ]   [ Node 2 CPU DRAM + SSD ]   ...  [ Node N CPU DRAM + SSD ] │
-       │           （充分榨取全集群 GPU 服务器原本闲置的 TB 级主机内存、SSD 与 RDMA 带宽）            │
+       │           （聚合全集群闲置 TB 级主机内存、NVMe SSD 与 200/400Gbps RDMA 带宽）            │
        └──────────────────────────────────────────────────────────────────────────────────────┘
 </code></pre>
-<h3 id="四大核心工程机制深剖">四大核心工程机制深剖</h3>
+<h3 id="23-核心执行原语transfer-enginecpp-与逐层异步传输">2.3 核心执行原语：Transfer Engine、CPP 与逐层异步传输</h3>
 <ol>
-<li><strong>Mooncake Store 与 Transfer Engine（RDMA Direct）</strong>：将所有 P/D 节点的闲置 CPU DRAM 与 NVMe SSD 聚合成统一的全局 KV 池（以定长 KV Block 前缀哈希索引）。Transfer Engine 基于零拷贝 RDMA（InfiniBand / RoCEv2）实现跨节点 DRAM $\leftrightarrow$ HBM、SSD $\leftrightarrow$ HBM 的直通传输，使可用 KV 容量扩展 1–2 个数量级。</li>
-<li><strong>分块流水并行（Chunked Pipeline Parallelism, CPP）与逐层异步传输（Layer-wise Prefill Transfer）</strong>：
+<li><strong>Mooncake Store 与 Transfer Engine（Messenger）</strong>：将所有 P/D 节点的闲置 CPU DRAM 与 NVMe SSD 按固定 token 长度切分为定长 KV Block，通过前缀哈希构成全局虚拟地址空间，将可用 KV 容量扩大 $1\text{–}2$ 个数量级。Transfer Engine 基于零拷贝 <strong>RDMA Direct</strong>（InfiniBand / RoCEv2）直通跨节点 DRAM $\leftrightarrow$ HBM 与 SSD $\leftrightarrow$ HBM 数据搬运，彻底绕开内核 TCP/IP 协议栈与 CPU 拷贝。</li>
+<li><strong>Prefill-Decode 分离与分块流水并行（Chunked Pipeline Parallelism, CPP）</strong>：
 <ul>
-<li>当遇到 $128\text{K+}$ tokens 的超长提示词时，单组 Prefill 节点显存或 TTFT 预算不足。Mooncake 避免使用跨机通信极重的张量并行（TP），而是采用 <strong>CPP</strong> 将长 prompt 切分为连续 chunks 在多个 Prefill 节点间流水执行；</li>
-<li>在计算过程中，<strong>第 $l$ 层的 K/V 一旦算出，立即通过后台 RDMA 流异步发往目标 Decode 节点</strong>，同时 GPU 立即计算第 $l+1$ 层（Layer-wise Prefill Transfer），将 P→D 传输延迟几乎完全隐藏在多层计算之中。</li>
+<li>物理分离 P/D 池彻底消除长上下文 Prefill 对在线 Decode 批次 TBT 的阻塞干扰（参见 <a href="../lec06-disaggregation/">Lecture 06</a>）。</li>
+<li>当单条超长 prompt（如 $128\text{K+}$ tokens）超出单组 Prefill 节点的显存或单节点 TTFT 预算时，跨节点张量并行（TP）会在每层引入 2 次高昂的跨机 AllReduce（通信量随层数和序列长度线性膨胀且强同步阻塞）。Mooncake 采用 <strong>CPP</strong>：将长 prompt 沿序列维度切分为连续 chunks，跨多个 Prefill 节点以流水线并行方式前向计算，仅在流水段边界传递点对点激活张量，极大降低跨机通信密度。</li>
 </ul>
 </li>
-<li><strong>Conductor 协同路由与热点扩散（Hot-Prefix Asynchronous Replication）</strong>：
+<li><strong>逐层异步预填充传输（Layer-wise Prefill Transfer）</strong>：
 <ul>
-<li>仅按前缀命中路由会导致热门文档所在节点队列爆炸；Conductor 同时评估<strong>本机命中 $L_{\text{loc}}(p)$、远端 RDMA 拉取耗时 $T_{\text{RDMA}}(L_{\text{rem}}(p))$、剩余未命中计算 $T_{\text{prefill}}(L_{\text{miss}}(p))$ 与队列等待 $T_{\text{queue}}(p)$</strong>，以最小化预测端到端 $\widehat{\text{TTFT}}(r, p)$ 为目标选路。</li>
-<li>若某热点前缀导致局部拥塞，Conductor 将后续请求导流至空闲节点拉取远端 KV，并在后台异步复制该热点块到新节点 DRAM，以极低代价消除倾斜。</li>
-</ul>
-</li>
-<li><strong>基于预测的早期拒绝（Prediction-based Early Rejection）</strong>：
-<ul>
-<li>排队论灾难：当到达率 $\lambda$ 超过系统在 SLO 约束下的最大服务率 $\mu_{\text{SLO}}$ 时，无拒绝的 FIFO 队列会让队列延迟 $W_q \to \infty$，导致<strong>所有请求</strong>都在消耗完宝贵 Prefill 算力后因 TTFT 超时而沦为无效吞吐（Goodput $\to 0$）。</li>
-<li>Mooncake 在请求进入 Prefill 之前即执行 SLO 可行性预测，对注定违约的请求直接实施<strong>Early Rejection</strong>，将到达系统的有效负载精准钳制在 $\lambda_{\text{admit}} \le \mu_{\text{SLO}}$ 附近，并配合基于时间窗口的动态反馈控制平滑拒绝率震荡——这使 Mooncake 在仿真场景最高获得 <strong>+525% Goodput</strong>，并在 Kimi 真实生产流量下多承载 <strong>+75% 的请求</strong>。</li>
+<li>传统 PD 分离必须等 Prefill 全部 $n_{\text{layers}}$ 层计算完毕，再一次性将整份 KV Cache 发往 Decode 节点，P→D 传输延迟完全串联叠加在 TTFT 上。</li>
+<li>Mooncake 利用 Transformer 逐层前向的数据流特性：<strong>第 $l$ 层刚刚算出 K/V，立即通过后台异步 RDMA 流发往目标 Decode 节点，同时 GPU 立即开始第 $l+1$ 层计算</strong>。</li>
 </ul>
 </li>
 </ol>
-<hr>
-<h2 id="step-3-cachegen压缩编码熵极限与带宽自适应流式传输sigcomm-24"><span class="step-badge">Step 3</span> CacheGen：压缩编码、熵极限与带宽自适应流式传输（SIGCOMM '24）</h2>
-<p>当集群间或客户端-缓存服务器之间仅有 $10\text{–}100\text{ Gbps}$ 通用以太网或跨机架存储时，物理带宽 $B_{\text{link}}$ 低于临界门槛 $B_{\text{crit}}^{(0)}$。CacheGen（<code>arXiv:2310.07240</code>）通过提升压缩比 $r_{\text{comp}}$ 到 $3.5\times\text{–}4.3\times$ 来强行翻越重算门槛，并设计了带宽自适应流式协议。</p>
-<h3 id="推导二cachegen-的三阶段信息论压缩管道">推导二：CacheGen 的三阶段信息论压缩管道</h3>
-<p><strong>为什么通用无损压缩（Zstd/LZ4）与统一量化（FP8）不够用？</strong></p>
+<div class="formula-card">
+<div class="box-label">推导二 · 逐层异步预填充传输（Layer-wise Prefill Transfer）的隐藏条件</div>
+<p>设单层 Prefill 计算耗时为 $t_{\text{comp}}^{(l)}$，单层 KV Cache 经 RDMA 从 P 节点发往 D 节点的传输耗时为 $t_{\text{xfer}}^{(l)}$（设各层均匀，记为 $t_{\text{comp}}$ 与 $t_{\text{xfer}}$）。</p>
 <ul>
-<li>FP16 浮点格式（1 位符号 + 5 位指数 + 10 位尾数）中，低位尾数呈高度均匀伪随机分布，导致字节级无损压缩率 $< 1.2\times$；</li>
-<li>统一 INT8/FP8 量化封顶只有 $2\times$ 压缩，且对敏感的浅层和 Key 矩阵容易在长上下文检索时引起精度劣化。</li>
+<li><strong>串行 P→D 传输总耗时</strong>：
+\[T_{\text{serial}} = n_{\text{layers}} \cdot t_{\text{comp}} + n_{\text{layers}} \cdot t_{\text{xfer}}\]</li>
+<li><strong>逐层异步流水总耗时</strong>：第 1 层必须先算完才能启动第 1 次传输；随后 $n_{\text{layers}} - 1$ 个节拍中，第 $l+1$ 层计算与第 $l$ 层传输并行推进；最后第 $n_{\text{layers}}$ 层算完后暴露单层尾部传输：
+\[T_{\text{pipe}} = t_{\text{comp}} + (n_{\text{layers}} - 1)\max(t_{\text{comp}},\, t_{\text{xfer}}) + t_{\text{xfer}}\]</li>
 </ul>
-<p>CacheGen 的领域专用编码器依次执行三步变换：</p>
-<ol>
-<li>
-<p><strong>Token 局部相关性 $\to$ 锚点差分编码（Anchor-Token Delta Encoding）</strong>：
-将长度为 $L$ 的上下文按步长 $S_{\text{anc}}$（如每 10 个 token 设一个锚点）划分。保留锚点 $a(t)$ 的原始精度张量，对其余 token 仅记录差值：</p>
-<p>\[\Delta \mathbf{K}_{l,t} = \mathbf{K}_{l,t} - \mathbf{K}_{l, a(t)}, \qquad \Delta \mathbf{V}_{l,t} = \mathbf{V}_{l,t} - \mathbf{V}_{l, a(t)}\]</p>
-<p>设相邻位置相关系数为 $\rho \in (0, 1)$，原始信号方差为 $\sigma^2$。差分后张量方差缩减为：</p>
-<p>\[\text{Var}(\Delta \mathbf{K}_{l,t}) = 2\sigma^2 (1 - \rho)\]</p>
-<p>实证表明同一注意力头、同一特征通道上 $\rho$ 极高，差分残差剧烈向 $0$ 收敛，有效动态范围大幅缩小。</p>
-</li>
-<li>
-<p><strong>层级敏感度非对称性 $\to$ 分层自适应量化（Layer-wise Adaptive Quantization）</strong>：
-对任意单层 $l$ 施以步长为 $q_l$ 的均匀标量量化 $\mathcal{Q}_l(\Delta) = \text{round}(\Delta / q_l)$。浅层（靠近第 1 层）的量化误差 $\epsilon_l$ 会经由后续 $n_{\text{layers}} - l$ 层的非线性 Attention 指数项与残差连接逐级放大；而深层误差仅影响有限层数。据此，CacheGen 对浅层分配更多比特（更小量化步长 $q_l$，例如每通道 6–8 bits 等效动态范围），对中深层逐步放宽步长（等效 2–4 bits），且分别校准 Key 与 Value 张量的量化敏感度。</p>
-</li>
-<li>
-<p><strong>尖峰符号分布 $\to$ GPU 并行算术编码（Arithmetic Coding, AC）</strong>：
-差分 + 分层量化后，整数符号 $Z_l = \mathcal{Q}_l(\Delta)$ 的经验概率分布 $p_l(z)$ 呈极度尖峰（绝大部分为 $0, \pm 1$）。若仍按定长 $b_l$ 比特存储，将白白浪费大量高位零填充。CacheGen 统计各层/通道的概率质量函数（CDF 表），通过自定义 CUDA 算术编码内核把符号流逼近香农熵极限：</p>
-<p>\[H(Z_l) = -\sum_{z \in \mathcal{Z}_l} p_l(z) \log_2 p_l(z) \quad (\text{bits/element})\]</p>
-<p>全模型平均压缩倍率即可精确表示为（其中 $b_{\text{raw}} = 16\text{ bits}$，$\epsilon_{\text{AC}} \approx 0.05\text{–}0.15\text{ bits}$ 为分块编码与 CDF 头开销）：</p>
-<p>\[r_{\text{comp}} = \frac{16}{\dfrac{1}{n_{\text{layers}}}\sum_{l=1}^{n_{\text{layers}}} \big(H(Z_l) + \epsilon_{\text{AC}}\big)} \;\approx\; 3.5\times\text{–}4.3\times\]</p>
-</li>
-</ol>
-<h3 id="带宽自适应流式控制器abr-style-chunk-streaming">带宽自适应流式控制器（ABR-Style Chunk Streaming）</h3>
-<p>长上下文被切分为 $C$ 个顺序 chunks，每个 chunk 预先离线生成 $M$ 个压缩等级 $\{q_1, \dots, q_M\}$。运行期控制器在加载第 $c$ 个 chunk 前观测瞬时带宽 $\hat{B}_c$，求解以下约束优化：</p>
-<p>\[\max_{\{a_c\}_{c=1}^C} \sum_{c=1}^C \text{Quality}(c, a_c) \quad \text{s.t.} \quad \sum_{c=1}^C T(c, a_c, \hat{B}_c) \le T_{\text{SLO}}\]</p>
-<p>其中动作空间 $a_c \in \{\text{Fetch}(q_1), \dots, \text{Fetch}(q_M), \text{Recompute}\}$。当带宽充裕时拉取高保真档位；当带宽骤降时切换为高压缩档位；当带宽跌穿最低极限（即使最高压缩比仍慢于 GPU 重算）时，果断<strong>放弃拉取 KV，改为发送文本 token IDs 并现场重算该 chunk</strong>。</p>
-<hr>
-<h2 id="step-4-strata消除单机分层-io-碎片与延迟命中停顿optional"><span class="step-badge">Step 4</span> Strata：消除单机分层 I/O 碎片与延迟命中停顿（Optional）</h2>
-<p>在单机多级存储（HBM $\leftrightarrow$ CPU DRAM $\leftrightarrow$ NVMe SSD）中，即便 PCIe Gen5 理论带宽高达 $50\text{–}64\text{ GB/s}$、NVMe SSD 达 $7\text{ GB/s}$，传统基于分页 KV 的分层缓存（如 vLLM+LMCache）在实测中往往只能跑出几 GB/s 的有效吞吐，使 GPU 严重陷入<strong>加载受限（Loading-Bound）</strong>。Strata（<code>arXiv:2508.18572</code>）从底层硬件总线与调度层根除了这一断层。</p>
-<h3 id="三种-h2d-分页重载架构硬件流对比">三种 H2D 分页重载架构硬件流对比</h3>
-<pre><code class="hljs language-text">方案 A：传统 CPU 逐页 cudaMemcpyAsync（碎片化驱动灾难）
-  [CPU DRAM 离散页] ──(数万次 64KiB 小 DMA 提交, 每次 3~5 μs CPU 驱动开销)──▶ [GPU Paged KV]
-  结果：CPU 发射开销完全淹没传输时间，PCIe 队列浅，实测带宽暴跌！
-
-方案 B：CPU/GPU 中转 Staging Buffer（带宽与显存双倍浪费）
-  [CPU DRAM 离散页] ─(CPU memcpy Gather)─▶ [Pinned Staging] ─(1次大DMA)─▶ [GPU 临时显存] ─(Kernel Scatter)─▶ [GPU Paged KV]
-  结果：主机内存带宽×2 + 消耗 CPU 核 + 额外占用宝贵 GPU 显存！
-
-方案 C：Strata 布局解耦 + 128B GPU-Assisted I/O（直接打满 PCIe 物理上限）
-  [CPU DRAM / SSD 连续大块存储] ════════(1次 Kernel Launch, GPU 并发 Warps 以 128B 粒度直接 Zero-Copy Gather)════════▶ [GPU Paged KV]
-                                         ▲ 精准对齐 GPU L2 Cache Line (128B) 与 PCIe TLP 载荷
-                                         ▲ 零 Staging Buffer、零 CPU 拷贝、极深未决 PCIe 事务队列
-</code></pre>
-<p>Strata 的第二根支柱是<strong>缓存感知请求调度（Cache-Aware Request Scheduling）</strong>：</p>
-<ul>
-<li>调度器追踪请求在 HBM / CPU DRAM / NVMe SSD 上的分层命中状态，联合预测计算时间与异步加载时间；</li>
-<li>当请求遭遇<strong>延迟命中（Delay Hit）</strong>（前缀已命中但尚在从 SSD/DRAM 回迁途中）时，调度器将加载停顿期与互补的计算密集型工作（如短上下文 Prefill 或活跃 Decode 批次）重叠，同时精细控制 GPU-Assisted I/O 内核的 SM 占用来避免挤占在线 Decode 的 TPOT。这使 Strata 在 SGLang 上实现最高 <strong>$5\times$ 低于 vLLM+LMCache 的 TTFT</strong> 与 <strong>$3.75\times$ 快于 TensorRT-LLM</strong>，且对短请求零退化。</li>
-</ul>
-<hr>
-<h2 id="step-5-cs349d-miniengine-milestone-4-track-1-hicache-实战剖析"><span class="step-badge">Step 5</span> CS349D-MiniEngine Milestone 4 Track 1 (HiCache) 实战剖析</h2>
-<p>Lecture 9 的分层缓存原理与工程权衡直接落地在课程编程作业 <strong>CS349D-MiniEngine Milestone 4 Track 1（HiCache）</strong> 中。在 Milestone 3 中，我们在 <code>miniengine/radix_cache.py</code> 中实现了纯 GPU HBM 的 <code>RadixCache</code>；当运行多轮基准测试 <code>benchmark/bench_cache.py --workload multiturn</code> 时，引擎会暴露出剧烈的<strong>命中率悬崖（Hit-Rate Cliff）</strong>。</p>
-<h3 id="推导三多轮对话工作集与-lru-循环抖动悬崖">推导三：多轮对话工作集与 LRU 循环抖动悬崖</h3>
-<p>设 <code>bench_cache.py --workload multiturn</code> 以轮询方式并发推进 $N_{\text{sessions}}$ 个会话，共进行 $T$ 轮对话。第 $t$ 轮结束时，单个会话累积长度为 $L(t) = L_0 + t \cdot \Delta L$（其中每轮包含用户输入与模型输出），单个会话的 KV 显存占用为 $M_{\text{sess}}(t) = L(t) \cdot m_{\text{KV}}$。所有会话的总活跃工作集为 $W(t) = N_{\text{sessions}} \cdot M_{\text{sess}}(t)$。</p>
-<p>由于所有会话交替执行，同一个会话相邻两轮之间的<strong>栈复用距离（Stack Distance）</strong>近似等于其余 $N_{\text{sessions}} - 1$ 个会话在上一轮到本轮之间新写入/访问的 KV 总量：</p>
-<p>\[D(t) \approx (N_{\text{sessions}} - 1) \cdot M_{\text{sess}}(t)\]</p>
-<div class="formula-card"><div class="box-label">核心定理 · 纯 GPU LRU 循环抖动悬崖（Cyclic Thrashing Cliff）</div>
-<p>设 <code>KVMemoryPool</code> 的可用容量为 $M_{\text{HBM}}$。在纯 GPU LRU 驱逐策略下，逐轮前缀命中率呈现非线性相变：</p>
-<p>\[h_{\text{GPU}}(t) \approx \begin{cases} \dfrac{L_{\text{prefix}}(t)}{L_{\text{prefix}}(t) + \Delta L_{\text{in}}} \approx 80\%\text{–}95\%, & \text{当 } W(t) \le M_{\text{HBM}} \\[12pt] 0\% \text{（仅公共系统提示部分可幸存）}, & \text{当 } D(t) > M_{\text{HBM}} \end{cases}\]</p>
-<p><strong>物理本质</strong>：一旦 $D(t) > M_{\text{HBM}}$，在会话 $i$ 发出第 $t$ 轮请求前，其余 $N_{\text{sessions}} - 1$ 个会话的新页分配已经沿着 LRU 链把会话 $i$ 第 $t-1$ 轮的叶节点彻底挤出 HBM！于是会话 $i$ 被迫全量重算，而其重新写入的 KV 页紧接着又挤出下一个会话的历史页——<strong>全系统陷入周期性相互驱逐</strong>，命中率瞬间跌穿地板。</p>
+<p>当满足隐藏条件 <strong>$t_{\text{xfer}} \le t_{\text{comp}}$</strong>（等价于每层 KV 体积除以 RDMA 带宽不超过每层计算时间，即 $B_{\text{RDMA}} \ge B_{\text{crit}}^{(0)}$ 对任意 $L$ 均成立）时：</p>
+<p>\[T_{\text{pipe}} = n_{\text{layers}} \cdot t_{\text{comp}} + \underbrace{t_{\text{xfer}}}_{T_{\text{P}\to\text{D}}^{\text{unhidden}}}\]</p>
+<p><strong>结论</strong>：未隐藏的跨机传输延迟从 $n_{\text{layers}} \cdot t_{\text{xfer}}$ 骤降为单层传输时间 $t_{\text{xfer}}$，<strong>被压缩为原来的 $\dfrac{1}{n_{\text{layers}}}$</strong>（对 80 层 70B 模型隐藏率高达 <strong>$98.75\%$</strong>）。</p>
 </div>
-<h4>代入真实课程硬件参数（<code>Qwen/Qwen3-8B</code> @ NVIDIA L4 24 GiB）</h4>
-<p>在官方 Milestone 4 启动命令下：</p>
+<hr>
+<h3 id="24-全局大脑-conductor协同路由热点扩散与-early-rejection-排队稳定性">2.4 全局大脑 Conductor：协同路由、热点扩散与 Early Rejection 排队稳定性</h3>
+<p>Conductor 实时维护全局 KV Block 分布索引表与各 P/D 实例队列水位，对每条到达请求 $r$ 执行三项协同决策：</p>
+<ol>
+<li><strong>Overload-Aware 协同路由</strong>：对候选 Prefill 节点 $p \in \mathcal{P}$，记本机命中长度为 $L_{\text{loc}}(p)$、需经 RDMA 从集群其他节点拉取的长度为 $L_{\text{rem}}(p)$、未命中需重算长度为 $L_{\text{miss}}(p) = L - L_{\text{loc}}(p) - L_{\text{rem}}(p)$。Conductor 预测端到端 TTFT 并联合选路：
+\[\widehat{\text{TTFT}}(r, p) = T_{\text{queue}}(p) + \max\!\Big(T_{\text{RDMA}}\big(L_{\text{rem}}(p)\big),\; T_{\text{overlap}}\Big) + T_{\text{prefill}}\!\big(L_{\text{miss}}(p),\, L\big) + T_{\text{P}\to\text{D}}^{\text{unhidden}}(L)\]
+\[p^* = \arg\min_{p \in \mathcal{P}} \widehat{\text{TTFT}}(r, p) \quad \text{s.t.} \quad \widehat{\text{TTFT}}(r, p) \le \text{SLO}_{\text{TTFT}},\;\; \widehat{\text{TBT}}(d^*) \le \text{SLO}_{\text{TBT}}\]</li>
+<li><strong>热点异步复制（Asynchronous Hot-Prefix Replication）</strong>：若某热门文档导致持有该 KV 块的节点队列激增，Conductor 将新请求导流至空闲节点跨机拉取远端 KV，同时在后台把该热点块异步复制到空闲节点的 DRAM 中，以零前台阻塞代价迅速摊平负载倾斜。</li>
+<li><strong>基于预测的早期拒绝（Prediction-based Early Rejection）</strong>：在分配 GPU 算力和启动 Prefill 之前，若预测任意节点都无法在 SLO 内交付，直接实施准入拦截。</li>
+</ol>
+<div class="formula-card">
+<div class="box-label">推导三 · 过载区间 FIFO 队列的 Goodput 坍塌与 Early Rejection 稳态钳制</div>
+<p>考虑流体排队近似：设请求到达率为 $\lambda$（req/s），集群最大服务吞吐为 $\mu$（req/s），SLO 要求的端到端 TTFT 上限为 $S_{\text{TTFT}}$，单请求纯执行时间为 $T_{\text{exec}} = 1/\mu < S_{\text{TTFT}}$。</p>
+<ol>
+<li>
+<p><strong>无准入保护的过载坍塌（$\lambda > \mu$）</strong>：在时间 $t$ 内，净积压队列长度以速率 $\lambda - \mu > 0$ 线性膨胀：$Q(t) = (\lambda - \mu) t$。在 FIFO 队列中，第 $t$ 秒到达的请求必须等待前方 $Q(t)$ 个请求全部执行完毕，其排队延迟为：
+\[W_q(t) = \frac{Q(t)}{\mu} = \left(\frac{\lambda}{\mu} - 1\right) t\]
+一旦过载持续时间超过临界崩溃点：
+\[t_{\text{collapse}} = \frac{\mu}{\lambda - \mu}\bigl(S_{\text{TTFT}} - T_{\text{exec}}\bigr)\]
+后续到达的<strong>每一个请求</strong>都将满足 $W_q(t) + T_{\text{exec}} > S_{\text{TTFT}}$。GPU 依然 $100\%$ 满负荷消耗算力，但交付出的每一个结果均已超时违约，从而 <strong>$\text{Goodput} \to 0$</strong>。</p>
+</li>
+<li>
+<p><strong>Prediction-based Early Rejection 稳态边界</strong>：Conductor 在入口处仅放行预测满足 $W_q + T_{\text{exec}} \le S_{\text{TTFT}}$ 的请求，等价于以动态准入概率 $p_{\text{admit}} \le \dfrac{\mu}{\lambda}$ 将进入执行平面的有效到达率钳制在 $\lambda_{\text{admit}} = p_{\text{admit}} \lambda \le \mu$。于是队列长度始终被封顶在 $Q_{\max} \le \mu (S_{\text{TTFT}} - T_{\text{exec}})$，<strong>全系统稳态保住全部 $\mu$ 的有效 Goodput</strong>。</p>
+</li>
+<li>
+<p><strong>抗锯齿震荡平滑控制</strong>：由于长上下文 Prefill 耗时可达数秒，若直接按瞬时队列深度做硬阈值二值拒绝，系统会在“队列骤空 $\to$ 突发放行超额批次 $\to$ 瞬间过载全拒”之间剧烈震荡。Mooncake 引入基于滑动时间窗口的负载预测与滞回反馈调节，平滑拒绝率波动。</p>
+</li>
+</ol>
+</div>
+<p><strong>实测收益</strong>：在满足严格 SLO 的长上下文仿真基准中，Mooncake 实现最高 <strong>+525% Goodput</strong> 提升；在 Kimi 真实生产流量下，同等硬件与 SLO 约束下多承载 <strong>+75% 的真实用户请求</strong>。</p>
+<hr>
+<h2 id="part-3-cachegen面向低速与波动网络的-kv-流式压缩协议sigcomm-24"><span class="step-badge">Part 3</span> CacheGen：面向低速与波动网络的 KV 流式压缩协议（SIGCOMM '24）</h2>
+<p><strong>必读论文</strong>：Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray, Yuyang Huang, Qizheng Zhang, Kuntai Du, Jiayi Yao, Shan Lu, Ganesh Ananthanarayanan, Michael Maire, Henry Hoffmann, Ari Holtzman, Junchen Jiang（芝加哥大学等），<em>CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving</em>，ACM SIGCOMM 2024（<a href="https://arxiv.org/abs/2310.07240"><code>arXiv:2310.07240</code></a>）。</p>
+<h3 id="31-通用压缩器为何失效">3.1 通用压缩器为何失效？</h3>
+<p>当集群缺乏 200/400 Gbps 无损 RDMA（例如公有云 10–100 Gbps 通用以太网、跨机架共享存储或 S3/OSS 对象存储）时，物理带宽 $B_{\text{link}}$ 跌破临界阈值 $B_{\text{crit}}^{(0)}$，直接传输原始 BF16/FP16 KV Cache 反而慢于本地重算。此时必须把压缩倍率 $r_{\text{comp}}$ 拉升至 $3.5\times\text{–}4.3\times$。然而通用方案存在两条硬约束：</p>
+<ul>
+<li><strong>通用无损字节压缩器（LZ4 / Zstd）失效</strong>：IEEE 754 FP16 浮点数包含 1 位符号、5 位指数与 10 位尾数；低位尾数呈现接近均匀分布的高熵伪随机比特流，导致字节级词典/游程压缩率普遍 <strong>$< 1.2\times$</strong>。</li>
+<li><strong>统一低比特量化（FP8 / INT8）受限</strong>：统一 8-bit 量化理论上限仅为 $2\times$；若直接把所有层粗暴压至 4-bit，对量化高度敏感的浅层和 Key 张量会在长上下文细粒度检索任务中引发严重的困惑度劣化与答案崩溃。</li>
+</ul>
+<h3 id="32-推导四cachegen-三阶段领域专用张量编码管道">3.2 推导四：CacheGen 三阶段领域专用张量编码管道</h3>
+<p>CacheGen 从 KV 张量的统计相关性、层级敏感度非对称性与离散符号尖峰分布出发，构建了三阶段端到端压缩编码管道：</p>
+<div class="formula-card">
+<div class="box-label">推导四 · 锚点差分方差缩减、层级误差传播与香农熵压缩倍率</div>
+<p><strong>阶段 1：Token 局部相关性 $\to$ 锚点差分编码（Anchor-Token Delta Encoding）</strong></p>
+<p>在固定网络层 $l$、注意力头与特征通道上，将长度为 $L$ 的上下文按步长 $S_{\text{anc}}$（如每 10 个 token）划分。保留每个锚点 $a(t)$ 的原始精度张量，对其余非锚点 token $t$ 仅编码其相对最近前置锚点的残差：</p>
+<p>\[\Delta \mathbf{K}_{l,t} = \mathbf{K}_{l,t} - \mathbf{K}_{l, a(t)}, \qquad \Delta \mathbf{V}_{l,t} = \mathbf{V}_{l,t} - \mathbf{V}_{l, a(t)}\]</p>
+<p>设同一特征通道上随机变量的边缘均值为 $\mu$、方差为 $\sigma^2$，位置 $t$ 与锚点 $a(t)$ 的皮尔逊相关系数为 $\rho = \text{Corr}(K_{l,t}, K_{l,a(t)}) \in (0, 1)$。展开差分残差的方差：</p>
+<p>\[\begin{aligned}
+\text{Var}(\Delta K_{l,t}) &= \text{Var}\bigl(K_{l,t} - K_{l,a(t)}\bigr) \\
+&= \text{Var}(K_{l,t}) + \text{Var}(K_{l,a(t)}) - 2\,\text{Cov}\bigl(K_{l,t}, K_{l,a(t)}\bigr) \\
+&= \sigma^2 + \sigma^2 - 2\rho\sigma^2 = 2\sigma^2(1 - \rho)
+\end{aligned}\]</p>
+<p>只要 $\rho > 0.5$，差分残差方差严格小于原始张量方差。实证表明同通道相邻位置相关系数 $\rho$ 极高（例如当 $\rho = 0.9$ 时，方差骤降至原始值的 $20\%$、标准差缩小 $\sqrt{5} \approx 2.24\times$），数值剧烈向 $0$ 附近聚拢。</p>
+<p><strong>阶段 2：层级非对称敏感度 $\to$ 分层自适应量化（Layer-wise Adaptive Quantization）</strong></p>
+<p>对第 $l$ 层残差施加步长为 $q_l$ 的均匀标量量化 $Z_l = \mathcal{Q}_l(\Delta) = \text{round}(\Delta / q_l)$，其量化噪声方差近似为 $\sigma_{\epsilon, l}^2 \approx q_l^2 / 12$。考虑网络深度方向的误差传播：</p>
+<ul>
+<li>浅层（小 $l$）注入的量化扰动 $\epsilon_l$ 会经由后续 $n_{\text{layers}} - l$ 层非线性 Softmax 指数项 $\exp(q^\top k / \sqrt{d_{\text{head}}})$ 与残差块逐层放大；</li>
+<li>深层（大 $l$）误差仅影响剩余极少数层，对最终输出分布高度鲁棒；</li>
+<li>此外，Key 直接进入指数打分函数，其敏感度与线性加权的 Value 存在显著差异。</li>
+</ul>
+<p>据此，CacheGen 为浅层分配更细密的量化步长 $q_l$（如等效 6–8 bits 动态范围），对中深层逐步放宽步长（等效 2–4 bits），并对 Key 与 Value 分别离线校准量化分箱配置。</p>
+<p><strong>阶段 3：尖峰符号分布 $\to$ GPU 并行算术编码（Arithmetic Coding, AC）</strong></p>
+<p>经差分与分层量化后，整数符号 $Z_l \in \mathcal{Z}_l$ 的经验概率分布 $p_l(z)$ 呈现极端尖峰形态（绝大多数元素集中于 $0$ 或 $\pm 1$）。若仍使用定长 $b_l$ 比特打包，大量高位零填充将白白消耗带宽。CacheGen 按层/通道统计概率累积分布表（CDF），通过定制 CUDA 并行算术编码内核将符号流压缩至逼近香农熵下界：</p>
+<p>\[H(Z_l) = -\sum_{z \in \mathcal{Z}_l} p_l(z) \log_2 p_l(z) \quad (\text{bits/element})\]</p>
+<p>记原始位宽 $b_{\text{raw}} = 16\text{ bits}$（FP16/BF16），分块并行编码与 CDF 元数据开销为 $\epsilon_{\text{AC}} \approx 0.05\text{–}0.15\text{ bits/element}$，则全模型平均压缩倍率为：</p>
+<p>\[r_{\text{comp}} = \frac{16}{\dfrac{1}{n_{\text{layers}}}\sum_{l=1}^{n_{\text{layers}}}\bigl(H(Z_l) + \epsilon_{\text{AC}}\bigr)} \;\approx\; 3.5\times\text{–}4.3\times\]</p>
+</div>
+<h3 id="33-带宽自适应流式控制器abr-style-chunk-streaming">3.3 带宽自适应流式控制器（ABR-Style Chunk Streaming）</h3>
+<p>针对网络带宽的实时波动，CacheGen 将高频复用的长上下文切分为 $C$ 个顺序 chunks，并为每个 chunk 离线预编码 $M$ 个不同压缩强度/保真度档位 $\{q_1, q_2, \dots, q_M\}$。运行期控制器在加载第 $c$ 个 chunk 前估计瞬时有效带宽 $\hat{B}_c$，求解以下约束优化问题：</p>
+<p>\[\max_{\{a_c\}_{c=1}^C} \sum_{c=1}^C \text{Quality}(c, a_c) \quad \text{s.t.} \quad \sum_{c=1}^C T(c, a_c, \hat{B}_c) \le T_{\text{SLO}}\]</p>
+<p>其中每个 chunk 的决策动作空间为 $a_c \in \{\text{Fetch}(q_1), \dots, \text{Fetch}(q_M), \text{Recompute}\}$。控制器在三个带宽区间内无缝切换：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">实时观测网络状态 $\hat{B}_c$</th>
+<th style="text-align:left">控制器决策动作 $a_c$</th>
+<th style="text-align:left">底层系统权衡</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>带宽充裕</strong></td>
+<td style="text-align:left">选择高保真、低压缩档位 $\text{Fetch}(q_{\text{high}})$</td>
+<td style="text-align:left">在剩余 SLO 预算内最大化生成质量</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>带宽拥塞下降</strong></td>
+<td style="text-align:left">对后续 chunks 切换至高压缩档位 $\text{Fetch}(q_{\text{low}})$</td>
+<td style="text-align:left">用微小质量松弛换取大幅体积缩减，守住总加载 SLO</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>带宽跌穿临界线</strong></td>
+<td style="text-align:left">放弃拉取 KV 比特流，执行 $\text{Recompute}$</td>
+<td style="text-align:left">仅发送 $4\text{ B/token}$ 的文本 token IDs，本地 GPU 现场重算该 chunk</td>
+</tr>
+</tbody>
+</table></div>
+<p>且 GPU 端并行算术解码与反量化按 chunk 与网络接收流水线重叠，避免解压耗时串联阻塞。</p>
+<h3 id="34-实测收益与工程适用边界">3.4 实测收益与工程适用边界</h3>
+<ul>
+<li><strong>端到端评估</strong>（Llama-2 / Mistral / LongChat 与 LongBench / NarrativeQA 等长上下文基准）：相比未压缩的 KV Cache 复用系统，KV 体积缩减 <strong>$3.5\times\text{–}4.3\times$</strong>，获取并处理上下文的总端到端延迟降低 <strong>$3.2\times\text{–}3.7\times$</strong>，困惑度与下游 F1/准确率几乎无损。</li>
+<li><strong>两条清晰的适用边界</strong>：
+<ol>
+<li><strong>编码成本摊销前提</strong>：算术编码本身具备不可忽略的计算开销，因此 CacheGen 最适合“一次编码、高频复用”的共享知识库、RAG 语料、长对话冷归档；对于只传输一次的临时 P→D 瞬态 KV，直接传输通常更优。</li>
+<li><strong>超高速互联的边际效应</strong>：在 400 Gbps RDMA（$45\text{ GB/s}$）或机内 NVLink（$450\text{ GB/s}$）场景下，原始传输耗时已压缩至毫秒级，此时 GPU 端解压耗时 $\tau_{\text{dec}}$ 的相对占比反超网络收益，应切回原生传输或极轻量化 FP8 量化。</li>
+</ol>
+</li>
+</ul>
+<hr>
+<h2 id="part-4-strata消除单机分层-io-碎片与延迟命中停顿选读论文"><span class="step-badge">Part 4</span> Strata：消除单机分层 I/O 碎片与延迟命中停顿（选读论文）</h2>
+<p><strong>选读论文</strong>：Zhiqiang Xie, Ziyi Xu, Mark Zhao, Yuwei An, Vikram Sharma Mailthody, Scott Mahlke, Christos Kozyrakis 等（Stanford / SGLang 团队，含 CS349D 主讲教授与助教），<em>Strata: Hierarchical Context Caching for Long Context Language Model Serving</em>，2025（<a href="https://arxiv.org/abs/2508.18572"><code>arXiv:2508.18572</code></a>），基于 <strong>SGLang</strong> 构建并已在生产环境部署。</p>
+<h3 id="41-为什么理论-50text-gbs-的-pcie-在分页分层缓存中只跑出个位数-gbs">4.1 为什么理论 $50\text{ GB/s}$ 的 PCIe 在分页分层缓存中只跑出个位数 GB/s？</h3>
+<p>即使在单机内部（HBM $\leftrightarrow$ CPU DRAM $\leftrightarrow$ NVMe SSD），PCIe Gen5 x16 理论带宽达 $50\text{–}64\text{ GB/s}$、本地 NVMe SSD 达 $7\text{ GB/s}$，传统基于分页 KV 的分层缓存框架（如 vLLM + LMCache、TensorRT-LLM）在长上下文负载下依然严重陷入<strong>加载受限</strong>（Loading-Bound）状态。Strata 精确诊断出两项底层软件断层：</p>
+<ol>
+<li><strong>Paged KV 引发的极端小包 I/O 碎片化（Fragmented I/O）</strong>：
+<ul>
+<li>为避免 GPU 显存外部碎片，引擎在 HBM 中采用小粒度非连续分页（<code>page_size = 16</code> 或 <code>32</code> tokens），且每一层（36–80 层）的 K 与 V 张量各自独立存放。</li>
+<li>以 <code>Qwen3-8B</code>（36 层、8 KV 头、头维 128、BF16、<code>page_size = 32</code>）为例，单页单层单张量（K 或 V）大小仅为 $S_{\text{pkt}} = 32 \times 8 \times 128 \times 2 = \mathbf{64\text{ KiB}}$。回迁一条 $32\text{K}$ 上下文（$1{,}024$ 个离散物理页）将产生高达 $1{,}024 \times 36 \times 2 = \mathbf{73{,}728}$ 次独立小块传输！</li>
+<li>设单次 CPU 发起 <code>cudaMemcpyAsync</code> 的驱动提交开销为 $t_{\text{launch}} \approx 3\text{–}5\,\mu\text{s}$，物理链路峰值带宽为 $B_{\text{peak}}$，则单包串行化提交下的有效带宽上限被死死钳制在：
+\[B_{\text{eff}} = \frac{S_{\text{pkt}}}{t_{\text{launch}} + S_{\text{pkt}} / B_{\text{peak}}}\]
+代入 $S_{\text{pkt}} = 64\text{ KiB}$、$t_{\text{launch}} = 4\,\mu\text{s}$、$B_{\text{peak}} = 50\text{ GB/s}$：物理线上传输仅需 $1.31\,\mu\text{s}$，驱动提交开销占去 $75\%$，有效带宽暴跌至 $12.3\text{ GB/s}$；若叠加 Python 循环开销，实测有效带宽常跌至 $2\text{–}5\text{ GB/s}$。</li>
+</ul>
+</li>
+<li><strong>缓存无感知调度引发的延迟命中停顿（Delay Hits &amp; GPU Stalls）</strong>：现有调度器往往假设匹配前缀已立即可用，或同步阻塞等待跨层加载完成，导致 GPU Tensor Core 在漫长的 DRAM/SSD 回迁窗口内完全空转。</li>
+</ol>
+<h3 id="42-三种-h2d-分页重载架构硬件流对比">4.2 三种 H2D 分页重载架构硬件流对比</h3>
+<pre><code class="hljs language-text">方案 A：传统 CPU 逐页逐层 cudaMemcpyAsync（碎片化驱动发射灾难）
+  [CPU DRAM 离散页] ──(数万次 64KiB 小 DMA 提交, 每次 3~5 μs 驱动开销)──▶ [GPU Paged KV]
+  瓶颈：CPU 发射开销淹没真实传输时间，PCIe 未决队列浅，有效带宽跌至峰值的 10%–25%
+
+方案 B：中转 Staging Buffer（主机内存带宽与 GPU 显存双倍浪费）
+  [CPU 离散页] ─(CPU memcpy Gather)─▶ [Pinned Staging] ─(1次大DMA)─▶ [GPU 临时缓冲] ─(Scatter)─▶ [GPU Paged KV]
+  瓶颈：主机 DRAM 读+写带宽 ×2 + 消耗大量 CPU 核 + 额外占用宝贵 GPU HBM 显存
+
+方案 C：Strata 布局解耦 + 128B 粒度 GPU-Assisted I/O（打满 PCIe 物理上限）
+  [CPU DRAM / SSD 顺序连续大块] ════(1次 Kernel Launch, GPU 并发 Warps 以 128B 粒度 Zero-Copy Gather)════▶ [GPU Paged KV]
+                                    ▲ 128B 严格对齐 GPU L2 Cache Line 与高速 PCIe TLP 载荷边界
+                                    ▲ 零 Staging Buffer、零 CPU 拷贝算力、极深 PCIe 未决事务队列（高 MLP）
+</code></pre>
+<h3 id="43-strata-两大核心系统创新与实测表现">4.3 Strata 两大核心系统创新与实测表现</h3>
+<ol>
+<li><strong>存储布局解耦（Layout Decoupling）+ 128B 粒度 GPU-Assisted I/O</strong>：
+<ul>
+<li><strong>布局解耦</strong>：彻底打破“CPU/SSD 端必须镜像 GPU Paged 布局”的惯性思维。主机 DRAM 与 NVMe SSD 采用面向顺序高吞吐优化的<strong>连续大块布局（Contiguous / Large-Block Layout）</strong>，让 SSD 与主机内存通道持续跑满顺序带宽。</li>
+<li><strong>GPU-Assisted I/O</strong>：彻底绕开 CPU 侧成千上万次 <code>cudaMemcpyAsync</code> 与 Staging Buffer。仅需 <strong>1 次 CUDA Kernel Launch</strong>，动员 GPU 上海量并发线程（Warps）通过零拷贝映射锁页内存（Mapped Pinned Memory）或 GPUDirect 路径，在 <strong>128 字节粒度</strong>（严格对齐 GPU L2 Cache Line 与 PCIe TLP 有效载荷边界）直接跨 PCIe 异步读取主机连续块，并按 <code>block_table</code> 一步离散写入 GPU 非连续的 Paged KV 物理槽位。凭借 GPU 极高的内存级并行度（MLP），PCIe 总线维持极深的未决事务队列，零额外显存占用且逼近物理带宽上限。</li>
+</ul>
+</li>
+<li><strong>缓存感知请求调度（Cache-Aware Request Scheduling）</strong>：
+<ul>
+<li>调度器精确追踪每条请求在 HBM、CPU DRAM、NVMe SSD 三层的命中分布，联合建模计算时间与跨层异步加载时间。</li>
+<li>遇到 <strong>Delay Hit（延迟命中）</strong>（前缀命中但尚在 SSD/DRAM 异步加载途中）时，调度器将加载停顿期与互补的计算密集型任务（无需跨层 I/O 的短 Prefill 或活跃 Decode 批次）精准重叠，同时控制 I/O 搬运内核的 SM 占用率，保护在线 Decode 的 TPOT 尾延迟。</li>
+</ul>
+</li>
+</ol>
+<p><strong>实测表现</strong>：基于 SGLang 的生产级评测显示，Strata 相比 <strong>vLLM + LMCache</strong> 实现最高 <strong>$5\times$ 的 TTFT 降低</strong>，相比 <strong>NVIDIA TensorRT-LLM</strong> 取得最高 <strong>$3.75\times$ 的端到端加速</strong>，且对无需跨层加载的短上下文请求实现<strong>零性能退化</strong>。</p>
+<h3 id="44-四大上下文缓存架构横向选型矩阵">4.4 四大上下文缓存架构横向选型矩阵</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">架构 / 系统</th>
+<th style="text-align:left">覆盖尺度</th>
+<th style="text-align:left">核心存储与互联介质</th>
+<th style="text-align:left">在交叉定理中放大的杠杆</th>
+<th style="text-align:left">核心工程原语</th>
+<th style="text-align:left">最佳适用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>Mooncake</strong></td>
+<td style="text-align:left">多机千卡集群</td>
+<td style="text-align:left">全集群闲置 CPU DRAM + SSD + 200/400G RDMA</td>
+<td style="text-align:left">集群有效带宽 $B_{\text{link}}$ + 排队控制 $T_{\text{queue}}$</td>
+<td style="text-align:left">Mooncake Store、Transfer Engine、CPP + 逐层传输、Conductor、Early Rejection</td>
+<td style="text-align:left">超大规模长上下文在线服务（Kimi 级高并发 + 强 SLO 过载防护）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>CacheGen</strong></td>
+<td style="text-align:left">跨机架 / 广域网 / 对象存储</td>
+<td style="text-align:left">10–100 Gbps 以太网、S3/OSS</td>
+<td style="text-align:left">压缩倍率 $r_{\text{comp}}$（$3.5\times\text{–}4.3\times$）</td>
+<td style="text-align:left">锚点差分 + 分层量化 + CUDA 算术编码 + ABR 动态切块重算</td>
+<td style="text-align:left">低速或带宽波动网络下高频复用 RAG 语料与长上下文归档</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Strata</strong></td>
+<td style="text-align:left">单机多级存储</td>
+<td style="text-align:left">HBM $\leftrightarrow$ PCIe Gen4/5 DRAM $\leftrightarrow$ NVMe SSD</td>
+<td style="text-align:left">消除 $t_0$ 膨胀、恢复 $B_{\text{link}}^{\text{eff}} \to B_{\text{link}}^{\text{peak}}$</td>
+<td style="text-align:left">主机/GPU 布局解耦 + 128B GPU-Assisted I/O + 缓存感知重叠调度</td>
+<td style="text-align:left">榨干单机 PCIe 与本地 NVMe SSD 分层缓存极限（SGLang 生产栈）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>MiniEngine HiCache</strong></td>
+<td style="text-align:left">单卡教学与原型</td>
+<td style="text-align:left">单卡 L4 HBM $\leftrightarrow$ Host Pinned DRAM</td>
+<td style="text-align:left">扩展容量 $10\times$ 消除 LRU 悬崖 + 独立流重叠</td>
+<td style="text-align:left"><code>HiRadixTree</code> + <code>pin_memory=True</code> + Demote/Promote + <code>inc_lock_ref</code></td>
+<td style="text-align:left">CS349D Milestone 4 Track 1 端到端掌握分层前缀缓存核心不变量</td>
+</tr>
+</tbody>
+</table></div>
+<hr>
+<h2 id="part-5-课程实战直通cs349d-miniengine-milestone-4-track-1hicache"><span class="step-badge">Part 5</span> 课程实战直通：CS349D-MiniEngine Milestone 4 Track 1（HiCache）</h2>
+<p>Lecture 9 的分层缓存原理直接映射至课程编程作业 <strong>CS349D-MiniEngine</strong> <a href="../milestone4-advanced/">Milestone 4 Track 1</a>（<code>HiCache: Hierarchical KV Cache</code>）。在 <a href="../milestone2-paged-kv/">Milestone 2</a> 中，我们在 <code>miniengine/kv_memory_pool.py</code> 实现了预分配分页池 <code>KVMemoryPool</code>（每层 K/V 形状 <code>(num_pages, page_size, num_kv_heads, head_dim)</code>，并保留 <code>SCRATCH_PAGE = 0</code> 作为 CUDA Graph 哑页）；在 <a href="../milestone3-chunked-radix/">Milestone 3</a> 中，我们在 <code>miniengine/radix_cache.py</code> 实现了纯 GPU HBM 的 <code>RadixCache</code>。当运行多轮基准测试 <code>benchmark/bench_cache.py --workload multiturn</code> 时，纯 GPU 引擎会触发剧烈的<strong>命中率悬崖（Hit-Rate Cliff）</strong>。</p>
+<h3 id="51-推导五多轮并发会话的栈复用距离与纯-gpu-lru-循环抖动悬崖">5.1 推导五：多轮并发会话的栈复用距离与纯 GPU LRU 循环抖动悬崖</h3>
+<p>设 <code>bench_cache.py --workload multiturn</code> 以轮询方式并发推进 $N_{\text{sessions}}$ 个独立会话，共进行 $T$ 轮对话。每个会话初始长度 $L_0$，每轮新增（用户输入 + 模型生成）共 $\Delta L$ tokens。第 $t$ 轮结束时，单会话累积长度与 KV 显存占用为：</p>
+<p>\[L(t) = L_0 + t \cdot \Delta L, \qquad M_{\text{sess}}(t) = L(t) \cdot m_{\text{KV}}\]</p>
+<p>全部并发会话的活跃工作集总量为 $W(t) = N_{\text{sessions}} \cdot M_{\text{sess}}(t)$。由于所有会话交替推进，同一个会话 $i$ 在相邻两轮（第 $t-1$ 轮结束到第 $t$ 轮到来）之间，被其余 $N_{\text{sessions}} - 1$ 个会话新写入或访问的独立 KV 总量构成该会话的<strong>栈复用距离（Stack Reuse Distance）</strong>：</p>
+<p>\[D(t) \approx (N_{\text{sessions}} - 1) \cdot M_{\text{sess}}(t)\]</p>
+<div class="formula-card">
+<div class="box-label">Theorem 2 · 纯 GPU LRU 循环抖动悬崖（Cyclic Thrashing Cliff）</div>
+<p>设 <code>KVMemoryPool</code> 可用容量为 $M_{\text{HBM}}$。在纯 GPU LRU 驱逐策略下，逐轮前缀命中率 $h_{\text{GPU}}(t)$ 在容量墙处发生剧烈相变：</p>
+<p>\[h_{\text{GPU}}(t) \approx \begin{cases}
+\dfrac{L_{\text{prefix}}(t)}{L_{\text{prefix}}(t) + \Delta L_{\text{in}}} \;\approx\; 80\%\text{–}95\%, & \text{当 } W(t) \le M_{\text{HBM}} \\[14pt]
+0\% \text{（仅全局公共系统提示可幸存）}, & \text{当 } D(t) > M_{\text{HBM}}
+\end{cases}\]</p>
+<p><strong>系统物理机制</strong>：一旦 $D(t) > M_{\text{HBM}}$，在会话 $i$ 发出第 $t$ 轮请求之前，其余 $N_{\text{sessions}} - 1$ 个会话的新页分配已经沿 LRU 链把会话 $i$ 上一轮的叶节点彻底挤出 HBM；会话 $i$ 被迫从头重算，而其新写入的 KV 页紧接着又把会话 $i+1$ 的历史页挤出 HBM。全系统陷入<strong>周期性相互驱逐（Cyclic Thrashing）</strong>，逐轮命中率从第 1 轮的 $\ge 70\%$ 断崖跌穿至末轮的 $< 20\%$。</p>
+</div>
+<h3 id="52-真实课程硬件显存账本qwenqwen3-8b-nvidia-l4-24-gib">5.2 真实课程硬件显存账本（<code>Qwen/Qwen3-8B</code> @ NVIDIA L4 24 GiB）</h3>
+<p>对照官方 Milestone 4 启动命令：</p>
 <pre><code class="hljs language-bash">python -m miniengine --model Qwen/Qwen3-8B --mode paged \
     --mem-fraction-static 0.85 --page-size 32 \
     --prefill-chunk-size 512 --cpu-cache-size-gb 32
 </code></pre>
 <ul>
-<li><strong>可用 HBM 容量 $M_{\text{HBM}}$</strong>：L4 总显存 $24\text{ GiB}$，<code>--mem-fraction-static 0.85</code> 锁定 $20.4\text{ GiB}$；扣除 <code>Qwen3-8B</code> BF16 权重（约 $16.4\text{ GiB}$）与激活/CUDA Graph 缓冲后，留给 <code>KVMemoryPool</code> 的预算约 $M_{\text{HBM}} \approx 3.6\text{ GiB}$；</li>
-<li><strong>页几何参数</strong>：<code>Qwen3-8B</code>（36 层、8 个 KV 头、头维 128、BF16）单 token 占 $m_{\text{KV}} = 144\text{ KiB}$；<code>--page-size 32</code> 时单页占 $32 \times 144\text{ KiB} = 4.5\text{ MiB}$。故 $3.6\text{ GiB}$ 池共含约 $819$ 页，扣除保留槽位 <code>KVMemoryPool.SCRATCH_PAGE = 0</code> 后仅余 $818$ 个可用页（<strong>容量墙仅约 $26{,}176$ tokens</strong>）；</li>
-<li><strong>添加 CPU HiCache 后</strong>：开启 <code>--cpu-cache-size-gb 32</code> 后，有效前缀缓存容量暴增至 $3.6 + 32 = 35.6\text{ GiB}$（$\sim 260\text{K}$ tokens），将工作集悬崖门槛右移约 $10\times$，使多轮命中率稳定保持在高位。</li>
+<li><strong>可用 HBM 预算 $M_{\text{HBM}}$</strong>：L4 总显存 $24\text{ GiB}$，<code>--mem-fraction-static 0.85</code> 锁定 $20.4\text{ GiB}$；扣除 <code>Qwen3-8B</code> BF16 权重（约 $16.4\text{ GiB}$）与运行时激活/CUDA Graph 缓冲后，留给 <code>KVMemoryPool</code> 的显存仅约 $M_{\text{HBM}} \approx 3.6\text{ GiB} = 3{,}686.4\text{ MiB}$。</li>
+<li><strong>页几何参数与容量墙</strong>：<code>Qwen3-8B</code> 单 token 占 $m_{\text{KV}} = 144\text{ KiB}$；<code>--page-size 32</code> 时单页占 $32 \times 144\text{ KiB} = 4.5\text{ MiB}$。池内共分配 $\lfloor 3{,}686.4 / 4.5 \rfloor = 819$ 页，扣除保留槽位 <code>KVMemoryPool.SCRATCH_PAGE = 0</code> 后仅余 <strong>$818$ 个可用页（容量墙仅 $26{,}176$ tokens）</strong>。</li>
+<li><strong>开启 CPU HiCache 后的容量扩展</strong>：配置 <code>--cpu-cache-size-gb 32</code> 后，总有效前缀缓存池跃升至 $3.6 + 32 = 35.6\text{ GiB}$（$\sim 260\text{K}$ tokens），将工作集悬崖门槛右移约 $10\times$，使多轮命中率跨全部轮次保持高位。</li>
 </ul>
-<details class="problem-details"><summary>Milestone 4 Track 1 (<code>HiRadixTree</code>) 参考架构拆解与五大高频 Bug 陷阱</summary><div class="details-body"><p>在 <code>miniengine/radix_cache.py</code>（或新增 <code>miniengine/hicache.py</code>）中扩展 <code>HiRadixTree</code> 时，必须严守以下数据流与并发不变式：</p>
+<details class="problem-details"><summary>Milestone 4 Track 1（HiRadixTree）参考设计不变量与五大高频 Bug 陷阱</summary><div class="details-body"><p>在 <code>miniengine/radix_cache.py</code>（或新增 <code>miniengine/hicache.py</code>）中构建支持 GPU + CPU 双层的 <code>HiRadixTree</code> 时，必须严格遵守以下五项工程不变量：</p>
 <ol>
-<li><strong>锁页 CPU 池预分配（与 <code>KVMemoryPool</code> 对齐）</strong>：
+<li>
+<p><strong>锁页 CPU 池预分配（与 <code>KVMemoryPool</code> 形状对称）</strong>：</p>
 <ul>
-<li>在初始化阶段根据 <code>--cpu-cache-size-gb</code> 分配与 <code>KVMemoryPool</code> 形状完全对称的 CPU 张量：<code>shape = (num_cpu_pages, page_size, num_kv_heads, head_dim)</code>，每层一组 <code>(k_cpu, v_cpu)</code>，且<strong>必须设置 <code>pin_memory=True</code></strong>。</li>
-<li><strong>Bug 陷阱 1（忘记 <code>pin_memory=True</code>）</strong>：若未锁页，PyTorch 的 <code>tensor.copy_(..., non_blocking=True)</code> 会静默退化为<strong>同步阻塞拷贝</strong>（先由 CPU 拷贝到驱动内部临时锁页缓冲区再启动 DMA），彻底丧失 <code>--hicache-overlap</code> 的异步重叠效果！</li>
+<li>启动阶段按 <code>--cpu-cache-size-gb</code> 预分配每层 <code>(k_cpu, v_cpu)</code> 张量，形状严格对齐 <code>(num_cpu_pages, page_size, num_kv_heads, head_dim)</code>，且<strong>必须设置 <code>pin_memory=True</code></strong>。</li>
+<li><strong>陷阱 1（漏写 <code>pin_memory=True</code>）</strong>：若主机张量位于可分页内存，PyTorch 的 <code>tensor.copy_(..., non_blocking=True)</code> 会静默退化为<strong>同步阻塞拷贝</strong>（驱动必须先用 CPU 拷贝到内部临时锁页缓冲再触发 DMA），彻底丧失 <code>--hicache-overlap</code> 的异步重叠收益。</li>
 </ul>
 </li>
-<li><strong>节点层级标记与页槽生命周期（Demote / Promote）</strong>：
+<li>
+<p><strong>双地址空间隔离与 Demote / Promote 生命周期</strong>：</p>
 <ul>
-<li>扩展 <code>RadixNode</code> 增加 <code>tier: Literal[&quot;gpu&quot;, &quot;cpu&quot;]</code>（或分离 <code>gpu_pages</code> / <code>cpu_pages</code> 字段）。切记：<strong>GPU 页与 CPU 页的整数 ID 属于两套独立地址空间</strong>，严禁混用同一空闲链表。</li>
-<li><strong>GPU Evict $\to$ Demote to CPU</strong>：当 GPU 池空闲页不足调用 <code>evict(n)</code> 时，选中无锁 LRU GPU 节点，向 CPU 池申请等量槽位（若 CPU 池也满，则先 LRU 淘汰最老的 CPU 节点直接释放），执行 <strong>D2H 拷贝</strong>将 KV 迁入 CPU 槽位，再更新节点为 CPU 层级并把原 GPU 页归还 <code>KVMemoryPool.free()</code>。</li>
-<li><strong>CPU Hit $\to$ Promote to GPU</strong>：<code>match_prefix(tokens)</code> 沿树匹配到 <code>tier == &quot;cpu&quot;</code> 的节点时，先向 GPU 池申请物理页（必要时先触发其他无关无锁 GPU 节点的级联 Demote），执行 <strong>H2D 拷贝</strong>将数据回迁，再更新节点为 GPU 层级并归还 CPU 槽位。</li>
+<li>扩展 <code>RadixNode</code> 记录层级状态（如 <code>tier: Literal[&quot;gpu&quot;, &quot;cpu&quot;]</code> 或分离维护 <code>gpu_pages</code> / <code>cpu_pages</code>）。<strong>GPU 页号与 CPU 页号属于两套完全独立的空闲链表地址空间</strong>，严禁混用索引。</li>
+<li><strong>GPU Evict $\to$ Demote to CPU</strong>：当 GPU 池空闲页不足触发 <code>evict(n)</code> 时，选中无锁 LRU GPU 叶节点，向 CPU 池申请等量槽位（若 CPU 池亦满，则先按 LRU 彻底淘汰最老的 CPU 叶节点释放槽位），执行 <strong>D2H 拷贝</strong>迁入 CPU 池，将节点切换为 CPU 层级并把原 GPU 页归还 <code>KVMemoryPool.free()</code>。</li>
+<li><strong>CPU Hit $\to$ Promote to GPU</strong>：<code>match_prefix(tokens)</code> 沿树匹配到 <code>tier == &quot;cpu&quot;</code> 节点时，先向 GPU 池申请物理页（空间不足时级联 Demote 其他无锁 GPU 节点），执行 <strong>H2D 拷贝</strong>回迁数据，更新节点为 GPU 层级并归还 CPU 槽位。</li>
 </ul>
 </li>
-<li><strong>并发窗口下的 <code>inc_lock_ref</code> / <code>dec_lock_ref</code> 与 CUDA Event 同步</strong>：
+<li>
+<p><strong>并发窗口下的 <code>inc_lock_ref</code> / <code>dec_lock_ref</code> 防误驱逐</strong>：</p>
 <ul>
-<li><strong>Bug 陷阱 2（级联驱逐破坏正在晋升的路径）</strong>：当某条长达 $2{,}048$ tokens 的路径包含 4 个节点、其中前 2 个在 GPU、后 2 个在 CPU 时，如果先晋升节点 3 触发 GPU 空间不足而调用 <code>evict</code>，<strong>极易把刚刚匹配到的节点 1 或节点 2 驱逐回 CPU</strong>！正确做法：在 <code>match_prefix</code> 阶段或晋升启动前，立即对<strong>整条已匹配路径自底向上加锁（<code>inc_lock_ref</code>）</strong>，并在传输完成后的整个 Prefill 周期内持锁，直到批处理结束再 <code>dec_lock_ref</code>。</li>
-<li><strong>Bug 陷阱 3（缺少跨 Stream Event 同步导致 Attention 读到未就绪脏页）</strong>：开启 <code>--hicache-overlap</code> 后，H2D 拷贝发射在独立的 <code>copy_stream</code> 上，而模型前向计算运行在默认 <code>compute_stream</code> 上。必须在发起 H2D 拷贝后在 <code>copy_stream</code> 上 <code>record()</code> 一个 <code>torch.cuda.Event</code>，并在该请求正式进入 Attention 内核前由 <code>compute_stream.wait_event(ev)</code> 等待拷贝完成。切忌直接调用 <code>torch.cuda.synchronize()</code>（那会锁死整个 GPU 流水线）。</li>
+<li><strong>陷阱 2（级联驱逐破坏正在晋升的同一条路径）</strong>：若某条长匹配路径包含 4 个节点，前 2 个在 GPU、后 2 个在 CPU，当晋升节点 3 触发 GPU 空间不足并调用 <code>evict()</code> 时，若前置节点 1–2 尚未加锁，<strong><code>evict()</code> 极易把刚刚命中的节点 1–2 驱逐回 CPU</strong>！正确做法：在 <code>match_prefix</code> 阶段或晋升启动前，立即对<strong>整条已匹配路径自底向上加锁（<code>inc_lock_ref</code>）</strong>，并在 H2D 传输与整个 Prefill 周期内持锁，直到请求完成 Prefill 后再统一 <code>dec_lock_ref</code>。</li>
 </ul>
 </li>
-<li><strong>部分页（Partial-Page）与 <code>SCRATCH_PAGE</code> 约束</strong>：
+<li>
+<p><strong>独立 CUDA Stream 与 Event 细粒度同步</strong>：</p>
 <ul>
-<li><strong>Bug 陷阱 4</strong>：保持 Milestone 3 的页对齐不变式——<code>len(node.key)</code> 必须严格是 <code>page_size</code> 的整数倍，严禁缓存或升降级未填满的尾部不完整页；同时确认 CPU/GPU 池分配与回收逻辑永远跳过 <code>KVMemoryPool.SCRATCH_PAGE = 0</code>。</li>
+<li><strong>陷阱 3（缺少 Event 同步导致脏读，或滥用全局同步锁死流水线）</strong>：开启 <code>--hicache-overlap</code> 后，H2D/D2H 拷贝提交在独立的 <code>copy_stream</code>，模型前向运行在 <code>compute_stream</code>。每次晋升发起后必须在 <code>copy_stream</code> 上 <code>record()</code> 一个 <code>torch.cuda.Event</code>，并在该请求进入 Attention 内核前由 <code>compute_stream.wait_event(ev)</code> 建立跨流依赖；<strong>严禁调用 <code>torch.cuda.synchronize()</code></strong>，否则会强行排空整个 GPU 计算流水线。</li>
 </ul>
 </li>
-<li><strong>从 HiCache 直面 Strata 痛点</strong>：
+<li>
+<p><strong>页对齐不变式、哑页保护与发射开销瓶颈（直连 Strata）</strong>：</p>
 <ul>
-<li><strong>Bug 陷阱 5（L4 上 Python 逐页逐层拷贝导致的发射瓶颈）</strong>：在 <code>Qwen3-8B</code>（36 层）上，如果采用 <code>for page in pages: for layer in range(36): dst[page].copy_(src[src_page], non_blocking=True)</code>，晋升 100 页就会触发 $100 \times 36 \times 2 = 7{,}200$ 次 Python-to-CUDA 驱动调用，耗时可达数十毫秒，导致“命中率回到 90%，但 TTFT 几乎未变”。工程优化上可将同层连续/批量页打包或使用 Triton/CUDA Gather-Scatter 内核——这也正是 <strong>Strata 论文 128B GPU-Assisted I/O</strong> 在工业界存在的根本意义。</li>
+<li><strong>陷阱 4（部分页与 <code>SCRATCH_PAGE = 0</code>）</strong>：严格维持 <code>len(node.key) % page_size == 0</code> 且 <code>len(node.pages) == len(node.key) // page_size</code>，绝不缓存或升降级未填满的尾部不完整页；确保 GPU 池分配与回收逻辑永远不触碰 <code>KVMemoryPool.SCRATCH_PAGE = 0</code>。</li>
+<li><strong>陷阱 5（Python 逐页逐层 <code>.copy_()</code> 发射瓶颈）</strong>：在 <code>Qwen3-8B</code>（36 层）上，若写成 <code>for page in pages: for layer in range(36): dst[page].copy_(src[src_page], non_blocking=True)</code>，晋升 100 页就会发射 $100 \times 36 \times 2 = 7{,}200$ 次 Python-to-CUDA 驱动调用，耗时可达数十毫秒——造成“多轮命中率成功恢复至 90%，但端到端 TTFT 几乎无改善”。要拿下 Milestone 4 Bonus（真实 $>20\%$ TTFT/吞吐提升），需尽量合并连续块、按层批量打包传输或引入自定义 Gather/Scatter 内核——这也正是 <strong>Strata 论文 128B GPU-Assisted I/O</strong> 的核心工程价值所在。</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<div class="callout"><p><strong>四大架构横向定位速查</strong></p>
-<ul>
-<li><strong>追求多机万亿参数集群级共享与过载保护</strong> $\to$ <strong>Mooncake</strong>（全球分布式 DRAM/SSD 池 + RDMA Direct + Conductor + Early Rejection）；</li>
-<li><strong>跨低速以太网/对象存储分发高复用上下文</strong> $\to$ <strong>CacheGen</strong>（锚点差分 + 分层量化 + GPU 算术编码 + 自适应切块重算）；</li>
-<li><strong>榨干单机 PCIe Gen4/Gen5 与 NVMe SSD 分层 I/O 极限</strong> $\to$ <strong>Strata</strong>（布局解耦 + 128B GPU-Assisted I/O + 缓存感知重叠调度）；</li>
-<li><strong>单卡入门复现分层前缀缓存生命周期</strong> $\to$ <strong>MiniEngine HiCache</strong>（<code>HiRadixTree</code> + <code>pin_memory=True</code> + 独立 CUDA Stream + 锁引用计数）。</li>
-</ul>
-</div>
 <hr>
-<h2 id="step-6-深度定量推演与自测思考题"><span class="step-badge">Step 6</span> 深度定量推演与自测思考题</h2>
-<details class="problem-details"><summary>思考题 1：定量核算 Llama-3-70B 的“重算 vs 拉取”交叉边界及 CacheGen 逆转效应</summary><div class="details-body"><p><strong>题目</strong>：考虑 <strong>Llama-3-70B</strong>（$N_{\text{params}} = 70\times 10^9$，$n_{\text{layers}}=80$，$n_{\text{kv\_heads}}=8$，$d_{\text{head}}=128$，$d_{\text{model}}=8192$，BF16）部署在 4×H100 节点（TP=4，聚合有效 Prefill 算力 $F_{\text{eff}} = 1{,}600\text{ TFLOP/s}$）上。</p>
+<h2 id="part-6-深度定量推演与工程自测"><span class="step-badge">Part 6</span> 深度定量推演与工程自测</h2>
+<details class="problem-details"><summary>思考题 1：定量核算 Llama-3-70B 的“重算 vs. 拉取”交叉边界及 CacheGen 逆转效应</summary><div class="details-body"><p><strong>题目</strong>：考虑 <strong>Llama-3-70B</strong>（$N_{\text{params}} = 70\times 10^9$，$n_{\text{layers}}=80$，$n_{\text{kv\_heads}}=8$，$d_{\text{head}}=128$，$d_{\text{model}}=8192$，BF16）部署在 4×H100 节点（TP=4，聚合有效 Prefill 算力 $F_{\text{eff}} = 1{,}600\text{ TFLOP/s}$）上。</p>
 <ol>
-<li>计算单 token KV 缓存体积 $m_{\text{KV}}$ 及无压缩（$r_{\text{comp}}=1$）下的无条件胜出临界带宽 $B_{\text{crit}}^{(0)}$；</li>
-<li>若跨节点通用网络仅能提供 $B_{\text{link}} = 2.5\text{ GB/s}$ 有效带宽，在原生 BF16 传输下，前缀长度 $L$ 必须大于多少（$L^*$）时拉取 KV 才比本地重算快？</li>
-<li>若启用 CacheGen 实现 $r_{\text{comp}} = 4\times$ 压缩，且 GPU 端并行算术解码 + 反量化耗时为 $\tau_{\text{dec}} = 8\ \mu\text{s/token}$，判断此时在 $2.5\text{ GB/s}$ 链路上拉取能否全长度胜出？相比从头重算一个 $32\text{K}$ 上下文，端到端节省了多少延迟？</li>
+<li>计算单 token KV 体积 $m_{\text{KV}}$ 及无压缩（$r_{\text{comp}}=1$）下的无条件胜出临界带宽 $B_{\text{crit}}^{(0)}$；</li>
+<li>若跨节点通用以太网仅提供 $B_{\text{link}} = 2.5\text{ GB/s}$ 有效带宽，在原生 BF16 传输下，前缀长度 $L$ 必须超过多少（$L^*$）时拉取 KV 才快于本地重算？</li>
+<li>若启用 CacheGen 实现 $r_{\text{comp}} = 4\times$ 压缩，且 GPU 端并行算术解码 + 反量化耗时为 $\tau_{\text{dec}} = 8\,\mu\text{s/token}$，判断在 $2.5\text{ GB/s}$ 链路上拉取能否全长度胜出？相比从头重算一条 $32\text{K}$ 上下文，端到端节省了多少延迟？</li>
 </ol>
 <p><strong>完整解析</strong>：</p>
 <ol>
@@ -389,93 +672,147 @@
 <p><strong>单 token KV 体积与临界带宽</strong>：
 \[m_{\text{KV}} = 2 \times 80 \times 8 \times 128 \times 2\text{ B} = 327{,}680\text{ B} = 320\text{ KiB/token}\]
 线性计算斜率与二次注意力斜率分别为：
-\[c_{\text{lin}} = \frac{2 \times 70\times 10^9}{1{,}600\times 10^{12}} = 87.50\ \mu\text{s/token}, \qquad c_{\text{quad}} = \frac{2 \times 80 \times 8192}{1{,}600\times 10^{12}} = 8.192 \times 10^{-4}\ \mu\text{s/token}^2\]
-从而原生 BF16 无条件胜出的临界带宽为：
-\[B_{\text{crit}}^{(0)} = \frac{m_{\text{KV}}}{c_{\text{lin}}} = \frac{327{,}680\text{ B}}{87.50 \times 10^{-6}\text{ s}} \approx 3.745\text{ GB/s}\]
-（可见 70B 模型因 GQA 分组压缩了 KV 头数，尽管参数计算量相比 8B 暴增 $8.75\times$，其无压缩临界带宽仍仅为 $\sim 3.75\text{ GB/s}$。）</p>
+\[c_{\text{lin}} = \frac{2 \times 70\times 10^9}{1{,}600\times 10^{12}} = 87.50\,\mu\text{s/token}, \qquad c_{\text{quad}} = \frac{2 \times 80 \times 8192}{1{,}600\times 10^{12}} = 8.192 \times 10^{-4}\,\mu\text{s/token}^2\]
+原生 BF16 无条件胜出的临界带宽为：
+\[B_{\text{crit}}^{(0)} = \frac{m_{\text{KV}}}{c_{\text{lin}}} = \frac{327{,}680\text{ B}}{87.50 \times 10^{-6}\text{ s}} \approx \mathbf{3.745\text{ GB/s}}\]
+可见 70B 模型因 GQA-8 大幅压低 KV 头数，尽管参数计算量相对 8B 暴增 $8.75\times$，其无压缩临界带宽仍仅为 $\sim 3.75\text{ GB/s}$。</p>
 </li>
 <li>
 <p><strong>$B_{\text{link}} = 2.5\text{ GB/s}$ 无压缩时的交叉长度 $L^*$</strong>：
-原生传输单 token 耗时为 $\frac{327{,}680}{2.5 \times 10^9} = 131.07\ \mu\text{s/token} > 87.50\ \mu\text{s/token}$。代入交叉长度公式：
-\[L^* = \frac{131.07 - 87.50}{8.192 \times 10^{-4}} \approx 53{,}186\text{ tokens}\]
-即对于短于 $\sim 53.2\text{K}$ 的提示词，在 $2.5\text{ GB/s}$ 网络上直接拉取未压缩 KV 反而慢于 4×H100 现场重算！</p>
+原生传输单 token 耗时为 $\dfrac{327{,}680}{2.5 \times 10^9} = 131.07\,\mu\text{s/token} > 87.50\,\mu\text{s/token}$。代入交叉长度公式：
+\[L^* = \frac{131.07 - 87.50}{8.192 \times 10^{-4}} \approx \mathbf{53{,}186\text{ tokens}}\]
+对于短于 $\sim 53.2\text{K}$ 的上下文，在 $2.5\text{ GB/s}$ 网络上直接拉取未压缩 KV 反而慢于 4×H100 现场重算。</p>
 </li>
 <li>
-<p><strong>启用 CacheGen（$r_{\text{comp}} = 4\times, \tau_{\text{dec}} = 8\ \mu\text{s/token}$）</strong>：
+<p><strong>启用 CacheGen（$r_{\text{comp}} = 4\times,\; \tau_{\text{dec}} = 8\,\mu\text{s/token}$）</strong>：
 压缩后单 token 传输 + 解压总耗时为：
-\[\frac{131.07}{4} + 8 = 32.77 + 8 = 40.77\ \mu\text{s/token} \;\ll\; c_{\text{lin}} = 87.50\ \mu\text{s/token}\]
-因此交叉长度 $L^* = 0$，<strong>全长度胜出</strong>！对于 $L = 32{,}768$ tokens 的上下文：</p>
+\[c_{\text{io}} = \frac{131.07}{4} + 8 = 32.77 + 8 = 40.77\,\mu\text{s/token} \;\ll\; c_{\text{lin}} = 87.50\,\mu\text{s/token}\]
+因此 $L^* = 0$，<strong>全长度反超重算</strong>。对 $L = 32{,}768$ tokens 的上下文：</p>
 <ul>
-<li>重算延迟：$T_{\text{recompute}} = 32768 \times 87.50\ \mu\text{s} + 32768^2 \times 8.192\times 10^{-4}\ \mu\text{s} \approx 2.867\text{ s} + 0.880\text{ s} = 3.747\text{ s}$；</li>
-<li>CacheGen 拉取 + 解压延迟：$T_{\text{fetch}} = 32768 \times 40.77\ \mu\text{s} \approx 1.336\text{ s}$（若不做压缩直接拉取则需 $4.295\text{ s}$，比重算还慢 $0.55\text{ s}$！）。端到端直接节省 <strong>$2.41\text{ s}$（提速 $2.8\times$）</strong>。</li>
+<li>本地重算延迟：$T_{\text{recompute}} = 32768 \times 87.50\,\mu\text{s} + 32768^2 \times 8.192\times 10^{-4}\,\mu\text{s} \approx 2.867\text{ s} + 0.880\text{ s} = \mathbf{3.747\text{ s}}$；</li>
+<li>CacheGen 拉取 + 解压延迟：$T_{\text{fetch}} = 32768 \times 40.77\,\mu\text{s} \approx \mathbf{1.336\text{ s}}$（若不压缩直接拉取需 $4.295\text{ s}$，比重算还慢 $0.55\text{ s}$）。
+端到端节省 <strong>$2.411\text{ s}$（提速 $2.80\times$）</strong>。</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>思考题 2：Mooncake Conductor 热点分流、逐层传输重叠与 Early Rejection 排队稳定性</summary><div class="details-body"><p><strong>题目</strong>：在 Mooncake 集群中，设某 $64\text{K}$-token 热门文档的 KV Cache（8B GQA, $128\text{ KiB/token}$）当前仅驻留在 Prefill 节点 $P_1$ 的本机 DRAM 中。此时突发 $12$ 个引用该文档并各附带 $1\text{K}$ 新问题的请求同时到达，且另一 Prefill 节点 $P_2$ 完全空闲。已知 $P_1$ / $P_2$ 执行 $1\text{K}$ 增量 Prefill 均耗时 $40\text{ ms}$，跨机 200Gb RDMA 有效带宽为 $25\text{ GB/s}$。</p>
+<details class="problem-details"><summary>思考题 2：Mooncake 热点异步复制收益、逐层传输隐藏与 Early Rejection 防线</summary><div class="details-body"><p><strong>题目</strong>：在 Mooncake 集群中，设某 $64\text{K}$-token 热门文档的 KV Cache（8B GQA，$128\text{ KiB/token}$）当前仅驻留在 Prefill 节点 $P_1$ 的本机 DRAM 中。此时突发 $12$ 个引用该文档并各附带 $1\text{K}$ 新问题的请求同时到达，另一 Prefill 节点 $P_2$ 完全空闲。已知 $P_1$ / $P_2$ 执行 $1\text{K}$ 增量 Prefill 均耗时 $40\text{ ms}$，跨机 200Gb RDMA 有效带宽为 $25\text{ GB/s}$。</p>
 <ol>
-<li>计算 $P_2$ 从 $P_1$ DRAM 一次性拉取该 $64\text{K}$ KV 所需的传输时间 $T_{\text{RDMA}}$；并分析若不复制热点，第 $k$ 个请求何时应该分流去 $P_2$？若触发 Mooncake 的后台异步热点复制，总体完成 12 个请求的最短时间相比全留在 $P_1$ 缩短了多少？</li>
-<li>若集群此时遇到流量洪峰（到达率 $\lambda = 30\text{ req/s}$，满足 TTFT SLO 的服务极限为 $\mu_{\text{SLO}} = 20\text{ req/s}$），解释为何“不启用 Early Rejection”会导致 Goodput 坍塌，以及在真实生产中如何防止客户端对被拒请求的“重试风暴（Retry Storm）”。</li>
+<li>计算 $P_2$ 从 $P_1$ DRAM 一次性拉取该 $64\text{K}$ KV 所需的传输时间 $T_{\text{RDMA}}$；分析无副本扩散与触发后台异步热点复制两种策略下的总完成时间差异；</li>
+<li>若集群此时遭遇流量洪峰（到达率 $\lambda = 30\text{ req/s}$，满足 TTFT SLO 的服务极限为 $\mu_{\text{SLO}} = 20\text{ req/s}$），定量说明为何无 Early Rejection 会导致 Goodput 坍塌，并给出真实生产中防止“重试风暴（Retry Storm）”的三道工程防线。</li>
 </ol>
 <p><strong>完整解析</strong>：</p>
 <ol>
-<li><strong>热点拉取与异步复制的调度计算</strong>：
+<li>
+<p><strong>热点拉取与异步复制定量对比</strong>：</p>
 <ul>
-<li>$64\text{K}$ tokens 的 KV 体积为 $65{,}536 \times 131{,}072\text{ B} = 8\text{ GiB} \approx 8.590\text{ GB}$。</li>
-<li>经 $25\text{ GB/s}$ RDMA 传输耗时：$T_{\text{RDMA}} = \frac{8.590\text{ GB}}{25\text{ GB/s}} \approx 343.6\text{ ms}$。</li>
-<li><strong>静态对比（无副本扩散）</strong>：若第 $k$ 个请求留在 $P_1$ 排队，其 TTFT 为 $40k\text{ ms}$；若单独让 $P_2$ 拉取且不缓存，单次 TTFT 为 $343.6 + 40 = 383.6\text{ ms}$，看似 $k \ge 10$ 才合算。</li>
-<li><strong>动态复制收益（Mooncake 真实机制）</strong>：$P_2$ 在第 1 次拉取完成后即把该 $64\text{K}$ 副本驻留于自身 DRAM！在最初的 $343.6\text{ ms}$ 传输窗口内，$P_1$ 可串行消化掉 $\lfloor 343.6 / 40 \rfloor = 8$ 个请求（$320\text{ ms}$ 完成 8 个，第 9 个于 $360\text{ ms}$ 完成）；此时 $P_2$ 恰好在 $343.6\text{ ms}$ 拉取就绪，紧接着并行处理剩余 3 个请求（只需 $3 \times 40 = 120\text{ ms}$，至 $463.6\text{ ms}$ 全部结束）——总批次完成时间从全挤在 $P_1$ 的 $12 \times 40 = 480\text{ ms}$ 压缩（在更长队列如 30 个请求时，从 $1{,}200\text{ ms}$ 直接腰斩至约 $770\text{ ms}$），且随后到达的新一轮突发流量可直接在 $P_1/P_2$ 间零延迟双倍负载均衡。</li>
+<li>$64\text{K}$ tokens 的 KV 体积为 $65{,}536 \times 131{,}072\text{ B} = 8\text{ GiB} \approx 8.590\text{ GB}$；</li>
+<li>经 $25\text{ GB/s}$ RDMA 传输耗时：$T_{\text{RDMA}} = \dfrac{8.590\text{ GB}}{25\text{ GB/s}} \approx \mathbf{343.6\text{ ms}}$。</li>
+<li><strong>无副本扩散（静态单次拉取）</strong>：第 $k$ 个请求留在 $P_1$ 排队的 TTFT 为 $40k\text{ ms}$；若单独派去 $P_2$ 拉取且不缓存，单次 TTFT 为 $343.6 + 40 = 383.6\text{ ms}$，只有 $k \ge 10$ 时单次分流才略合算。</li>
+<li><strong>触发后台异步热点复制（Mooncake 真实机制）</strong>：$P_2$ 在第 1 次拉取完成后立即将该 $64\text{K}$ 副本驻留于本机 DRAM。在最初 $343.6\text{ ms}$ 传输窗口内，$P_1$ 串行处理掉前 $8$ 个请求（$320\text{ ms}$）并在 $360\text{ ms}$ 完成第 $9$ 个；$P_2$ 在 $343.6\text{ ms}$ 就绪后，并行处理剩余 $3$ 个请求（耗时 $3 \times 40 = 120\text{ ms}$，至 $463.6\text{ ms}$ 全部结束），快于全挤在 $P_1$ 的 $480\text{ ms}$；若突发规模扩大至 $30$ 个请求，全留在 $P_1$ 需 $1{,}200\text{ ms}$，而双节点并行复制后仅需约 $764\text{ ms}$（总完工时间压缩 $36\%$，后续新一轮流量更可零延迟双倍吞吐分担）。</li>
 </ul>
 </li>
-<li><strong>过载 Goodput 坍塌与重试风暴防护</strong>：
+<li>
+<p><strong>过载 Goodput 坍塌与重试风暴三道防线</strong>：</p>
 <ul>
-<li>当 $\lambda = 30 > \mu_{\text{SLO}} = 20$ 时，未完成队列以每秒 $+10$ 个请求的速度线性增长。不久后，排在队尾的每一个请求其排队等待时间 $W_q$ 都将远超 $\text{SLO}_{\text{TTFT}}$；GPU 依然满负荷执行 Prefill，但交付给用户的每个结果都已超时违约，从而 <strong>$\text{Goodput} \to 0$</strong>。</li>
-<li>启用 Early Rejection 后，Conductor 在准入端主动拒绝每秒约 $10$ 个超出 SLO 预测的请求，将进入系统的负载压回 $\le 20\text{ req/s}$，稳稳保住全部 $20\text{ req/s}$ 的有效 Goodput。</li>
-<li><strong>防重试风暴三道防线</strong>：(i) 服务端返回带随机抖动建议的 <code>Retry-After</code> 头，客户端实施带 Jitter 的指数退避；(ii) API 网关层按租户配额（Token Bucket）和业务优先级（交互式对话优先于离线批处理）分级限流；(iii) Conductor 内部在预测阈值上引入滞回区间（Hysteresis）与滑动平均窗口，避免吞吐在临界点剧烈震荡。</li>
+<li>当 $\lambda = 30 > \mu_{\text{SLO}} = 20$ 时，队列以 $+10\text{ req/s}$ 净速率线性膨胀，排队等待时间按 $W_q(t) = \frac{30 - 20}{20} t = 0.5 t$ 持续增长。若 $\text{SLO}_{\text{TTFT}} = 2\text{ s}$，仅需约 $4\text{ s}$ 后队尾所有到达请求均必违约，GPU 满载运行却产出 <strong>$\text{Goodput} = 0$</strong>。</li>
+<li>启用 Early Rejection 后，Conductor 在准入端主动拒绝每秒约 $10$ 个超载请求，稳态保住全部 $20\text{ req/s}$ 的有效 Goodput。</li>
+<li><strong>防止客户端重试风暴三道防线</strong>：
+<ol>
+<li>服务端返回带随机抖动窗口的 <code>Retry-After</code> 响应头，强制客户端采用带 Jitter 的指数退避；</li>
+<li>API 网关层按租户配额（Token Bucket）与业务优先级（实时交互优先于离线批任务）分级限流；</li>
+<li>Conductor 在准入预测阈值上引入滞回区间（Hysteresis）与滑动时间窗口平均，防止系统在临界点剧烈开关震荡。</li>
+</ol>
+</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<details class="problem-details"><summary>思考题 3：精确测算 MiniEngine M4 在 L4 GPU 上的悬崖轮次、异步重叠率与 Strata I/O 对比</summary><div class="details-body"><p><strong>题目</strong>：在 CS349D-MiniEngine Milestone 4 Track 1 中，使用单卡 NVIDIA L4（$24\text{ GiB}$ 显存，有效 Prefill 算力 $F_{\text{eff}} = 60\text{ TFLOP/s}$，PCIe Gen4 x16 理想锁页带宽 $B_{\text{H2D}} = 20\text{ GB/s}$）运行 <code>Qwen/Qwen3-8B</code>（$N_{\text{params}} \approx 8.19\times 10^9$，$n_{\text{layers}}=36$，$n_{\text{kv\_heads}}=8$，$d_{\text{head}}=128$，BF16，<code>--page-size 32</code>）。假设 <code>KVMemoryPool</code> 分得 $3.6\text{ GiB}$。</p>
+<details class="problem-details"><summary>思考题 3：Strata 定量剖析——对比逐页 DMA、Staging Buffer 与 128B GPU-Assisted I/O</summary><div class="details-body"><p><strong>题目</strong>：在单机 PCIe Gen5 x16 平台（理想单向带宽 $B_{\text{peak}} = 50\text{ GB/s}$，GPU HBM 带宽 $2{,}000\text{ GB/s}$，主机单进程并发 <code>memcpy</code> 带宽 $40\text{ GB/s}$）上，运行 <code>Qwen3-8B</code>（36 层、8 KV 头、头维 128、BF16、<code>page_size = 32</code>）。现需从主机 DRAM 向 GPU Paged KV 池回迁一条长度为 $L = 32{,}768$ tokens（$1{,}024$ 个离散物理页）的缓存前缀。定量核算以下三种方案的总耗时、PCIe 有效带宽与额外 GPU 显存开销：</p>
 <ol>
-<li>在 <code>bench_cache.py --workload multiturn</code> 中，设并发会话数 $N_{\text{sessions}} = 20$，每个会话初始 prompt 长度 $512$ tokens，每轮新增（用户提问 + 模型生成）共 $\Delta L = 512$ tokens，共测试 $T = 6$ 轮。请精确指出纯 GPU 基线从<strong>第几轮</strong>开始跌入命中率悬崖？</li>
-<li>启用 <code>--cpu-cache-size-gb 32</code> 后，CPU 池至多可同时完整容纳多少个走完 6 轮的会话？</li>
-<li>在开启 <code>--hicache-overlap</code> 时，若当前 GPU 正在执行一个长度为 $512$ tokens 的 Chunked Prefill，计算其理想计算耗时是否能完全覆盖下一个请求 $2{,}048$ tokens 前缀的 H2D 晋升传输时间？同时解释为什么实际使用 <code>torch.Tensor.copy_</code> 逐页逐层发射可能依然变慢，而 Strata 如何化解该问题？</li>
+<li><strong>方案 A（朴素逐页逐层 <code>cudaMemcpyAsync</code>）</strong>：设每次 CPU 驱动发射开销为 $t_{\text{launch}} = 4\,\mu\text{s}$；</li>
+<li><strong>方案 B（CPU Gather + 整块 DMA + GPU Scatter Staging Buffer）</strong>：不考虑分块流水，先整块拼装再一次性传输与离散写入；</li>
+<li><strong>方案 C（Strata 布局解耦 + 128B GPU-Assisted I/O）</strong>：设单次 Kernel Launch 开销 $<10\,\mu\text{s}$，零拷贝并行 Gather 跑出 $92\%$ PCIe 峰值带宽（$46\text{ GB/s}$）。</li>
+</ol>
+<p><strong>完整解析</strong>：</p>
+<p>先计算数据几何量：</p>
+<ul>
+<li>单页单层单张量（K 或 V）字节数：$S_{\text{pkt}} = 32 \times 8 \times 128 \times 2 = 65{,}536\text{ B} = 64\text{ KiB}$；</li>
+<li>总传输张量块数：$1{,}024\text{ 页} \times 36\text{ 层} \times 2 = 73{,}728$ 块；</li>
+<li>总 KV 体积：$73{,}728 \times 64\text{ KiB} = 4.5\text{ GiB} \approx 4.832\text{ GB}$；理论 PCIe 极限传输时间为 $\dfrac{4.832\text{ GB}}{50\text{ GB/s}} = \mathbf{96.6\text{ ms}}$。</li>
+</ul>
+<p>三种方案定量对照：</p>
+<ol>
+<li>
+<p><strong>方案 A（朴素逐页逐层 <code>cudaMemcpyAsync</code>）</strong>：</p>
+<ul>
+<li>单块物理线上传输仅需 $\dfrac{65{,}536\text{ B}}{50 \times 10^9\text{ B/s}} = 1.311\,\mu\text{s}$，但 CPU 发射开销高达 $4\,\mu\text{s}$；</li>
+<li>仅 CPU 发射耗时就达 $73{,}728 \times 4\,\mu\text{s} = 294.9\text{ ms}$；计入串行提交与传输，端到端耗时约 <strong>$391.5\text{ ms}$</strong>，有效带宽跌至 $\dfrac{65{,}536}{5.311\times 10^{-6}} \approx \mathbf{12.34\text{ GB/s}}$（仅为峰值带宽的 $24.7\%$），额外 GPU 显存为 $0$。</li>
+</ul>
+</li>
+<li>
+<p><strong>方案 B（整块 Staging Buffer）</strong>：</p>
+<ul>
+<li>CPU Gather 拼装耗时：$\dfrac{4.832\text{ GB}}{40\text{ GB/s}} = 120.8\text{ ms}$（且在主机 DRAM 上产生 $2\times$ 读写流量共 $9.66\text{ GB}$）；</li>
+<li>1 次整块 PCIe DMA：$96.6\text{ ms}$；</li>
+<li>GPU 端 Scatter 写入 Paged KV（读取 + 写入各 $4.832\text{ GB}$）：$\dfrac{9.664\text{ GB}}{2{,}000\text{ GB/s}} \approx 4.8\text{ ms}$；</li>
+<li>总耗时约 <strong>$222.2\text{ ms}$</strong>（等效吞吐 $21.7\text{ GB/s}$），且需在 GPU 上额外占用 <strong>$4.5\text{ GiB}$ 临时 HBM Staging 显存</strong>（在显存紧张的节点上会直接挤占活跃请求 KV 空间）。</li>
+</ul>
+</li>
+<li>
+<p><strong>方案 C（Strata 布局解耦 + 128B GPU-Assisted I/O）</strong>：</p>
+<ul>
+<li>仅 1 次 Kernel Launch（$<0.01\text{ ms}$），GPU 并发 Warps 以 128B 粒度直接从主机连续大块跨越 PCIe 离散写入 GPU Paged KV 槽位；</li>
+<li>总耗时 $\dfrac{4.832\text{ GB}}{46\text{ GB/s}} \approx \mathbf{105.0\text{ ms}}$，额外 GPU 显存 <strong>$0\text{ B}$</strong>，CPU 拷贝算力 <strong>$0$</strong>；</li>
+<li>相比方案 A 提速 <strong>$3.73\times$</strong>，相比方案 B 提速 <strong>$2.12\times$</strong> 且彻底免除 $4.5\text{ GiB}$ 中转显存与双倍主机内存带宽浪费。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<details class="problem-details"><summary>思考题 4：精算 MiniEngine M4 在 L4 上的悬崖轮次、CPU 容量上限与异步重叠比</summary><div class="details-body"><p><strong>题目</strong>：在 CS349D-MiniEngine Milestone 4 Track 1 中，使用单卡 NVIDIA L4（$24\text{ GiB}$ 显存，有效 Prefill 算力 $F_{\text{eff}} = 60\text{ TFLOP/s}$，PCIe Gen4 x16 理想锁页带宽 $B_{\text{H2D}} = 20\text{ GB/s}$）运行 <code>Qwen/Qwen3-8B</code>（$N_{\text{params}} \approx 8.19\times 10^9$，$n_{\text{layers}}=36$，$n_{\text{kv\_heads}}=8$，$d_{\text{head}}=128$，BF16，<code>--page-size 32</code>）。假设 <code>KVMemoryPool</code> 分得 $3.6\text{ GiB}$。</p>
+<ol>
+<li>在 <code>bench_cache.py --workload multiturn</code> 中，设并发会话数 $N_{\text{sessions}} = 20$，每个会话初始 prompt 长度 $512$ tokens，每轮新增（提问 + 回复）共 $\Delta L = 512$ tokens，共测试 $T = 6$ 轮。精确指出纯 GPU 基线从<strong>第几轮</strong>开始全面跌入命中率悬崖？</li>
+<li>启用 <code>--cpu-cache-size-gb 32</code> 后，CPU 池单独最多可同时完整容纳多少个走完 6 轮的会话？</li>
+<li>在开启 <code>--hicache-overlap</code> 时，若当前 GPU 正在执行一个长度 $512$ tokens 的 Chunked Prefill，计算其理想计算耗时能否完全覆盖下一条请求 $2{,}048$ tokens 前缀的 H2D 晋升传输时间？若实际代码使用 Python 循环逐页逐层调用 <code>.copy_()</code>，发射开销会有多大？</li>
 </ol>
 <p><strong>完整解析</strong>：</p>
 <ol>
-<li><strong>纯 GPU 悬崖轮次精确核算</strong>：
+<li>
+<p><strong>纯 GPU 悬崖轮次核算</strong>：</p>
 <ul>
-<li><code>Qwen3-8B</code> 单 token KV 为 $144\text{ KiB}$，单页（32 tokens）占 $4.5\text{ MiB}$。</li>
-<li>$M_{\text{HBM}} = 3.6\text{ GiB} = 3{,}686.4\text{ MiB}$，总页数 $\lfloor 3686.4 / 4.5 \rfloor = 819$ 页，扣除 <code>SCRATCH_PAGE=0</code> 后可用容量为 $818$ 页 $= 26{,}176\text{ tokens}$。</li>
-<li>第 $t$ 轮结束时单会话累积 $L(t) = 512 \cdot t$ tokens，$20$ 个会话总工作集为 $W_{\text{tok}}(t) = 20 \times 512 \cdot t = 10{,}240 \cdot t$ tokens：
+<li><code>Qwen3-8B</code> 单 token KV 为 $144\text{ KiB}$，单页（32 tokens）占 $4.5\text{ MiB}$；</li>
+<li>$M_{\text{HBM}} = 3.6\text{ GiB} = 3{,}686.4\text{ MiB}$，总页数 $\lfloor 3{,}686.4 / 4.5 \rfloor = 819$ 页，扣除 <code>SCRATCH_PAGE = 0</code> 余 $818$ 可用页 $= 26{,}176\text{ tokens}$；</li>
+<li>第 $t$ 轮结束时单会话累积 $L(t) = 512 t$ tokens，20 个会话总工作集 $W_{\text{tok}}(t) = 10{,}240 t$ tokens：
 <ul>
-<li>$t=1$ 结束：$W_{\text{tok}}(1) = 10{,}240 \le 26{,}176$ $\implies$ 第 2 轮<strong>全部命中</strong>；</li>
-<li>$t=2$ 结束：$W_{\text{tok}}(2) = 20{,}480 \le 26{,}176$ $\implies$ 第 3 轮初始全部命中，但在第 3 轮推进期间工作集爬升至 $30{,}720 > 26{,}176$，LRU 开始驱逐最早会话的页；</li>
-<li>$t=3$ 结束：单会话复用距离 $D_{\text{tok}} = 19 \times 1{,}536 = 29{,}184 > 26{,}176$ $\implies$ <strong>自第 4 轮起全面跌入循环抖动悬崖</strong>，逐轮命中率骤降至接近 $0\%$！</li>
+<li>$t = 1$ 结束：$W_{\text{tok}}(1) = 10{,}240 \le 26{,}176 \implies$ 第 2 轮全部命中；</li>
+<li>$t = 2$ 结束：$W_{\text{tok}}(2) = 20{,}480 \le 26{,}176 \implies$ 第 3 轮前半段命中，但轮内工作集攀升至 $30{,}720 > 26{,}176$，LRU 开始驱逐最早会话；</li>
+<li>$t = 3$ 结束：单会话栈复用距离 $D_{\text{tok}}(3) = 19 \times 1{,}536 = 29{,}184 > 26{,}176 \implies$ <strong>自第 4 轮起全面跌入循环抖动悬崖</strong>，逐轮命中率骤降至接近 $0\%$。</li>
 </ul>
 </li>
 </ul>
 </li>
-<li><strong>CPU HiCache 容量上限</strong>：
+<li>
+<p><strong>CPU HiCache 容量上限</strong>：</p>
 <ul>
-<li>6 轮结束时单会话占 $3{,}072$ tokens $= 96$ 页 $= 432\text{ MiB}$。</li>
-<li>$32\text{ GiB} = 32{,}768\text{ MiB}$ 的 CPU 池即可单独容纳 $\lfloor 32{,}768 / 432 \rfloor = 75$ 个完整 6 轮会话（叠加 GPU 池总共可容纳约 $83$ 个会话），轻松覆盖 $20$ 个会话并彻底消除悬崖。</li>
+<li>走完 6 轮的单会话累积 $3{,}072$ tokens $= 96$ 页 $= 432\text{ MiB}$；</li>
+<li>$32\text{ GiB} = 32{,}768\text{ MiB}$ 的 CPU 池单独可容纳 $\lfloor 32{,}768 / 432 \rfloor = \mathbf{75}$ 个完整 6 轮会话（叠加 GPU 池总共可容纳约 $83$ 个完整会话），轻松覆盖 $20$ 个并发会话并彻底消除悬崖。</li>
 </ul>
 </li>
-<li><strong>异步重叠比与碎片发射瓶颈</strong>：
+<li>
+<p><strong>异步重叠比与 Python 逐页发射开销</strong>：</p>
 <ul>
-<li><strong>理论重叠比</strong>：$2{,}048$ tokens 晋升体积为 $2{,}048 \times 144\text{ KiB} = 288\text{ MiB} \approx 0.302\text{ GB}$。在 $20\text{ GB/s}$ 连续 PCIe 带宽下，理论耗时 $T_{\text{H2D}} = 0.302 / 20 \approx 15.1\text{ ms}$。另一方面，512 tokens 在 L4（$60\text{ TFLOP/s}$）上的线性计算耗时约为 $T_{\text{comp}} \approx \frac{2 \times 8.19\times 10^9 \times 512}{60\times 10^{12}} \approx 139.8\text{ ms}$。可见 $T_{\text{H2D}} \ll T_{\text{comp}}$，<strong>理论上</strong>单次 Chunked Prefill 足以将 H2D 延迟 $100\%$ 隐藏！</li>
-<li><strong>工程现实与 Strata 方案</strong>：$2{,}048$ tokens 对应 $64$ 个离散分页；若用 Python 循环逐页逐层调用 <code>.copy_()</code>，共需发射 $64 \times 36 \times 2 = 4{,}608$ 次独立 CUDA memcpy！按每次驱动提交 $4\text{–}8\ \mu\text{s}$ 估算，CPU 主线程仅在循环发射 API 上就会卡死 $18\text{–}37\text{ ms}$，既阻塞调度器又打不满 PCIe。<strong>Strata</strong> 则将主机侧存为连续块并仅用 <strong>1 次 CUDA Kernel Launch</strong> 驱动上千个线程以 128B 粒度并行完成跨 PCIe Gather 写入，把控制开销压至数微秒并彻底释放 PCIe 理论带宽。</li>
+<li><strong>理想重叠比</strong>：晋升 $2{,}048$ tokens（64 页）的数据量为 $2{,}048 \times 144\text{ KiB} = 288\text{ MiB} \approx 0.302\text{ GB}$；在 $20\text{ GB/s}$ 连续 PCIe Gen4 带宽下，理论耗时 $T_{\text{H2D}} = \dfrac{0.302}{20} \approx \mathbf{15.1\text{ ms}}$。与此同时，512 tokens 在 L4（$60\text{ TFLOP/s}$）上的线性计算耗时为 $T_{\text{comp}} \approx \dfrac{2 \times 8.19\times 10^9 \times 512}{60\times 10^{12}} \approx \mathbf{139.8\text{ ms}}$。由于 $T_{\text{H2D}} / T_{\text{comp}} \approx 10.8\% \ll 1$，单次 Chunked Prefill 理论上足以将 H2D 晋升延迟 <strong>$100\%$ 完全隐藏</strong>。</li>
+<li><strong>Python 发射瓶颈</strong>：若用朴素嵌套循环逐页逐层调用 <code>.copy_()</code>，64 页将触发 $64 \times 36 \times 2 = \mathbf{4{,}608}$ 次独立 CUDA memcpy 提交。按每次 $4\text{–}8\,\mu\text{s}$ 估算，仅 CPU 线程发射循环就会阻塞 <strong>$18.4\text{–}36.9\text{ ms}$</strong>，直接吞噬掉理想 PCIe 带宽并阻塞调度循环——这正是需要在工程实现中尽量合并连续块拷贝、并在工业生产中引入 Strata 128B GPU-Assisted I/O 内核的根本原因。</li>
 </ul>
 </li>
 </ol>
 </div></details>
-<div class="takeaway"><p><strong>Lecture 9 核心工程总览（Key Takeaways）</strong>：</p>
+<div class="takeaway">
+<p><strong>Lecture 09 核心工程总览（Key Takeaways）</strong>：</p>
 <ol>
-<li><strong>定量第一性原理</strong>：分层缓存绝非“命中就一定快”，必须用 $c_{\text{lin}} + c_{\text{quad}} L > \frac{t_0}{L} + \frac{m_{\text{KV}}}{r_{\text{comp}} B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}}$ 严格校验每层介质与互联链路的真实 Crossover 边界。</li>
-<li><strong>三位一体的长上下文系统版图</strong>：<strong>Mooncake</strong> 通过复用全集群闲置 DRAM/SSD/RDMA、Conductor 联合调度与 Early Rejection 攻克集群级容量与过载雪崩；<strong>CacheGen</strong> 通过锚点差分 + 分层量化 + GPU 算术编码与 ABR 控制器突破低速网络带宽墙；<strong>Strata</strong> 通过布局解耦 + 128B GPU-Assisted I/O 与缓存感知调度消除单机分层分页 I/O 碎片。</li>
-<li><strong>直通课程实验</strong>：在 CS349D-MiniEngine Milestone 4 Track 1 中实现 <code>HiRadixTree</code> 时，牢记“<strong>锁页内存 <code>pin_memory=True</code> + 独立流 Event 同步 + 整条匹配路径 <code>inc_lock_ref</code> 持锁 + 尽量合并批量拷贝减少发射开销</strong>”四大核心工程铁律。</li>
+<li><strong>定量第一性原理</strong>：分层缓存绝非“命中即加速”，必须使用带宽交叉不等式 $c_{\text{lin}} + c_{\text{quad}} L > \dfrac{t_0}{L} + \dfrac{m_{\text{KV}}}{r_{\text{comp}} B_{\text{link}}^{\text{eff}}} + \tau_{\text{dec}}$ 严格核算每级介质与互联链路的真实交叉边界 $B_{\text{crit}}^{(0)}$ 与 $L^*$。</li>
+<li><strong>三位一体的长上下文基础设施版图</strong>：<strong>Mooncake</strong> 通过复用全集群闲置 DRAM/SSD/RDMA、CPP + 逐层异步传输、Conductor 路由与 Early Rejection 攻克集群容量与过载坍塌；<strong>CacheGen</strong> 通过锚点差分 + 分层量化 + GPU 算术编码与 ABR 控制器突破低速波动网络带宽墙；<strong>Strata</strong> 通过布局解耦 + 128B GPU-Assisted I/O 与缓存感知调度消除单机分页 I/O 碎片。</li>
+<li><strong>直通课程实验与后续章节</strong>：在 <a href="../milestone4-advanced/">Milestone 4 Track 1</a> 中落地 <code>HiRadixTree</code> 时，严守“<strong><code>pin_memory=True</code> + 独立 CUDA Stream 与 Event 同步 + 整条匹配路径 <code>inc_lock_ref</code> 持锁 + 尽量合并批量拷贝</strong>”四项不变量；解决完 KV Cache 在存储层级间的搬运墙后，下一讲 <a href="../lec10-efficient-attention/">Lecture 10: Efficient Attention</a> 将深入 GPU 片上 SRAM 与 HBM 边界，拆解 FlashAttention 1–4 与 FlashInfer 如何突破注意力内核自身的访存墙。</li>
 </ol>
 </div>
 </article>
@@ -485,7 +822,7 @@
         <a class="pager-card next" href="../lec10-efficient-attention/"><span class="pager-dir">下一章 (Lec 10) →</span><span class="pager-title">L10 高效注意力：FA1–4/FlashInfer</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#step-1-重算-vs-拉取带宽交叉定理bandwidth-crossover-theorem">Step 1 “重算 vs 拉取”带宽交叉定理（Bandwidth Crossover Theorem）</a></li><li class="toc-h3"><a href="#推导一严格推导出临界带宽-btextcrit0-与交叉上下文长度-l">推导一：严格推导出临界带宽 $B_{\text{crit}}^{(0)}$ 与交叉上下文长度 $L^*$</a></li><li class="toc-h3"><a href="#五级物理互联带宽横向对标以-llama-3-8b-h100-为基准">五级物理互联带宽横向对标（以 Llama-3-8B @ H100 为基准）</a></li><li class="toc-h2"><a href="#step-2-mooncake以-kvcache-为中心的分离式架构fast-25-最佳论文">Step 2 Mooncake：以 KVCache 为中心的分离式架构（FAST '25 最佳论文）</a></li><li class="toc-h3"><a href="#mooncake-全局织网fabric硬件与调度拓扑">Mooncake 全局织网（Fabric）硬件与调度拓扑</a></li><li class="toc-h3"><a href="#四大核心工程机制深剖">四大核心工程机制深剖</a></li><li class="toc-h2"><a href="#step-3-cachegen压缩编码熵极限与带宽自适应流式传输sigcomm-24">Step 3 CacheGen：压缩编码、熵极限与带宽自适应流式传输（SIGCOMM '24）</a></li><li class="toc-h3"><a href="#推导二cachegen-的三阶段信息论压缩管道">推导二：CacheGen 的三阶段信息论压缩管道</a></li><li class="toc-h3"><a href="#带宽自适应流式控制器abr-style-chunk-streaming">带宽自适应流式控制器（ABR-Style Chunk Streaming）</a></li><li class="toc-h2"><a href="#step-4-strata消除单机分层-io-碎片与延迟命中停顿optional">Step 4 Strata：消除单机分层 I/O 碎片与延迟命中停顿（Optional）</a></li><li class="toc-h3"><a href="#三种-h2d-分页重载架构硬件流对比">三种 H2D 分页重载架构硬件流对比</a></li><li class="toc-h2"><a href="#step-5-cs349d-miniengine-milestone-4-track-1-hicache-实战剖析">Step 5 CS349D-MiniEngine Milestone 4 Track 1 (HiCache) 实战剖析</a></li><li class="toc-h3"><a href="#推导三多轮对话工作集与-lru-循环抖动悬崖">推导三：多轮对话工作集与 LRU 循环抖动悬崖</a></li><li class="toc-h2"><a href="#step-6-深度定量推演与自测思考题">Step 6 深度定量推演与自测思考题</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#part-1-长上下文三堵物理墙与重算-vs-拉取带宽交叉定理">Part 1 长上下文三堵物理墙与“重算 vs. 拉取”带宽交叉定理</a></li><li class="toc-h3"><a href="#11-为什么单机-hbm-缓存会在长上下文负载下失效">1.1 为什么单机 HBM 缓存会在长上下文负载下失效？</a></li><li class="toc-h3"><a href="#12-推导一严格导出临界带宽-btextcrit0-与交叉上下文长度-l">1.2 推导一：严格导出临界带宽 $B_{\text{crit}}^{(0)}$ 与交叉上下文长度 $L^*$</a></li><li class="toc-h3"><a href="#13-七级物理互联与介质横向对标llama-3-8b-h100-基准">1.3 七级物理互联与介质横向对标（Llama-3-8B @ H100 基准）</a></li><li class="toc-h2"><a href="#part-2-mooncake以-kvcache-为中心的分离式架构fast-25-最佳论文">Part 2 Mooncake：以 KVCache 为中心的分离式架构（FAST '25 最佳论文）</a></li><li class="toc-h3"><a href="#21-kimi-真实生产工作负载的四项结构性特征">2.1 Kimi 真实生产工作负载的四项结构性特征</a></li><li class="toc-h3"><a href="#22-全局架构拓扑以-kvcache-为中心的-pd-分离集群">2.2 全局架构拓扑：以 KVCache 为中心的 PD 分离集群</a></li><li class="toc-h3"><a href="#23-核心执行原语transfer-enginecpp-与逐层异步传输">2.3 核心执行原语：Transfer Engine、CPP 与逐层异步传输</a></li><li class="toc-h3"><a href="#24-全局大脑-conductor协同路由热点扩散与-early-rejection-排队稳定性">2.4 全局大脑 Conductor：协同路由、热点扩散与 Early Rejection 排队稳定性</a></li><li class="toc-h2"><a href="#part-3-cachegen面向低速与波动网络的-kv-流式压缩协议sigcomm-24">Part 3 CacheGen：面向低速与波动网络的 KV 流式压缩协议（SIGCOMM '24）</a></li><li class="toc-h3"><a href="#31-通用压缩器为何失效">3.1 通用压缩器为何失效？</a></li><li class="toc-h3"><a href="#32-推导四cachegen-三阶段领域专用张量编码管道">3.2 推导四：CacheGen 三阶段领域专用张量编码管道</a></li><li class="toc-h3"><a href="#33-带宽自适应流式控制器abr-style-chunk-streaming">3.3 带宽自适应流式控制器（ABR-Style Chunk Streaming）</a></li><li class="toc-h3"><a href="#34-实测收益与工程适用边界">3.4 实测收益与工程适用边界</a></li><li class="toc-h2"><a href="#part-4-strata消除单机分层-io-碎片与延迟命中停顿选读论文">Part 4 Strata：消除单机分层 I/O 碎片与延迟命中停顿（选读论文）</a></li><li class="toc-h3"><a href="#41-为什么理论-50text-gbs-的-pcie-在分页分层缓存中只跑出个位数-gbs">4.1 为什么理论 $50\text{ GB/s}$ 的 PCIe 在分页分层缓存中只跑出个位数 GB/s？</a></li><li class="toc-h3"><a href="#42-三种-h2d-分页重载架构硬件流对比">4.2 三种 H2D 分页重载架构硬件流对比</a></li><li class="toc-h3"><a href="#43-strata-两大核心系统创新与实测表现">4.3 Strata 两大核心系统创新与实测表现</a></li><li class="toc-h3"><a href="#44-四大上下文缓存架构横向选型矩阵">4.4 四大上下文缓存架构横向选型矩阵</a></li><li class="toc-h2"><a href="#part-5-课程实战直通cs349d-miniengine-milestone-4-track-1hicache">Part 5 课程实战直通：CS349D-MiniEngine Milestone 4 Track 1（HiCache）</a></li><li class="toc-h3"><a href="#51-推导五多轮并发会话的栈复用距离与纯-gpu-lru-循环抖动悬崖">5.1 推导五：多轮并发会话的栈复用距离与纯 GPU LRU 循环抖动悬崖</a></li><li class="toc-h3"><a href="#52-真实课程硬件显存账本qwenqwen3-8b-nvidia-l4-24-gib">5.2 真实课程硬件显存账本（Qwen/Qwen3-8B @ NVIDIA L4 24 GiB）</a></li><li class="toc-h2"><a href="#part-6-深度定量推演与工程自测">Part 6 深度定量推演与工程自测</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>
